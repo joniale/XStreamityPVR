@@ -1,0 +1,388 @@
+# -*- coding: utf-8 -*-
+import os
+import re
+from datetime import datetime
+
+from Screens.ChoiceBox import ChoiceBox
+from Screens.MessageBox import MessageBox
+
+from .connection_manager import ConnectionManager
+from .download_queue import DownloadQueueManager, make_dated_collision_path
+from .pvr_config import (
+    QUEUE_AUTOSTART_ASK,
+    QUEUE_AUTOSTART_AUTO,
+    QUEUE_AUTOSTART_MANUAL,
+    get_setting,
+    is_single_connection_enforced,
+)
+from ..screens.batch_select import BatchSelectQueueScreen
+from ..screens.download_queue_screen import DownloadQueueScreen
+from ..screens.pvr_hint_bar import ScreenHintWatcher
+
+
+def parse_duration_minutes(raw_duration):
+    if raw_duration is None:
+        return 0
+    if isinstance(raw_duration, (int, float)):
+        return int(raw_duration)
+    s = str(raw_duration).strip()
+    if not s:
+        return 0
+    if ":" in s:
+        parts = s.split(":")
+        try:
+            if len(parts) == 3:
+                return int(parts[0]) * 60 + int(parts[1]) + int(parts[2]) // 60
+            if len(parts) == 2:
+                return int(parts[0]) + int(parts[1]) // 60
+        except Exception:
+            return 0
+    try:
+        return int(float(s))
+    except Exception:
+        return 0
+
+
+def extract_year(raw_date="", title_fallback=""):
+    for src in (str(raw_date or "").strip(), str(title_fallback or "").strip()):
+        if not src:
+            continue
+        m = re.search(r"\b(19\d{2}|20\d{2})\b", src)
+        if m:
+            return m.group(1)
+    return ""
+
+
+def extract_vod_entries(main_list):
+    entries = []
+    for row in (main_list or []):
+        try:
+            title = str(row[0]).strip()
+            url = str(row[3]).strip() if len(row) > 3 else ""
+            if not url or url == "None":
+                continue
+            added = str(row[5]).strip() if len(row) > 5 else ""
+            entries.append({
+                "dtype": "vod",
+                "title": title,
+                "url": url,
+                "channel": "VOD",
+                "year": extract_year(added, title),
+                "description": "",
+                "date_str": "",
+                "duration": 0,
+            })
+        except Exception:
+            continue
+    return entries
+
+
+def extract_series_episode_entries(main_list, series_name="", season_name="", series_year=""):
+    entries = []
+    for row in (main_list or []):
+        try:
+            title = str(row[0]).strip()
+            url = str(row[3]).strip() if len(row) > 3 else ""
+            if not url or url == "None":
+                continue
+            desc = str(row[6]).strip() if len(row) > 6 else ""
+            release_date = str(row[10]).strip() if len(row) > 10 else ""
+            dur = parse_duration_minutes(row[12]) if len(row) > 12 else 0
+            cont_ext = str(row[13]).strip() if len(row) > 13 else ""
+            yr = extract_year(release_date, series_year or title)
+            entries.append({
+                "dtype": "series",
+                "title": title,
+                "series_name": str(series_name or "").strip(),
+                "season": str(season_name or "").strip(),
+                "year": yr,
+                "container_ext": cont_ext,
+                "url": url,
+                "channel": str(series_name or "Series").strip(),
+                "description": desc,
+                "date_str": "",
+                "duration": dur,
+            })
+        except Exception:
+            continue
+    return entries
+
+
+def extract_catchup_entries(main_current, epg_list, host, username, password):
+    entries = []
+    if not main_current or len(main_current) < 4:
+        return entries
+    channel = str(main_current[0]).strip()
+    next_url = str(main_current[3]).strip()
+    if not next_url or next_url == "None":
+        return entries
+    stream = next_url.rpartition("/")[-1]
+    current_year = int(datetime.now().year)
+
+    for epg_item in (epg_list or []):
+        try:
+            otitle = str(epg_item[0]).strip() if len(epg_item) > 0 else "CatchUp"
+            date_all = str(epg_item[1]).strip() if len(epg_item) > 1 else ""
+            time_all = str(epg_item[2]).strip() if len(epg_item) > 2 else ""
+            desc = str(epg_item[3]).strip() if len(epg_item) > 3 else ""
+            date_param = str(epg_item[4]).strip() if len(epg_item) > 4 else ""
+            duration = str(epg_item[5]).strip() if len(epg_item) > 5 else "0"
+            if not date_param:
+                continue
+
+            try:
+                time_start = time_all.partition(" - ")[0].strip()
+                date2 = (
+                    str(datetime.strptime(str(current_year) + date_all + time_start, "%Y%a %d/%m%H:%M"))
+                    .replace("-", "")
+                    .replace(":", "")[:-2]
+                )
+            except Exception:
+                date2 = date_param.replace(":", "_")
+
+            playurl = "{}/timeshift/{}/{}/{}/{}/{}".format(
+                host, username, password, duration, date_param, stream
+            )
+            entries.append({
+                "dtype": "catchup",
+                "title": otitle,
+                "url": playurl,
+                "channel": channel,
+                "year": str(current_year),
+                "description": desc,
+                "date_str": date2,
+                "duration": parse_duration_minutes(duration),
+            })
+        except Exception:
+            continue
+    return entries
+
+
+def prompt_enter_selection(session, message, on_enter_callback):
+    session.openWithCallback(
+        lambda ans: on_enter_callback() if ans else None,
+        MessageBox,
+        message,
+        MessageBox.TYPE_YESNO,
+        default=True,
+    )
+
+
+def attach_vod_hint(screen):
+    def _provider():
+        if getattr(screen, "level", 1) == 1:
+            return "VOD Categories | Open a category (OK) -> press REC/5 to Queue Movie or 6 for Batch Multi-Select"
+        return "VOD Movies | REC / 5: Queue / Multi-Select Options | 6 / Long-Blue: Direct Batch Multi-Select"
+    screen._pvr_hint_watcher = ScreenHintWatcher(screen, _provider)
+
+
+def attach_series_hint(screen):
+    def _provider():
+        lvl = getattr(screen, "level", 1)
+        if lvl == 1:
+            return "Series Categories | Open Category -> Series -> Season -> REC/5 (Queue) or 6 (Batch)"
+        if lvl == 2:
+            return "Series List | Open Series (OK) -> Season -> REC/5 to Queue Episode or 6 for Batch Multi-Select"
+        if lvl == 3:
+            return "Seasons | Open Season (OK) -> press REC/5 to Queue Episode or 6 to Batch-Select Season"
+        return "Episodes | REC / 5: Queue / Multi-Select Options | 6 / Long-Blue: Direct Batch Multi-Select"
+    screen._pvr_hint_watcher = ScreenHintWatcher(screen, _provider)
+
+
+def attach_catchup_hint(screen):
+    def _provider():
+        lvl = getattr(screen, "level", 1)
+        if lvl == 1:
+            return "Catch-Up Categories | Open Category (OK) -> Channel -> RIGHT (Programs) -> REC/5 or 6"
+        try:
+            if getattr(screen, "selectedlist", None) == screen["epg_short_list"]:
+                return "Catch-Up Programs | REC / 5: Queue / Multi-Select | 6 / Long-Blue: Batch Multi-Select"
+        except Exception:
+            pass
+        return "Catch-Up Channels | Press RIGHT to focus Programs list, then REC/5 to Queue or 6 for Batch"
+    screen._pvr_hint_watcher = ScreenHintWatcher(screen, _provider)
+
+
+def process_enqueued_items(session, entries, playlist, on_finished=None):
+    dq = DownloadQueueManager.get_instance()
+    prepared = []
+    duplicates = []
+
+    for raw in entries:
+        item = dict(raw)
+        fp = dq.resolve_entry_filepath(item)
+        item["filepath"] = fp
+        matches = dq.find_existing_on_hdd(fp)
+        prepared.append((item, matches))
+        if matches:
+            duplicates.append((item, matches[0]))
+
+    if duplicates:
+        sample_name = os.path.basename(duplicates[0][1])
+        title = "{} file(s) already exist on HDD (e.g. {}). Choose action:".format(len(duplicates), sample_name)
+        choices = [
+            ("Keep both (add date/time suffix to new file)", "suffix"),
+            ("Overwrite existing file(s)", "overwrite"),
+            ("Skip existing file(s) (queue only new)", "skip"),
+            ("Cancel", "cancel"),
+        ]
+
+        def _on_dup_choice(ans):
+            if not ans or ans[1] == "cancel":
+                if on_finished:
+                    on_finished()
+                return
+            mode = ans[1]
+            final_entries = []
+            for item, matches in prepared:
+                if matches:
+                    if mode == "skip":
+                        continue
+                    elif mode == "overwrite":
+                        item["overwrite"] = True
+                    elif mode == "suffix":
+                        item["filepath"] = make_dated_collision_path(item["filepath"])
+                final_entries.append(item)
+
+            if not final_entries:
+                session.open(MessageBox, "All selected files already exist on HDD. Nothing queued.", MessageBox.TYPE_INFO, timeout=4)
+                if on_finished:
+                    on_finished()
+                return
+            _finalize_enqueue(session, final_entries, playlist, on_finished=on_finished)
+
+        session.openWithCallback(_on_dup_choice, ChoiceBox, title=title, list=choices)
+        return
+
+    _finalize_enqueue(session, [x[0] for x in prepared], playlist, on_finished=on_finished)
+
+
+def _finalize_enqueue(session, entries, playlist, on_finished=None):
+    dq = DownloadQueueManager.get_instance()
+    added = dq.enqueue(entries, playlist, auto_start=False, auto_probe_sizes=True)
+    if added == 0:
+        session.open(
+            MessageBox,
+            "Item(s) already present in the PVR Download Queue.",
+            MessageBox.TYPE_INFO,
+            timeout=4,
+        )
+        if on_finished:
+            on_finished()
+        return
+
+    mode = get_setting("queue_autostart_mode", QUEUE_AUTOSTART_ASK)
+    cm = ConnectionManager.get_instance()
+    single = is_single_connection_enforced(playlist)
+    summary = cm.get_status_summary()
+    busy = single and (summary.get("active_count", 0) > 0 or summary.get("external_iptv"))
+
+    if mode == QUEUE_AUTOSTART_MANUAL:
+        session.open(
+            MessageBox,
+            "Added {} item(s) to Download Queue (PAUSED).\n\n"
+            "Download has NOT started yet.\nFolder: {}\nOpen 'Download Queue (PVR)' from Main Menu when ready.".format(
+                added, dq.get_download_dir()
+            ),
+            MessageBox.TYPE_INFO,
+            timeout=6,
+        )
+        if on_finished:
+            on_finished()
+        return
+
+    if mode == QUEUE_AUTOSTART_AUTO:
+        if busy:
+            session.openWithCallback(
+                lambda ans: _open_queue_cb(session, ans, stop_active=True, on_finished=on_finished),
+                MessageBox,
+                "Added {} item(s) to Download Queue.\n\n"
+                "1-Connection Mode: An active stream is using the line.\n"
+                "Stop current playback and start Download Queue now?".format(added),
+                MessageBox.TYPE_YESNO,
+                default=True,
+            )
+        else:
+            dq.start_queue()
+            session.open(
+                MessageBox,
+                "Added {} item(s) to Download Queue.\nDownload STARTED in background.\nFolder: {}".format(
+                    added, dq.get_download_dir()
+                ),
+                MessageBox.TYPE_INFO,
+                timeout=5,
+            )
+            if on_finished:
+                on_finished()
+        return
+
+    msg = (
+        "Added {} item(s) to Download Queue.\n"
+        "Status: WAITING (NOT started yet).\nFolder: {}\n\n"
+    ).format(added, dq.get_download_dir())
+
+    if busy:
+        msg += "1-Connection Mode: An active stream is open.\nStop current playback, open queue, and START downloading now?"
+    else:
+        msg += "Open Download Queue and START downloading now?"
+
+    session.openWithCallback(
+        lambda ans: _open_queue_cb(session, ans, stop_active=busy, on_finished=on_finished),
+        MessageBox,
+        msg,
+        MessageBox.TYPE_YESNO,
+        default=False,
+    )
+
+
+def _open_queue_cb(session, answer, stop_active=False, on_finished=None):
+    if answer:
+        if stop_active:
+            ConnectionManager.get_instance().force_release_all(stop_external=True, apply_cooldown=True)
+        DownloadQueueManager.get_instance().start_queue()
+        if on_finished:
+            session.openWithCallback(lambda *a: on_finished(), DownloadQueueScreen)
+        else:
+            session.open(DownloadQueueScreen)
+    elif on_finished:
+        on_finished()
+
+
+def open_batch_select(session, entries, playlist, header_title="Batch Select for PVR Queue"):
+    if not entries:
+        session.open(MessageBox, "No downloadable items found in this list.", MessageBox.TYPE_INFO, timeout=4)
+        return
+    session.open(BatchSelectQueueScreen, entries, playlist, header_title=header_title)
+
+
+def handle_download_action(session, single_entry, all_entries, playlist, header_title="Batch Select for PVR Queue"):
+    choices = []
+    if single_entry and single_entry.get("url"):
+        choices.append(("Add this item to PVR Download Queue", "single"))
+    if all_entries:
+        choices.append(("Batch Multi-Select ({} items)...".format(len(all_entries)), "batch"))
+    choices.append(("Open PVR Download Queue", "open_queue"))
+    choices.append(("Cancel", "cancel"))
+
+    title_parts = ["PVR Download Queue"]
+    if single_entry:
+        meta = []
+        if single_entry.get("duration"):
+            meta.append("{}m".format(single_entry["duration"]))
+        if single_entry.get("year"):
+            meta.append(str(single_entry["year"]))
+        if meta:
+            title_parts.append("({} | {})".format(single_entry.get("title", "")[:35], " / ".join(meta)))
+
+    def _on_choice(ans):
+        if not ans:
+            return
+        act = ans[1]
+        if act == "single" and single_entry:
+            process_enqueued_items(session, [single_entry], playlist)
+        elif act == "batch":
+            open_batch_select(session, all_entries, playlist, header_title=header_title)
+        elif act == "open_queue":
+            session.open(DownloadQueueScreen)
+
+    session.openWithCallback(_on_choice, ChoiceBox, title=" ".join(title_parts), list=choices)

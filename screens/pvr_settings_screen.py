@@ -1,0 +1,190 @@
+# -*- coding: utf-8 -*-
+import os
+
+from Components.ActionMap import ActionMap
+from Components.ConfigList import ConfigListScreen
+from Components.Label import Label
+from Components.config import (
+    ConfigDirectory,
+    ConfigSelection,
+    ConfigSelectionNumber,
+    ConfigYesNo,
+    NoSave,
+    getConfigListEntry,
+)
+from Screens.MessageBox import MessageBox
+from Screens.Screen import Screen
+
+try:
+    from Screens.LocationBox import LocationBox
+except ImportError:
+    LocationBox = None
+
+from ..core.pvr_config import (
+    PVR_ROOT_DIR,
+    QUEUE_AUTOSTART_ASK,
+    QUEUE_AUTOSTART_AUTO,
+    QUEUE_AUTOSTART_MANUAL,
+    load_pvr_settings,
+    save_pvr_settings,
+)
+
+
+class PVRSettingsScreen(ConfigListScreen, Screen):
+    skin = """
+    <screen name="XStreamityPVR_Settings" position="0,0" size="1920,1080" backgroundColor="#0d1117" flags="wfNoBorder">
+        <eLabel position="120,70" size="1680,940" backgroundColor="#161b22" zPosition="0" />
+        <eLabel position="120,70" size="1680,6" backgroundColor="#1f6feb" zPosition="1" />
+
+        <widget name="title" position="160,95" size="1600,60" font="Regular;42" foregroundColor="#f0f6fc" backgroundColor="#161b22" transparent="1" zPosition="2" />
+        <widget name="hint" position="160,160" size="1600,45" font="Regular;26" foregroundColor="#8b949e" backgroundColor="#161b22" transparent="1" zPosition="2" />
+        <eLabel position="160,215" size="1600,2" backgroundColor="#30363d" zPosition="2" />
+
+        <widget name="config" position="160,235" size="1600,640" font="Regular;30" itemHeight="52" foregroundColor="#e6edf3" backgroundColor="#161b22" scrollbarMode="showOnDemand" zPosition="2" />
+
+        <eLabel position="160,895" size="1600,2" backgroundColor="#30363d" zPosition="2" />
+        <widget name="key_red" position="160,920" size="400,55" font="Regular;30" foregroundColor="#ff7b72" backgroundColor="#161b22" valign="center" transparent="1" zPosition="2" />
+        <widget name="key_green" position="1360,920" size="400,55" font="Regular;30" foregroundColor="#3fb950" backgroundColor="#161b22" halign="right" valign="center" transparent="1" zPosition="2" />
+    </screen>
+    """
+
+    def __init__(self, session):
+        Screen.__init__(self, session)
+        self.session = session
+        self.pvr_cfg = load_pvr_settings()
+
+        self["title"] = Label("PVR & Download Settings")
+        self["hint"] = Label("Press OK on folder entries to browse HDD/USB directories. Press GREEN to save.")
+        self["key_red"] = Label("Cancel")
+        self["key_green"] = Label("Save")
+
+        self.list = []
+        ConfigListScreen.__init__(self, self.list, session=self.session)
+
+        self["actions"] = ActionMap(
+            ["OkCancelActions", "ColorActions"],
+            {
+                "cancel": self.cancel,
+                "red": self.cancel,
+                "green": self.save,
+                "ok": self.handleOk,
+            },
+            -2,
+        )
+
+        self._initConfig()
+        self.onLayoutFinish.append(self._onReady)
+
+    def _onReady(self):
+        self.setTitle("PVR & Download Settings")
+
+    def _initConfig(self):
+        rec_dir = str(self.pvr_cfg.get("record_dir", PVR_ROOT_DIR) or PVR_ROOT_DIR)
+        dl_dir = str(self.pvr_cfg.get("download_dir", PVR_ROOT_DIR) or PVR_ROOT_DIR)
+        browser_dir = str(self.pvr_cfg.get("recordings_browser_dir", PVR_ROOT_DIR) or PVR_ROOT_DIR)
+
+        self.recordDirCfg = NoSave(ConfigDirectory(default=rec_dir))
+        self.downloadDirCfg = NoSave(ConfigDirectory(default=dl_dir))
+        self.browserDirCfg = NoSave(ConfigDirectory(default=browser_dir))
+
+        self.autostartCfg = NoSave(ConfigSelection(
+            default=str(self.pvr_cfg.get("queue_autostart_mode", QUEUE_AUTOSTART_ASK)),
+            choices=[
+                (QUEUE_AUTOSTART_ASK, "Ask every time (do not auto-start unless confirmed)"),
+                (QUEUE_AUTOSTART_AUTO, "Auto-start queue immediately when added"),
+                (QUEUE_AUTOSTART_MANUAL, "Add paused (start manually in Download Queue)"),
+            ],
+        ))
+        self.autoRemoveDoneCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("auto_remove_completed_queue", False))))
+
+        delay_choices = [("0.5", "0.5 s"), ("1.0", "1.0 s"), ("1.5", "1.5 s (Recommended)"), ("2.0", "2.0 s"), ("3.0", "3.0 s")]
+        cur_delay = str(self.pvr_cfg.get("release_delay_sec", 1.5))
+        if cur_delay not in [c[0] for c in delay_choices]:
+            cur_delay = "1.5"
+        self.releaseDelayCfg = NoSave(ConfigSelection(default=cur_delay, choices=delay_choices))
+
+        self.bufferSecCfg = NoSave(ConfigSelectionNumber(12, 60, 2, default=max(12, int(self.pvr_cfg.get("buffer_countdown_sec", 12)))))
+        self.maxRecMinCfg = NoSave(ConfigSelectionNumber(30, 720, 30, default=int(self.pvr_cfg.get("max_record_minutes", 180))))
+
+        free_choices = [("1.0", "1.0 GB"), ("2.0", "2.0 GB (Recommended)"), ("5.0", "5.0 GB"), ("10.0", "10.0 GB")]
+        cur_free = str(float(self.pvr_cfg.get("min_free_gb", 2.0)))
+        if cur_free not in [c[0] for c in free_choices]:
+            cur_free = "2.0"
+        self.minFreeGbCfg = NoSave(ConfigSelection(default=cur_free, choices=free_choices))
+
+        self.precheckSecCfg = NoSave(ConfigSelectionNumber(30, 180, 15, default=int(self.pvr_cfg.get("conflict_precheck_sec", 60))))
+        self.conflictDefaultCfg = NoSave(ConfigSelection(
+            default=str(self.pvr_cfg.get("conflict_default_action", "prioritize_timer")),
+            choices=[
+                ("prioritize_timer", "Prioritize scheduled timer (stop live / pause queue)"),
+                ("prioritize_current", "Prioritize current watching/download (skip timer)"),
+            ],
+        ))
+
+        self.list = [
+            getConfigListEntry("Live Recordings Folder (.ts):", self.recordDirCfg),
+            getConfigListEntry("VOD / Series / Catch-Up Root Folder:", self.downloadDirCfg),
+            getConfigListEntry("Recordings Browser Start Folder:", self.browserDirCfg),
+            getConfigListEntry("When Adding Items to Download Queue:", self.autostartCfg),
+            getConfigListEntry("Auto-remove Completed Items from Queue:", self.autoRemoveDoneCfg),
+            getConfigListEntry("Socket Release Courtesy Delay:", self.releaseDelayCfg),
+            getConfigListEntry("Live Buffer Countdown (min 12s):", self.bufferSecCfg),
+            getConfigListEntry("Max Live Recording Limit (minutes):", self.maxRecMinCfg),
+            getConfigListEntry("Minimum Free HDD Space Guard:", self.minFreeGbCfg),
+            getConfigListEntry("Timer Conflict Pre-Check Lead (sec):", self.precheckSecCfg),
+            getConfigListEntry("Default Action on Timer Conflict:", self.conflictDefaultCfg),
+        ]
+        self["config"].setList(self.list)
+
+    def handleOk(self):
+        curr = self["config"].getCurrent()
+        if not curr:
+            return
+        cfg_item = curr[1]
+        if isinstance(cfg_item, ConfigDirectory) and LocationBox is not None:
+            init_dir = cfg_item.value
+            if not init_dir.endswith("/"):
+                init_dir += "/"
+            if not os.path.isdir(init_dir):
+                init_dir = "/media/hdd/movie/" if os.path.isdir("/media/hdd/movie/") else "/media/"
+            self.session.openWithCallback(
+                lambda path: self._onFolderChosen(cfg_item, path),
+                LocationBox,
+                text="Select destination directory",
+                currDir=init_dir,
+            )
+
+    def _onFolderChosen(self, cfg_item, path):
+        if path:
+            clean = path.rstrip("/") or "/"
+            try:
+                os.makedirs(clean, exist_ok=True)
+                cfg_item.setValue(clean)
+                self["config"].invalidateCurrent()
+            except Exception as e:
+                self.session.open(MessageBox, "Cannot use folder:\n{}".format(e), MessageBox.TYPE_ERROR, timeout=5)
+
+    def save(self):
+        self.pvr_cfg["record_dir"] = self.recordDirCfg.value.rstrip("/") or PVR_ROOT_DIR
+        self.pvr_cfg["download_dir"] = self.downloadDirCfg.value.rstrip("/") or PVR_ROOT_DIR
+        self.pvr_cfg["recordings_browser_dir"] = self.browserDirCfg.value.rstrip("/") or PVR_ROOT_DIR
+        self.pvr_cfg["queue_autostart_mode"] = self.autostartCfg.value
+        self.pvr_cfg["auto_remove_completed_queue"] = bool(self.autoRemoveDoneCfg.value)
+        self.pvr_cfg["release_delay_sec"] = float(self.releaseDelayCfg.value)
+        self.pvr_cfg["buffer_countdown_sec"] = max(12, int(self.bufferSecCfg.value))
+        self.pvr_cfg["max_record_minutes"] = int(self.maxRecMinCfg.value)
+        self.pvr_cfg["min_free_gb"] = float(self.minFreeGbCfg.value)
+        self.pvr_cfg["conflict_precheck_sec"] = int(self.precheckSecCfg.value)
+        self.pvr_cfg["conflict_default_action"] = self.conflictDefaultCfg.value
+
+        for d in (self.pvr_cfg["record_dir"], self.pvr_cfg["download_dir"], self.pvr_cfg["recordings_browser_dir"]):
+            try:
+                os.makedirs(d, exist_ok=True)
+            except Exception:
+                pass
+
+        save_pvr_settings(self.pvr_cfg)
+        self.close()
+
+    def cancel(self):
+        self.close()
