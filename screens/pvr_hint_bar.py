@@ -6,7 +6,7 @@ from enigma import eTimer
 
 class PVRHintBar(Screen):
     skin = """
-    <screen name="XStreamityPVR_HintBar" position="310,8" size="1300,42" backgroundColor="#d90d1117" flags="wfNoBorder" zPosition="10">
+    <screen name="XStreamityPVR_HintBar" position="160,8" size="1300,42" backgroundColor="#d90d1117" flags="wfNoBorder" zPosition="10">
         <eLabel position="0,0" size="1300,2" backgroundColor="#2ea043" zPosition="1" />
         <eLabel position="0,40" size="1300,2" backgroundColor="#2ea043" zPosition="1" />
         <widget name="hint_text" position="14,4" size="1272,34" font="Regular;22" foregroundColor="#3fb950" backgroundColor="#d90d1117" halign="center" valign="center" transparent="1" zPosition="2" />

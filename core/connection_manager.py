@@ -97,7 +97,7 @@ class ConnectionManager:
             return max(0.0, rem)
 
     def check_external_iptv_service(self):
-        """Detecta si OpenViX fuera del plugin esta reproduciendo un stream IPTV."""
+        """Detect if Enigma2 outside the plugin is currently playing an IPTV stream."""
         if not HAS_ENIGMA or NavigationInstance is None or NavigationInstance.instance is None:
             return None
         try:
@@ -106,18 +106,23 @@ class ConnectionManager:
                 return None
             ref_str = sref.toString()
             lower = ref_str.lower()
+            # Exclude local loopback PVR tail stream (127.0.0.1) and local disk files
+            if "127.0.0.1" in lower and "/stream.ts" in lower:
+                return None
+            if ":/" in ref_str and ("/media/" in ref_str or "/tmp/" in ref_str) and "http" not in lower:
+                return None
+
             is_iptv = (
                 "http%3a" in lower
                 or "https%3a" in lower
+                or "http://" in lower
+                or "https://" in lower
                 or "rtsp%3a" in lower
                 or "rtmp%3a" in lower
                 or ref_str.startswith("4097:")
                 or ref_str.startswith("5001:")
                 or ref_str.startswith("5002:")
             )
-            # Excluir archivos locales (/media/...)
-            if ":/" in ref_str and ("/media/" in ref_str or "/tmp/" in ref_str) and "http" not in lower:
-                is_iptv = False
             if is_iptv:
                 return ref_str
         except Exception as e:
@@ -168,11 +173,10 @@ class ConnectionManager:
         return max_cons
 
     def check_availability(self, playlist, owner_type, allow_in_dummy=False):
-        """Retorna (is_free: bool, reason: str, details: dict)."""
         with self._lock:
             if self._dummy_mode and not allow_in_dummy:
                 return False, "DUMMY_MODE_ACTIVE", {
-                    "message": "Modo Canal Dummy activo (0 conexiones)."
+                    "message": "Dummy Channel Mode active (0 connections)."
                 }
 
             single = is_single_connection_enforced(playlist)
@@ -203,10 +207,6 @@ class ConnectionManager:
         stop_hook=None,
         allow_in_dummy=False,
     ):
-        """
-        Solicita el mutex de conexion de forma no bloqueante.
-        Si hay retardo de cortesia pendiente, espera via eTimer antes de entregar el token.
-        """
         with self._lock:
             ok, reason, details = self.check_availability(
                 playlist, owner_type, allow_in_dummy=allow_in_dummy
@@ -242,7 +242,7 @@ class ConnectionManager:
 
             if cooldown > 0.0:
                 print(
-                    "[XStreamityPVR][ConnMgr] Esperando retardo de cortesia: {:.2f}s para {}".format(
+                    "[XStreamityPVR][ConnMgr] Waiting courtesy delay: {:.2f}s for {}".format(
                         cooldown, owner_type
                     )
                 )
@@ -262,33 +262,48 @@ class ConnectionManager:
             self._notify_listeners()
             return removed is not None
 
-    def force_release_all(self, stop_external=True, apply_cooldown=True):
-        """Detiene todos los consumidores activos mediante sus stop_hook."""
+    def force_release_all(self, stop_external=True, apply_cooldown=True, keep_recordings=False):
         with self._lock:
-            tokens = list(self._active_tokens.values())
-            self._active_tokens.clear()
-            if tokens and apply_cooldown:
+            all_tokens = list(self._active_tokens.values())
+            if keep_recordings:
+                tokens_to_stop = [
+                    t for t in all_tokens
+                    if t.owner_type not in (STATE_PVR_RECORDING, STATE_TIMER_RECORDING)
+                ]
+                self._active_tokens = {
+                    t.token_id: t for t in all_tokens
+                    if t.owner_type in (STATE_PVR_RECORDING, STATE_TIMER_RECORDING)
+                }
+            else:
+                tokens_to_stop = all_tokens
+                self._active_tokens.clear()
+
+            if tokens_to_stop and apply_cooldown:
                 delay = float(get_setting("release_delay_sec", 1.5) or 1.5)
                 if delay > 0:
                     self._cooldown_until = max(self._cooldown_until, time.monotonic() + delay)
 
-        for tok in tokens:
+        for tok in tokens_to_stop:
             if tok.stop_hook:
                 try:
                     tok.stop_hook()
                 except Exception as e:
-                    print("[XStreamityPVR][ConnMgr] Error en stop_hook {}: {}".format(tok.owner_type, e))
+                    print("[XStreamityPVR][ConnMgr] stop_hook error {}: {}".format(tok.owner_type, e))
 
         if stop_external:
             self.stop_external_enigma2_service()
 
         self._notify_listeners()
-        return len(tokens)
+        return len(tokens_to_stop)
 
-    def enter_dummy_mode(self):
+    def enter_dummy_mode(self, keep_recordings=False):
         with self._lock:
             self._dummy_mode = True
-        stopped = self.force_release_all(stop_external=True, apply_cooldown=True)
+        stopped = self.force_release_all(
+            stop_external=True,
+            apply_cooldown=True,
+            keep_recordings=keep_recordings,
+        )
         self._notify_listeners()
         return stopped
 

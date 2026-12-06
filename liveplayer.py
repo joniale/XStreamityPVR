@@ -518,6 +518,33 @@ class XStreamity_StreamPlayer(
             self["nexttime"].setText("")
 
     def IPTVstartInstantRecording(self, limitEvent=True):
+        channel_name = "Live IPTV"
+        epg_title = ""
+        epg_desc = ""
+        try:
+            channel_name = str(glob.currentchannellist[glob.currentchannellistindex][0]).strip()
+        except Exception:
+            pass
+        try:
+            if glob.currentepglist and len(glob.currentepglist) > glob.currentchannellistindex:
+                epg_title = str(glob.currentepglist[glob.currentchannellistindex][3] or "").strip()
+                epg_desc = str(glob.currentepglist[glob.currentchannellistindex][4] or "").strip()
+        except Exception:
+            pass
+        from .core.live_pvr_helpers import handle_live_record_menu
+        handle_live_record_menu(
+            self.session,
+            glob.active_playlist,
+            self.streamurl,
+            channel_name,
+            epg_title=epg_title,
+            epg_desc=epg_desc,
+            user_agent=str(cfg.useragent.value),
+            on_legacy_timer=lambda: self._legacyInstantRec(limitEvent),
+            on_before_open_player=self.back,
+        )
+
+    def _legacyInstantRec(self, limitEvent=True):
         from . import record
         name = glob.currentchannellist[glob.currentchannellistindex][0]
         begin = int(time.time())
@@ -682,6 +709,12 @@ class XStreamity_StreamPlayer(
                 print(e)
                 """
 
+        from .core.pvr_config import is_single_connection_enforced, get_setting
+        if is_single_connection_enforced(glob.active_playlist):
+            try:
+                self.session.nav.stopService()
+            except Exception:
+                pass
         try:
             self.session.nav.playService(self.reference)
         except Exception as e:
@@ -879,6 +912,10 @@ class XStreamity_StreamPlayer(
             self.loadDefaultImage()
 
     def __next__(self):
+        from .core.live_pvr_helpers import check_live_play_allowed
+        check_live_play_allowed(self.session, glob.active_playlist, self._do_next_channel)
+
+    def _do_next_channel(self):
         self.servicetype = self.originalservicetype
 
         if glob.currentchannellist:
@@ -890,6 +927,10 @@ class XStreamity_StreamPlayer(
             self.playStream(self.servicetype, self.streamurl)
 
     def prev(self):
+        from .core.live_pvr_helpers import check_live_play_allowed
+        check_live_play_allowed(self.session, glob.active_playlist, self._do_prev_channel)
+
+    def _do_prev_channel(self):
         self.servicetype = self.originalservicetype
 
         if glob.currentchannellist:

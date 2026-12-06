@@ -1552,6 +1552,14 @@ class XStreamity_Live_Categories(Screen):
                     self.createSetup()
             else:
                 if self.list2:
+                    from .core.live_pvr_helpers import check_live_play_allowed
+                    check_live_play_allowed(self.session, glob.active_playlist, self._proceed_play_level2)
+                    return
+
+    def _proceed_play_level2(self):
+        if True:
+            if True:
+                if self.list2:
                     from . import liveplayer
                     glob.currentepglist = self.epglist[:]
 
@@ -1645,6 +1653,12 @@ class XStreamity_Live_Categories(Screen):
                     self.createSetup()
 
     def returnToPlayingFullscreen(self):
+        from .core.live_pvr_session import LivePVRSessionManager
+        pvr_mgr = LivePVRSessionManager.get_instance()
+        if pvr_mgr.is_recording():
+            from .screens.pvr_player import PVRPlayerScreen
+            self.session.openWithCallback(self.reload, PVRPlayerScreen, pvr_mgr)
+            return
         playing = self.session.nav.getCurrentlyPlayingServiceReference()
         url = getattr(self, "_last_playing_url", "")
         stype = getattr(self, "_last_playing_streamtype", "4097")
@@ -2147,6 +2161,40 @@ class XStreamity_Live_Categories(Screen):
 
     # record button download video file
     def downloadStream(self, limitEvent=True):
+        if not self["main_list"].getCurrent():
+            return
+        cur = self["main_list"].getCurrent()
+        channel_name = str(cur[0]).strip()
+        stream_url = str(cur[3]).strip() if len(cur) > 3 else ""
+        if not stream_url:
+            return
+        current_index = self["main_list"].getIndex()
+        epg_title = ""
+        epg_desc = ""
+        try:
+            if self.showingshortEPG:
+                idx = self["epg_short_list"].getIndex()
+                epg_title = str(self.epgshortlist[idx][0] or "").strip()
+                epg_desc = str(self.epgshortlist[idx][3] or "").strip()
+            elif len(self.epglist) > current_index:
+                epg_title = str(self.epglist[current_index][3] or self.epglist[current_index][0] or "").strip()
+                epg_desc = str(self.epglist[current_index][4] or "").strip()
+        except Exception:
+            pass
+        from .core.live_pvr_helpers import handle_live_record_menu
+        handle_live_record_menu(
+            self.session,
+            glob.active_playlist,
+            stream_url,
+            channel_name,
+            epg_title=epg_title,
+            epg_desc=epg_desc,
+            user_agent=str(cfg.useragent.value),
+            on_legacy_timer=lambda: self._legacyDownloadStream(limitEvent),
+            on_done=self.reload,
+        )
+
+    def _legacyDownloadStream(self, limitEvent=True):
         if debugs:
             print("*** downloadStream ***")
 

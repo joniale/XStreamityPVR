@@ -11,6 +11,7 @@ from Screens.Screen import Screen
 from enigma import eTimer
 
 from ..core.connection_manager import ConnectionManager
+from ..core.live_pvr_session import LivePVRSessionManager
 from ..core.pvr_config import TIMERS_FILE
 
 
@@ -35,9 +36,11 @@ class DummyModeScreen(Screen):
     </screen>
     """
 
-    def __init__(self, session):
+    def __init__(self, session, keep_recording=False):
         Screen.__init__(self, session)
         self.conn_mgr = ConnectionManager.get_instance()
+        self.pvr_mgr = LivePVRSessionManager.get_instance()
+        self.keep_recording = bool(keep_recording)
 
         self["header_title"] = Label("DUMMY CHANNEL MODE ACTIVE")
         self["clock_label"] = Label("--:--:--")
@@ -57,8 +60,7 @@ class DummyModeScreen(Screen):
             {
                 "cancel": self.confirmExit,
                 "red": self.confirmExit,
-                "ok": self.refreshStatus,
-                # Block accidental channel zapping while Dummy Mode is active
+                "ok": self.handleOk,
                 "nextBouquet": self._ignoreKey,
                 "prevBouquet": self._ignoreKey,
             },
@@ -75,7 +77,7 @@ class DummyModeScreen(Screen):
         pass
 
     def _onEnter(self):
-        self.conn_mgr.enter_dummy_mode()
+        self.conn_mgr.enter_dummy_mode(keep_recordings=self.keep_recording or self.pvr_mgr.is_recording())
         self.refreshStatus()
         self._tick_timer.start(1000, False)
 
@@ -86,6 +88,15 @@ class DummyModeScreen(Screen):
             pass
         if self.conn_mgr.is_dummy_mode():
             self.conn_mgr.exit_dummy_mode()
+
+    def handleOk(self):
+        if self.pvr_mgr.is_recording():
+            from .pvr_player import PVRPlayerScreen
+            self.conn_mgr.exit_dummy_mode()
+            self.close()
+            self.session.open(PVRPlayerScreen, self.pvr_mgr)
+            return
+        self.refreshStatus()
 
     def _load_next_timer(self):
         if not os.path.isfile(TIMERS_FILE):
@@ -129,15 +140,37 @@ class DummyModeScreen(Screen):
         now = time.time()
         self["clock_label"].setText(datetime.now().strftime("%H:%M:%S"))
 
-        summary = self.conn_mgr.get_status_summary()
-        active = summary.get("active_count", 0)
-        ext = summary.get("external_iptv")
-        if active == 0 and not ext:
-            self["conn_badge"].setText("0 IPTV CONNECTIONS IN USE  |  LINE FREE FOR SSH / STANDBY WAIT")
-        else:
-            self["conn_badge"].setText(
-                "WARNING: {} active / external={} - Press OK to re-release".format(active, bool(ext))
+        if self.pvr_mgr.is_recording():
+            stats = self.pvr_mgr.get_stats()
+            ch = stats.get("channel", "Channel")
+            mb = float(stats.get("mb_written", 0.0) or 0.0)
+            elapsed = self._format_delta(stats.get("elapsed_sec", 0))
+            self["header_title"].setText("BACKGROUND RECORDING SAFE MODE")
+            self["conn_badge"].setText("● RECORDING IN BACKGROUND: {}  |  {} ({:.1f} MB)".format(ch, elapsed, mb))
+            self["info_body"].setText(
+                "A PVR recording is safely running in the background with 0 extra IPTV connections.\n\n"
+                "Press OK at any time to re-open the local PVR Player and watch from the recorded file.\n"
+                "Do NOT download VODs via SSH while this recording is active."
             )
+            self["footer_hint"].setText("Press OK to watch recording in PVR Player  |  EXIT to leave Safe Mode")
+        else:
+            self["header_title"].setText("DUMMY CHANNEL MODE ACTIVE")
+            summary = self.conn_mgr.get_status_summary()
+            active = summary.get("active_count", 0)
+            ext = summary.get("external_iptv")
+            if active == 0 and not ext:
+                self["conn_badge"].setText("0 IPTV CONNECTIONS IN USE  |  LINE FREE FOR SSH / STANDBY WAIT")
+            else:
+                self["conn_badge"].setText(
+                    "WARNING: {} active / external={} - Press OK to re-release".format(active, bool(ext))
+                )
+            self["info_body"].setText(
+                "Your IPTV line is completely free: you can safely download VODs via SSH from your PC "
+                "or leave the receiver waiting for a scheduled recording without risking stream drops.\n\n"
+                "All active playback has been stopped and accidental IPTV connections are blocked "
+                "while this screen remains open."
+            )
+            self["footer_hint"].setText("Press EXIT / BACK to confirm leaving Dummy Channel Mode")
 
         nxt = self._load_next_timer()
         if nxt:
@@ -160,10 +193,13 @@ class DummyModeScreen(Screen):
             )
 
     def confirmExit(self):
+        msg = "Exit Dummy Channel Mode and return to IPTV menus?"
+        if self.pvr_mgr.is_recording():
+            msg = "A background PVR recording is still running.\nExit Safe Mode (recording will continue in background)?"
         self.session.openWithCallback(
             self._onExitConfirmed,
             MessageBox,
-            "Exit Dummy Channel Mode and return to IPTV menus?",
+            msg,
             MessageBox.TYPE_YESNO,
             default=False,
         )
