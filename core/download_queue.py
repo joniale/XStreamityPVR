@@ -210,6 +210,8 @@ class DownloadQueueManager:
                         "series_name": "",
                         "season": "",
                         "year": "",
+                        "resolution": "",
+                        "estimated_bytes": 0,
                         "description": desc,
                         "date_str": "",
                         "duration": duration,
@@ -380,6 +382,8 @@ class DownloadQueueManager:
                     "series_name": str(e.get("series_name", "")).strip(),
                     "season": str(e.get("season", "")).strip(),
                     "year": str(e.get("year", "")).strip(),
+                    "resolution": str(e.get("resolution", "")).strip(),
+                    "estimated_bytes": int(e.get("estimated_bytes", 0) or 0),
                     "description": str(e.get("description", "")).strip(),
                     "date_str": date_str,
                     "duration": int(e.get("duration", 0) or 0),
@@ -405,7 +409,6 @@ class DownloadQueueManager:
         if auto_start and added:
             self.start_queue()
         elif auto_probe_sizes and added:
-            # Safely probe sizes in background only if the IPTV line is currently idle
             cm = ConnectionManager.get_instance()
             summary = cm.get_status_summary()
             if summary.get("active_count", 0) == 0 and not summary.get("external_iptv") and not cm.is_dummy_mode():

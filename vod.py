@@ -2873,28 +2873,23 @@ class XStreamity_Vod_Categories(Screen):
         cur = self["main_list"].getCurrent()
         if not cur or self.level != 2:
             return None
+        from .core.queue_ui_helpers import extract_resolution_and_estimate, extract_year, parse_duration_minutes
+        title = str(cur[0]).strip()
+        tmdb = self.tmdbresults if isinstance(getattr(self, "tmdbresults", None), dict) else {}
+        rel = str(tmdb.get("release_date", "") or tmdb.get("releasedate", "") or tmdb.get("year", "") or "")
+        dur = parse_duration_minutes(tmdb.get("originalduration", 0) or tmdb.get("duration", 0), tmdb.get("duration_secs", 0))
+        res, est = extract_resolution_and_estimate(tmdb, dur)
         return {
             "dtype": "vod",
-            "title": str(cur[0]).strip(),
+            "title": title,
             "url": str(cur[3]).strip() if len(cur) > 3 else "",
             "channel": "VOD",
-            "description": str(self.tmdbresults.get("description", "")),
+            "year": extract_year(rel, title),
+            "resolution": res,
+            "estimated_bytes": est,
+            "description": str(tmdb.get("description", "")),
             "date_str": "",
-            "duration": int(self.tmdbresults.get("originalduration", 0) or 0),
-        }
-
-    def _build_single_vod_entry(self):
-        cur = self["main_list"].getCurrent()
-        if not cur or self.level != 2:
-            return None
-        return {
-            "dtype": "vod",
-            "title": str(cur[0]).strip(),
-            "url": str(cur[3]).strip() if len(cur) > 3 else "",
-            "channel": "VOD",
-            "description": str(self.tmdbresults.get("description", "")),
-            "date_str": "",
-            "duration": int(self.tmdbresults.get("originalduration", 0) or 0),
+            "duration": dur,
         }
 
     def downloadVideo(self):

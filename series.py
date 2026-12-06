@@ -3339,25 +3339,24 @@ class XStreamity_Series_Categories(Screen):
         if not sname and isinstance(getattr(self, "series_info", None), dict):
             sname = (self.series_info.get("info", {}) or {}).get("name", "") or ""
         season = getattr(self, "storedseason", "") or ""
-        return str(sname).strip(), str(season).strip()
+        syear = getattr(self, "storedyear", "") or ""
+        return str(sname).strip(), str(season).strip(), str(syear).strip()
 
     def _build_single_series_entry(self):
         cur = self["main_list"].getCurrent()
         if not cur or self.level != 4:
             return None
-        from .core.queue_ui_helpers import parse_duration_minutes
-        sname, season = self._get_series_context()
-        return {
-            "dtype": "series",
-            "title": str(cur[0]).strip(),
-            "series_name": sname,
-            "season": season,
-            "url": str(cur[3]).strip() if len(cur) > 3 else "",
-            "channel": sname or "Series",
-            "description": str(cur[6]).strip() if len(cur) > 6 else "",
-            "date_str": "",
-            "duration": parse_duration_minutes(cur[12]) if len(cur) > 12 else 0,
-        }
+        from .core.queue_ui_helpers import extract_series_episode_entries
+        sname, season, syear = self._get_series_context()
+        entries = extract_series_episode_entries(
+            [cur],
+            series_name=sname,
+            season_name=season,
+            series_year=syear,
+            series_info=getattr(self, "series_info", None),
+            is_dict=getattr(self, "isdict", True),
+        )
+        return entries[0] if entries else None
 
     def _series_level_prompt(self):
         from .core.queue_ui_helpers import prompt_enter_selection
@@ -3375,9 +3374,16 @@ class XStreamity_Series_Categories(Screen):
             self._series_level_prompt()
             return
         from .core.queue_ui_helpers import extract_series_episode_entries, handle_download_action
-        sname, season = self._get_series_context()
+        sname, season, syear = self._get_series_context()
         single = self._build_single_series_entry()
-        all_entries = extract_series_episode_entries(self["main_list"].list, series_name=sname, season_name=season)
+        all_entries = extract_series_episode_entries(
+            self["main_list"].list,
+            series_name=sname,
+            season_name=season,
+            series_year=syear,
+            series_info=getattr(self, "series_info", None),
+            is_dict=getattr(self, "isdict", True),
+        )
         handle_download_action(self.session, single, all_entries, glob.active_playlist, header_title="Batch Select: " + (sname or "Episodes"))
 
     def batchDownloadQueue(self):
@@ -3385,8 +3391,15 @@ class XStreamity_Series_Categories(Screen):
             self._series_level_prompt()
             return
         from .core.queue_ui_helpers import extract_series_episode_entries, open_batch_select
-        sname, season = self._get_series_context()
-        all_entries = extract_series_episode_entries(self["main_list"].list, series_name=sname, season_name=season)
+        sname, season, syear = self._get_series_context()
+        all_entries = extract_series_episode_entries(
+            self["main_list"].list,
+            series_name=sname,
+            season_name=season,
+            series_year=syear,
+            series_info=getattr(self, "series_info", None),
+            is_dict=getattr(self, "isdict", True),
+        )
         open_batch_select(self.session, all_entries, glob.active_playlist, header_title="Batch Select: " + (sname or "Episodes"))
 
     def opendownloader(self, answer=None):

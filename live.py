@@ -277,6 +277,10 @@ class XStreamity_Live_Categories(Screen):
             "channelUp": self.pageUp,
             "channelDown": self.pageDown,
             "0": self.reset,
+            "1": self.returnToPlayingFullscreen,
+            "greenlong": self.returnToPlayingFullscreen,
+            "subtitleSelection": self.returnToPlayingFullscreen,
+            "OKLong": self.returnToPlayingFullscreen,
             "menu": menu_handler,
         }, -2)
 
@@ -305,6 +309,10 @@ class XStreamity_Live_Categories(Screen):
             "stop": self.favourite,
             "0": self.reset,
             "menu": menu_handler,
+            "1": self.returnToPlayingFullscreen,
+            "greenlong": self.returnToPlayingFullscreen,
+            "subtitleSelection": self.returnToPlayingFullscreen,
+            "OKLong": self.returnToPlayingFullscreen,
             "7": self.epgminus,
             "8": self.epgreset,
             "9": self.epgplus,
@@ -339,6 +347,13 @@ class XStreamity_Live_Categories(Screen):
                 print(e)
 
         self.onLayoutFinish.append(self.__layoutFinished)
+        self._last_playing_url = ""
+        self._last_playing_streamtype = "4097"
+        self._last_playing_name = ""
+        self._last_playing_channellist = []
+        self._last_playing_index = 0
+        from .core.queue_ui_helpers import attach_live_hint
+        attach_live_hint(self)
 
     def start(self):
         if debugs:
@@ -1596,6 +1611,14 @@ class XStreamity_Live_Categories(Screen):
                                 self.session.nav.playService(self.reference)
                             except Exception as e:
                                 print(e)
+                            self._last_playing_url = str(next_url)
+                            self._last_playing_streamtype = str(streamtype)
+                            try:
+                                self._last_playing_name = str(glob.currentchannellist[glob.currentchannellistindex][0])
+                                self._last_playing_channellist = list(glob.currentchannellist)
+                                self._last_playing_index = int(glob.currentchannellistindex)
+                            except Exception:
+                                pass
 
                             nowref = self.session.nav.getCurrentlyPlayingServiceReference()
                             if nowref:
@@ -1606,7 +1629,14 @@ class XStreamity_Live_Categories(Screen):
                         else:
                             self.session.openWithCallback(self.reload, liveplayer.XStreamity_StreamPlayer, str(next_url), str(streamtype))
                     else:
-                        # self.session.nav.playService(self.reference)
+                        self._last_playing_url = str(next_url)
+                        self._last_playing_streamtype = str(streamtype)
+                        try:
+                            self._last_playing_name = str(glob.currentchannellist[glob.currentchannellistindex][0])
+                            self._last_playing_channellist = list(glob.currentchannellist)
+                            self._last_playing_index = int(glob.currentchannellistindex)
+                        except Exception:
+                            pass
                         self.session.openWithCallback(self.reload, liveplayer.XStreamity_StreamPlayer, str(next_url), str(streamtype))
 
                     self["category_actions"].setEnabled(False)
@@ -1614,7 +1644,38 @@ class XStreamity_Live_Categories(Screen):
                 else:
                     self.createSetup()
 
+    def returnToPlayingFullscreen(self):
+        playing = self.session.nav.getCurrentlyPlayingServiceReference()
+        url = getattr(self, "_last_playing_url", "")
+        stype = getattr(self, "_last_playing_streamtype", "4097")
+        if not playing or not url:
+            self.session.open(
+                MessageBox,
+                "No Live channel is currently playing in the preview window.\nSelect a channel with OK first.",
+                MessageBox.TYPE_INFO,
+                timeout=4,
+            )
+            return
+        try:
+            if getattr(self, "_last_playing_channellist", None):
+                glob.currentchannellist = list(self._last_playing_channellist)
+                glob.currentchannellistindex = int(getattr(self, "_last_playing_index", 0) or 0)
+        except Exception:
+            pass
+        from . import liveplayer
+        self.session.openWithCallback(self.reload, liveplayer.XStreamity_StreamPlayer, str(url), str(stype))
+
     def reload(self):
+        try:
+            if glob.currentchannellist and 0 <= glob.currentchannellistindex < len(glob.currentchannellist):
+                cur_ch = glob.currentchannellist[glob.currentchannellistindex]
+                self._last_playing_name = str(cur_ch[0])
+                self._last_playing_channellist = list(glob.currentchannellist)
+                self._last_playing_index = int(glob.currentchannellistindex)
+                if len(cur_ch) > 3 and cur_ch[3]:
+                    self._last_playing_url = str(cur_ch[3])
+        except Exception:
+            pass
         if debugs:
             print("*** reload ***")
 

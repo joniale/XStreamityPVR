@@ -147,7 +147,11 @@ class DownloadQueueScreen(Screen):
     def refreshUI(self, force_index=None):
         items = self.queue_mgr.get_items()
         dl_dir = self.queue_mgr.get_download_dir()
-        total_known = sum(int(x.get("total_bytes", 0) or 0) for x in items if x["status"] != STATUS_COMPLETED)
+        total_known = sum(
+            int(x.get("total_bytes") or x.get("estimated_bytes") or 0)
+            for x in items
+            if x["status"] != STATUS_COMPLETED
+        )
         pending_count = sum(1 for x in items if x["status"] in (STATUS_PENDING, STATUS_PAUSED, STATUS_PAUSED_TIMER, STATUS_DOWNLOADING))
         self["hdd_label"].setText("{}  |  Queued: {} ({})".format(_disk_summary(dl_dir), pending_count, _fmt_size(total_known) if total_known else "?"))
 
@@ -197,12 +201,20 @@ class DownloadQueueScreen(Screen):
         for pos, it in enumerate(items, start=1):
             tag = status_tags.get(it["status"], it["status"])
             dl_sz = _fmt_size(it.get("downloaded_bytes", 0))
-            tot = it.get("total_bytes", 0)
-            sz_txt = "{}/{}".format(dl_sz, _fmt_size(tot)) if tot > 0 else "{}/?".format(dl_sz)
+            tot = int(it.get("total_bytes", 0) or 0)
+            est = int(it.get("estimated_bytes", 0) or 0)
+            if tot > 0:
+                sz_txt = "{}/{}".format(dl_sz, _fmt_size(tot))
+            elif est > 0:
+                sz_txt = "{}/~{} est".format(dl_sz, _fmt_size(est))
+            else:
+                sz_txt = "{}/?".format(dl_sz)
             meta_parts = []
             dur_txt = _fmt_dur(it.get("duration", 0))
             if dur_txt:
                 meta_parts.append(dur_txt)
+            if it.get("resolution"):
+                meta_parts.append(str(it["resolution"]))
             if it.get("year"):
                 meta_parts.append(str(it["year"]))
             meta_str = (" | " + " | ".join(meta_parts)) if meta_parts else ""
@@ -218,8 +230,25 @@ class DownloadQueueScreen(Screen):
             self["queue_list"].moveToIndex(cur_idx)
 
     def probeSizes(self):
+        cm = ConnectionManager.get_instance()
+        summary = cm.get_status_summary()
+        if summary.get("active_count", 0) > 0 or summary.get("external_iptv"):
+            self.session.openWithCallback(
+                self._onStopAndProbe,
+                MessageBox,
+                "An active IPTV playback/download is using the line.\nStop playback and probe missing sizes now?",
+                MessageBox.TYPE_YESNO,
+                default=True,
+            )
+            return
         self.queue_mgr.probe_missing_sizes_async(on_done=lambda: None)
         self.refreshUI()
+
+    def _onStopAndProbe(self, answer):
+        if answer:
+            ConnectionManager.get_instance().force_release_all(stop_external=True, apply_cooldown=True)
+            self.queue_mgr.probe_missing_sizes_async(on_done=lambda: None)
+            self.refreshUI()
 
     def toggleStartPause(self):
         if self.queue_mgr.is_running() and not self.queue_mgr.is_paused():

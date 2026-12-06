@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
 import threading
-import time
 
 from Components.ActionMap import ActionMap
 from Components.Label import Label
@@ -15,14 +14,13 @@ from ..core.download_queue import fetch_remote_content_length
 from ..core.pvr_config import get_setting, is_single_connection_enforced
 
 
-def _fmt_size(n):
+def _fmt_size(n, estimated=False):
     n = float(n or 0)
     if n <= 0:
         return "? size"
     gb = n / (1024.0 ** 3)
-    if gb >= 1.0:
-        return "{:.2f} GB".format(gb)
-    return "{:.1f} MB".format(n / (1024.0 ** 2))
+    txt = "{:.2f} GB".format(gb) if gb >= 1.0 else "{:.1f} MB".format(n / (1024.0 ** 2))
+    return "~{} est".format(txt) if estimated else txt
 
 
 def _fmt_dur(minutes):
@@ -119,19 +117,26 @@ class BatchSelectQueueScreen(Screen):
                 mark = "[X]" if idx in self.selected else "[ ]"
                 dtype = str(e.get("dtype", "vod")).upper()
                 sz = int(e.get("total_bytes", 0) or 0)
-                if idx in self.selected and sz > 0:
-                    selected_bytes += sz
+                est = int(e.get("estimated_bytes", 0) or 0)
+                if idx in self.selected:
+                    selected_bytes += (sz if sz > 0 else est)
                 parts = []
                 dur_txt = _fmt_dur(e.get("duration", 0))
                 if dur_txt:
                     parts.append(dur_txt)
+                if e.get("resolution"):
+                    parts.append(str(e["resolution"]))
                 if e.get("year"):
                     parts.append(str(e["year"]))
-                parts.append(_fmt_size(sz))
+                if sz > 0:
+                    parts.append(_fmt_size(sz, False))
+                elif est > 0:
+                    parts.append(_fmt_size(est, True))
                 if e.get("date_str"):
                     parts.append(str(e["date_str"]))
                 meta_txt = " | ".join(parts)
-                label = "{} [{}] {}  ({})".format(mark, dtype, e.get("title", ""), meta_txt)
+                suffix = "  ({})".format(meta_txt) if meta_txt else ""
+                label = "{} [{}] {}{}".format(mark, dtype, e.get("title", ""), suffix)
                 rows.append((label, idx))
 
             status_txt = self._probe_status
@@ -140,7 +145,7 @@ class BatchSelectQueueScreen(Screen):
         if rows and 0 <= cur < len(rows):
             self["items_list"].moveToIndex(cur)
 
-        size_note = " | Known: {}".format(_fmt_size(selected_bytes)) if selected_bytes > 0 else ""
+        size_note = " | Total: {}".format(_fmt_size(selected_bytes)) if selected_bytes > 0 else ""
         self["counter"].setText("{} / {} selected{}".format(len(self.selected), len(self.entries), size_note))
         if status_txt:
             self["subtitle"].setText(status_txt)
@@ -213,15 +218,24 @@ class BatchSelectQueueScreen(Screen):
         single = is_single_connection_enforced(self.playlist)
         summary = cm.get_status_summary()
         if single and (summary.get("active_count", 0) > 0 or summary.get("external_iptv")):
-            self.session.open(
+            self.session.openWithCallback(
+                lambda ans: self._onStopBgAndProbe(ans, indices),
                 MessageBox,
-                "1-Connection Mode: Line is busy with an active stream/download.\n"
-                "Cannot probe remote sizes right now without interrupting it.",
-                MessageBox.TYPE_WARNING,
-                timeout=5,
+                "1-Connection Mode: Background TV/stream is currently using the IPTV line.\n\n"
+                "Stop background playback and fetch remote file size(s) now?",
+                MessageBox.TYPE_YESNO,
+                default=True,
             )
             return
 
+        self._runProbeWorker(indices, single)
+
+    def _onStopBgAndProbe(self, answer, indices):
+        if answer:
+            ConnectionManager.get_instance().force_release_all(stop_external=True, apply_cooldown=True)
+            self._runProbeWorker(indices, is_single_connection_enforced(self.playlist))
+
+    def _runProbeWorker(self, indices, single):
         targets = [i for i in indices if int(self.entries[i].get("total_bytes", 0) or 0) <= 0]
         if not targets:
             self.session.open(MessageBox, "Size already known for selected item(s).", MessageBox.TYPE_INFO, timeout=3)
@@ -229,6 +243,7 @@ class BatchSelectQueueScreen(Screen):
 
         self._stop_probe.clear()
         self._probing = True
+        cm = ConnectionManager.get_instance()
 
         def _worker():
             try:
@@ -260,6 +275,9 @@ class BatchSelectQueueScreen(Screen):
                         if sz > 0:
                             with self._probe_lock:
                                 self.entries[idx]["total_bytes"] = sz
+                        else:
+                            with self._probe_lock:
+                                self._probe_status = "Server did not report Content-Length."
                     except Exception as e:
                         print("[XStreamityPVR][Batch] Probe error:", e)
                     finally:
@@ -269,7 +287,7 @@ class BatchSelectQueueScreen(Screen):
             finally:
                 with self._probe_lock:
                     self._probing = False
-                    if "busy" not in self._probe_status:
+                    if "busy" not in self._probe_status and "Content-Length" not in self._probe_status:
                         self._probe_status = ""
 
         threading.Thread(target=_worker, daemon=True).start()

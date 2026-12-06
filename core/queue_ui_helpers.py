@@ -20,7 +20,13 @@ from ..screens.download_queue_screen import DownloadQueueScreen
 from ..screens.pvr_hint_bar import ScreenHintWatcher
 
 
-def parse_duration_minutes(raw_duration):
+def parse_duration_minutes(raw_duration, raw_secs=0):
+    try:
+        secs = int(float(raw_secs or 0))
+        if secs > 0:
+            return max(1, int(round(secs / 60.0)))
+    except Exception:
+        pass
     if raw_duration is None:
         return 0
     if isinstance(raw_duration, (int, float)):
@@ -53,6 +59,41 @@ def extract_year(raw_date="", title_fallback=""):
     return ""
 
 
+def extract_resolution_and_estimate(info_dict, duration_min=0):
+    """Extract resolution label (4K/1080p/720p/SD) and estimated bytes from bitrate + duration."""
+    if not isinstance(info_dict, dict):
+        return "", 0
+    res = ""
+    video = info_dict.get("video")
+    if isinstance(video, dict):
+        try:
+            w = int(video.get("width", 0) or 0)
+            h = int(video.get("height", 0) or 0)
+            if h >= 2000 or w >= 3800:
+                res = "4K"
+            elif h >= 1000 or w >= 1900:
+                res = "1080p"
+            elif h >= 700 or w >= 1200:
+                res = "720p"
+            elif h > 0:
+                res = "{}p".format(h)
+        except Exception:
+            pass
+
+    est_bytes = 0
+    try:
+        dur_secs = int(float(info_dict.get("duration_secs", 0) or 0))
+        if dur_secs <= 0 and duration_min > 0:
+            dur_secs = int(duration_min) * 60
+        bitrate = float(info_dict.get("bitrate", 0) or 0)
+        if bitrate > 0 and dur_secs > 0:
+            kbps = bitrate / 1000.0 if bitrate > 200000 else bitrate
+            est_bytes = int((kbps * 1000.0 / 8.0) * dur_secs)
+    except Exception:
+        pass
+    return res, est_bytes
+
+
 def extract_vod_entries(main_list):
     entries = []
     for row in (main_list or []):
@@ -68,6 +109,8 @@ def extract_vod_entries(main_list):
                 "url": url,
                 "channel": "VOD",
                 "year": extract_year(added, title),
+                "resolution": "",
+                "estimated_bytes": 0,
                 "description": "",
                 "date_str": "",
                 "duration": 0,
@@ -77,7 +120,19 @@ def extract_vod_entries(main_list):
     return entries
 
 
-def extract_series_episode_entries(main_list, series_name="", season_name="", series_year=""):
+def extract_series_episode_entries(
+    main_list, series_name="", season_name="", series_year="", series_info=None, is_dict=True
+):
+    ep_info_map = {}
+    if isinstance(series_info, dict) and isinstance(series_info.get("episodes"), dict):
+        episodes_dict = series_info["episodes"]
+        key = str(season_name) if is_dict else int(season_name) if str(season_name).isdigit() else season_name
+        ep_list = episodes_dict.get(key) or episodes_dict.get(str(season_name)) or []
+        if isinstance(ep_list, list):
+            for ep in ep_list:
+                if isinstance(ep, dict) and ep.get("id") is not None:
+                    ep_info_map[str(ep["id"])] = ep
+
     entries = []
     for row in (main_list or []):
         try:
@@ -85,17 +140,27 @@ def extract_series_episode_entries(main_list, series_name="", season_name="", se
             url = str(row[3]).strip() if len(row) > 3 else ""
             if not url or url == "None":
                 continue
-            desc = str(row[6]).strip() if len(row) > 6 else ""
+            ep_id = str(row[4]).strip() if len(row) > 4 else ""
+            ep_raw = ep_info_map.get(ep_id, {})
+            ep_info = ep_raw.get("info", {}) if isinstance(ep_raw.get("info"), dict) else {}
+
+            desc = str(row[6]).strip() if len(row) > 6 else str(ep_info.get("plot", "") or "").strip()
             release_date = str(row[10]).strip() if len(row) > 10 else ""
-            dur = parse_duration_minutes(row[12]) if len(row) > 12 else 0
-            cont_ext = str(row[13]).strip() if len(row) > 13 else ""
+            raw_dur = row[12] if len(row) > 12 else ep_info.get("duration", "")
+            raw_secs = ep_info.get("duration_secs", 0)
+            dur = parse_duration_minutes(raw_dur, raw_secs)
+            cont_ext = str(row[13]).strip() if len(row) > 13 else str(ep_raw.get("container_extension", "") or "")
             yr = extract_year(release_date, series_year or title)
+            res, est_bytes = extract_resolution_and_estimate(ep_info, dur)
+
             entries.append({
                 "dtype": "series",
                 "title": title,
                 "series_name": str(series_name or "").strip(),
                 "season": str(season_name or "").strip(),
                 "year": yr,
+                "resolution": res,
+                "estimated_bytes": est_bytes,
                 "container_ext": cont_ext,
                 "url": url,
                 "channel": str(series_name or "Series").strip(),
@@ -149,6 +214,8 @@ def extract_catchup_entries(main_current, epg_list, host, username, password):
                 "url": playurl,
                 "channel": channel,
                 "year": str(current_year),
+                "resolution": "",
+                "estimated_bytes": 0,
                 "description": desc,
                 "date_str": date2,
                 "duration": parse_duration_minutes(duration),
@@ -200,6 +267,22 @@ def attach_catchup_hint(screen):
         except Exception:
             pass
         return "Catch-Up Channels | Press RIGHT to focus Programs list, then REC/5 to Queue or 6 for Batch"
+    screen._pvr_hint_watcher = ScreenHintWatcher(screen, _provider)
+
+
+def attach_live_hint(screen):
+    def _provider():
+        playing_name = getattr(screen, "_last_playing_name", "")
+        has_preview = False
+        try:
+            has_preview = bool(screen.session.nav.getCurrentlyPlayingServiceReference()) and bool(getattr(screen, "_last_playing_url", ""))
+        except Exception:
+            pass
+        if has_preview and playing_name:
+            return "Live TV | [1] or [Long-GREEN] or [SUBTITLE]: Fullscreen ({})  |  REC/5: Record".format(playing_name[:35])
+        if getattr(screen, "level", 1) == 1:
+            return "Live Categories | Open category (OK) to browse channels & EPG"
+        return "Live Channels | OK: Preview / Fullscreen  |  INFO/EPG: Guide  |  REC/5: Record"
     screen._pvr_hint_watcher = ScreenHintWatcher(screen, _provider)
 
 
@@ -369,10 +452,12 @@ def handle_download_action(session, single_entry, all_entries, playlist, header_
         meta = []
         if single_entry.get("duration"):
             meta.append("{}m".format(single_entry["duration"]))
+        if single_entry.get("resolution"):
+            meta.append(str(single_entry["resolution"]))
         if single_entry.get("year"):
             meta.append(str(single_entry["year"]))
         if meta:
-            title_parts.append("({} | {})".format(single_entry.get("title", "")[:35], " / ".join(meta)))
+            title_parts.append("({} | {})".format(single_entry.get("title", "")[:30], " / ".join(meta)))
 
     def _on_choice(ans):
         if not ans:
