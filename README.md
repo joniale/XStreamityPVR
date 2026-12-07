@@ -72,7 +72,6 @@ An advanced **Enigma2 / OpenViX PVR, Buffer-Record-Play, EPG Scheduler & Sequent
 ## Support & Donations
 If this project saves your single-connection IPTV line, feel free to support development:
 * **Ko-fi:** https://ko-fi.com/joniale
-* **Buy Me a Coffee:** https://buymeacoffee.com/joniale
 
 ---
 
