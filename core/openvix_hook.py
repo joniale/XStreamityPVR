@@ -1,0 +1,363 @@
+# -*- coding: utf-8 -*-
+import time
+from urllib.parse import unquote
+
+from enigma import eEPGCache
+from Screens.MessageBox import MessageBox
+from ServiceReference import ServiceReference
+import Tools.Notifications as Notifications
+
+from .connection_manager import ConnectionManager
+from .live_pvr_helpers import handle_live_record_menu, start_buffer_record_play
+from .live_pvr_session import LivePVRSessionManager
+from .pvr_config import SAFE_MODE_ALWAYS, get_setting
+
+_INSTALLED = False
+
+
+def extract_iptv_info_from_sref(sref):
+    """
+    Detect if an Enigma2 eServiceReference is an IPTV bouquet stream
+    (excluding local PVR tailer 127.0.0.1:.../stream.ts and local HDD files).
+    """
+    if sref is None:
+        return None
+    try:
+        ref_str = sref.toString()
+    except Exception:
+        return None
+    if not ref_str:
+        return None
+
+    lower = ref_str.lower()
+    if "127.0.0.1" in lower and "/stream.ts" in lower:
+        return None
+    if ":/" in ref_str and ("/media/" in ref_str or "/tmp/" in ref_str) and "http" not in lower:
+        return None
+
+    is_iptv = (
+        "http%3a" in lower
+        or "https%3a" in lower
+        or "http://" in lower
+        or "https://" in lower
+        or "rtsp%3a" in lower
+        or "rtmp%3a" in lower
+    )
+    if not is_iptv:
+        return None
+
+    parts = ref_str.split(":")
+    url_raw = ""
+    name_tail = ""
+    if len(parts) >= 11:
+        for idx in range(10, len(parts)):
+            seg_low = parts[idx].lower()
+            if seg_low.startswith(("http%3a", "https%3a", "http", "https", "rtsp", "rtmp")):
+                url_raw = parts[idx]
+                if idx + 1 < len(parts):
+                    name_tail = ":".join(parts[idx + 1:])
+                break
+        if not url_raw:
+            url_raw = parts[10]
+
+    url = unquote(url_raw).strip()
+    if not url.lower().startswith(("http://", "https://", "rtsp://", "rtmp://")):
+        return None
+
+    try:
+        ch_name = ServiceReference(sref).getServiceName() or name_tail or "OpenViX IPTV"
+    except Exception:
+        ch_name = name_tail or "OpenViX IPTV"
+
+    return {
+        "url": url,
+        "channel_name": str(ch_name).strip(),
+        "service_ref_str": ref_str,
+    }
+
+
+def _lookup_epg_event(sref):
+    title = ""
+    desc = ""
+    try:
+        epg = eEPGCache.getInstance()
+        evt = epg.lookupEventTime(sref, -1, 0)
+        if evt is not None:
+            title = str(evt.getEventName() or "").strip()
+            desc = str(evt.getShortDescription() or evt.getExtendedDescription() or "").strip()
+    except Exception:
+        pass
+    return title, desc
+
+
+def _build_virtual_bouquet_playlist(url):
+    return {
+        "playlist_info": {"host": url, "username": "openvix", "name": "OpenViX Bouquet"},
+        "user_info": {"max_connections": "1"},
+        "pvr_forced_mode": SAFE_MODE_ALWAYS,
+    }
+
+
+def _is_in_standby():
+    try:
+        from Screens import Standby
+        return Standby.inStandby is not None
+    except Exception:
+        return False
+
+
+def _patch_existing_infobar_actionmap(wrapper_fn):
+    """Rebind already-instantiated InfoBar.instance['InstantRecordActions'] if present."""
+    try:
+        from Screens.InfoBar import InfoBar
+        ib = getattr(InfoBar, "instance", None)
+        if ib is None:
+            return
+        for key in ("InstantRecordActions", "instantRecordActions"):
+            am = ib.get(key) if hasattr(ib, "get") else None
+            if am is None and key in ib:
+                am = ib[key]
+            if am is not None and hasattr(am, "actions") and "instantRecord" in am.actions:
+                val = am.actions["instantRecord"]
+                bound = lambda sref=None, _ib=ib: wrapper_fn(_ib, sref)
+                if isinstance(val, tuple):
+                    am.actions["instantRecord"] = (bound, val[1])
+                else:
+                    am.actions["instantRecord"] = bound
+                print("[XStreamityPVR][OpenViXHook] Rebound live InfoBar InstantRecordActions.")
+    except Exception as e:
+        print("[XStreamityPVR][OpenViXHook] Rebind InfoBar actions note:", e)
+
+
+def install_openvix_hooks(session):
+    global _INSTALLED
+    if _INSTALLED:
+        return
+
+    try:
+        from Screens.InfoBarGenerics import InfoBarInstantRecord
+        import RecordTimer as RTModule
+
+        orig_instant_record = InfoBarInstantRecord.instantRecord
+        orig_do_activate = RTModule.RecordTimer.doActivate
+        orig_entry_activate = RTModule.RecordTimerEntry.activate
+
+        def _hooked_instant_record(self, serviceRef=None):
+            if not get_setting("intercept_openvix_iptv_rec", False):
+                return orig_instant_record(self, serviceRef)
+
+            try:
+                target_ref = serviceRef
+                if target_ref is None and hasattr(self, "session") and self.session is not None:
+                    target_ref = self.session.nav.getCurrentlyPlayingServiceReference()
+                iptv_info = extract_iptv_info_from_sref(target_ref)
+            except Exception as e:
+                print("[XStreamityPVR][OpenViXHook] instantRecord inspect error:", e)
+                iptv_info = None
+
+            if iptv_info is None:
+                return orig_instant_record(self, serviceRef)
+
+            epg_title, epg_desc = _lookup_epg_event(target_ref)
+            pl = _build_virtual_bouquet_playlist(iptv_info["url"])
+            sess = getattr(self, "session", None) or session
+
+            def _show_menu():
+                handle_live_record_menu(
+                    sess,
+                    pl,
+                    iptv_info["url"],
+                    iptv_info["channel_name"],
+                    epg_title=epg_title,
+                    epg_desc=epg_desc,
+                    category_name="OpenViX Bouquet",
+                )
+
+            pvr_mgr = LivePVRSessionManager.get_instance()
+            if pvr_mgr.is_recording():
+                _show_menu()
+                return
+
+            msg = (
+                "[XStreamityPVR Experimental Interceptor]\n"
+                "(Disable anytime in XStreamityPVR -> PVR Settings)\n\n"
+                "IPTV Bouquet detected: {}\n"
+                "To protect your single IPTV connection, OpenViX native recording is replaced by "
+                "XStreamityPVR (12s buffer -> local PVR playback).\n\n"
+                "Continue with XStreamityPVR recording menu?"
+            ).format(iptv_info["channel_name"])
+
+            sess.openWithCallback(
+                lambda ans: _show_menu() if ans else None,
+                MessageBox,
+                msg,
+                MessageBox.TYPE_YESNO,
+                default=True,
+            )
+
+        def _handle_iptv_timer_entry(rt_self, w, dosave=True):
+            try:
+                sref = getattr(w, "service_ref", None)
+                sref_obj = getattr(sref, "ref", sref)
+                iptv_info = extract_iptv_info_from_sref(sref_obj)
+            except Exception:
+                iptv_info = None
+
+            if iptv_info is None or getattr(w, "justplay", False):
+                return None
+
+            now = time.time()
+            StateWaiting = getattr(RTModule.RecordTimerEntry, "StateWaiting", 0)
+            StatePrepared = getattr(RTModule.RecordTimerEntry, "StatePrepared", 1)
+            StateRunning = getattr(RTModule.RecordTimerEntry, "StateRunning", 2)
+            StateEnded = getattr(RTModule.RecordTimerEntry, "StateEnded", 3)
+
+            if getattr(w, "_xspvr_running", False):
+                if now >= float(getattr(w, "end", 0)) or w.state == StateEnded:
+                    w._xspvr_running = False
+                    LivePVRSessionManager.get_instance().stop_recording("OPENVIX_TIMER_END")
+                    w.state = StateEnded
+                    try:
+                        if getattr(w, "repeated", 0):
+                            w.processRepeated()
+                        if rt_self and w in rt_self.timer_list:
+                            rt_self.timer_list.remove(w)
+                        if rt_self:
+                            rt_self.processed_timers.append(w)
+                            rt_self.stateChanged(w)
+                            if dosave:
+                                rt_self.saveTimer()
+                    except Exception as e:
+                        print("[XStreamityPVR][OpenViXHook] finish timer cleanup error:", e)
+                    return True
+                w.next_activation = int(getattr(w, "end", now + 60))
+                return False
+
+            if w.state in (StateWaiting, StatePrepared) and not getattr(w, "_xspvr_prompted", False):
+                w._xspvr_prompted = True
+                pl = _build_virtual_bouquet_playlist(iptv_info["url"])
+                ch_name = iptv_info["channel_name"]
+                evt_title = str(getattr(w, "name", "") or "").strip()
+                evt_desc = str(getattr(w, "description", "") or "").strip()
+                pvr_mgr = LivePVRSessionManager.get_instance()
+                cm = ConnectionManager.get_instance()
+
+                def _cancel_ovix_timer(reason_txt):
+                    w.state = StateEnded
+                    try:
+                        w.log(0, "[XStreamityPVR] " + reason_txt)
+                        if rt_self and w in rt_self.timer_list:
+                            rt_self.timer_list.remove(w)
+                        if rt_self:
+                            rt_self.processed_timers.append(w)
+                            rt_self.stateChanged(w)
+                            if dosave:
+                                rt_self.saveTimer()
+                    except Exception:
+                        pass
+
+                def _start_ovix_bg():
+                    cm.force_release_all(stop_external=True, apply_cooldown=True)
+                    ok = pvr_mgr.start_live_recording(
+                        session=session,
+                        playlist=pl,
+                        stream_url=iptv_info["url"],
+                        channel_name=ch_name,
+                        epg_title=evt_title,
+                        epg_description=evt_desc,
+                        category_name="OpenViX Timer",
+                        is_timer=True,
+                    )
+                    if ok:
+                        w._xspvr_running = True
+                        w.state = StateRunning
+                        w.next_activation = int(getattr(w, "end", now + 60))
+                        try:
+                            if rt_self:
+                                rt_self.stateChanged(w)
+                                if dosave:
+                                    rt_self.saveTimer()
+                        except Exception:
+                            pass
+                    else:
+                        _cancel_ovix_timer("Failed to start StreamRecorder")
+
+                def _start_ovix_watch_12s():
+                    w._xspvr_running = True
+                    w.state = StateRunning
+                    w.next_activation = int(getattr(w, "end", now + 60))
+                    try:
+                        if rt_self:
+                            rt_self.stateChanged(w)
+                            if dosave:
+                                rt_self.saveTimer()
+                    except Exception:
+                        pass
+                    start_buffer_record_play(
+                        session,
+                        pl,
+                        iptv_info["url"],
+                        ch_name,
+                        epg_title=evt_title,
+                        epg_desc=evt_desc,
+                        category_name="OpenViX Timer",
+                        watch_after_buffer=True,
+                    )
+
+                ext_playing = cm.check_external_iptv_service()
+                if _is_in_standby() or (not ext_playing and not pvr_mgr.is_recording()):
+                    _start_ovix_bg()
+                    return True
+
+                timeout_sec = int(get_setting("conflict_dialog_sec", 30) or 30)
+                default_timer = get_setting("conflict_default_action", "prioritize_timer") == "prioritize_timer"
+                msg = (
+                    "[XStreamityPVR OpenViX Timer Interceptor]\n"
+                    "(Disable in XStreamityPVR -> PVR Settings)\n\n"
+                    "Scheduled IPTV Timer: {} - {}\n\n"
+                    "To record with 1 connection, TV must switch to this recording "
+                    "(12s buffer -> local PVR playback).\n"
+                    "Switch channel and start recording now? (No = Cancel this timer)"
+                ).format(ch_name, evt_title)
+
+                def _on_user_choice(ans=None):
+                    if ans is True:
+                        _start_ovix_watch_12s()
+                    else:
+                        _cancel_ovix_timer("Cancelled by user")
+
+                Notifications.AddNotificationWithCallback(
+                    _on_user_choice,
+                    MessageBox,
+                    msg,
+                    MessageBox.TYPE_YESNO,
+                    timeout=timeout_sec,
+                    default=default_timer,
+                )
+                return True
+
+            return False
+
+        def _hooked_do_activate(rt_self, w, dosave=True):
+            if get_setting("intercept_openvix_iptv_rec", False):
+                handled = _handle_iptv_timer_entry(rt_self, w, dosave=dosave)
+                if handled is not None:
+                    return handled
+            return orig_do_activate(rt_self, w, dosave)
+
+        def _hooked_entry_activate(entry_self):
+            if get_setting("intercept_openvix_iptv_rec", False):
+                rt_inst = getattr(session.nav, "RecordTimer", None) if session and getattr(session, "nav", None) else None
+                handled = _handle_iptv_timer_entry(rt_inst, entry_self, dosave=True)
+                if handled is not None:
+                    return handled
+            return orig_entry_activate(entry_self)
+
+        InfoBarInstantRecord.instantRecord = _hooked_instant_record
+        _patch_existing_infobar_actionmap(_hooked_instant_record)
+        RTModule.RecordTimer.doActivate = _hooked_do_activate
+        RTModule.RecordTimerEntry.activate = _hooked_entry_activate
+        _INSTALLED = True
+        print("[XStreamityPVR][OpenViXHook] Runtime hooks installed cleanly.")
+    except Exception as e:
+        print("[XStreamityPVR][OpenViXHook] Failed to install hooks:", e)

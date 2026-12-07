@@ -29,16 +29,19 @@ DEFAULT_PVR_SETTINGS = {
     "min_free_gb": 2.0,
     "conflict_precheck_sec": 60,
     "conflict_dialog_sec": 30,
-    "conflict_default_action": "prioritize_timer",  # "prioritize_timer" | "prioritize_current"
+    "conflict_default_action": "prioritize_timer",
     "max_reconnect_attempts": 8,
     "download_concurrent_multi": 1,
-    "queue_autostart_mode": QUEUE_AUTOSTART_ASK,  # "ask" | "auto" | "manual"
+    "queue_autostart_mode": QUEUE_AUTOSTART_ASK,
     "auto_remove_completed_queue": False,
+    "intercept_openvix_iptv_rec": False,
+    "live_record_compression": "copy",
+    "meta_title_style": "epg_first",  # "epg_first" | "full_dated"
     "record_dir": PVR_ROOT_DIR,
     "download_dir": PVR_ROOT_DIR,
     "recordings_browser_dir": PVR_ROOT_DIR,
     "epg_cache_dir": USB_DIR,
-    "playlist_modes": {},  # {playlist_key: "auto" | "always_single" | "disabled"}
+    "playlist_modes": {},
 }
 
 _cfg_lock = threading.RLock()

@@ -4,6 +4,7 @@ import os
 from Components.ActionMap import ActionMap
 from Components.ConfigList import ConfigListScreen
 from Components.Label import Label
+from Components.Pixmap import Pixmap
 from Components.config import (
     ConfigDirectory,
     ConfigSelection,
@@ -32,19 +33,20 @@ from ..core.pvr_config import (
 
 class PVRSettingsScreen(ConfigListScreen, Screen):
     skin = """
-    <screen name="XStreamityPVR_Settings" position="0,0" size="1920,1080" backgroundColor="#0d1117" flags="wfNoBorder">
-        <eLabel position="120,70" size="1680,940" backgroundColor="#161b22" zPosition="0" />
+    <screen name="XStreamityPVR_Settings" position="0,0" size="1920,1080" backgroundColor="#000d1117" flags="wfNoBorder">
+        <eLabel position="120,70" size="1680,940" backgroundColor="#00161b22" zPosition="0" />
         <eLabel position="120,70" size="1680,6" backgroundColor="#1f6feb" zPosition="1" />
 
-        <widget name="title" position="160,95" size="1600,60" font="Regular;42" foregroundColor="#f0f6fc" backgroundColor="#161b22" transparent="1" zPosition="2" />
-        <widget name="hint" position="160,160" size="1600,45" font="Regular;26" foregroundColor="#8b949e" backgroundColor="#161b22" transparent="1" zPosition="2" />
+        <widget name="title" position="160,95" size="1600,60" font="Regular;42" foregroundColor="#f0f6fc" backgroundColor="#00161b22" transparent="1" zPosition="2" />
+        <widget name="hint" position="160,160" size="1600,45" font="Regular;26" foregroundColor="#8b949e" backgroundColor="#00161b22" transparent="1" zPosition="2" />
         <eLabel position="160,215" size="1600,2" backgroundColor="#30363d" zPosition="2" />
 
-        <widget name="config" position="160,235" size="1600,640" font="Regular;30" itemHeight="52" foregroundColor="#e6edf3" backgroundColor="#161b22" scrollbarMode="showOnDemand" zPosition="2" />
+        <widget name="config" position="160,235" size="1600,640" font="Regular;30" itemHeight="52" foregroundColor="#e6edf3" backgroundColor="#00161b22" scrollbarMode="showOnDemand" zPosition="2" />
+        <widget name="HelpWindow" position="0,0" size="1,1" transparent="1" zPosition="3" />
 
         <eLabel position="160,895" size="1600,2" backgroundColor="#30363d" zPosition="2" />
-        <widget name="key_red" position="160,920" size="400,55" font="Regular;30" foregroundColor="#ff7b72" backgroundColor="#161b22" valign="center" transparent="1" zPosition="2" />
-        <widget name="key_green" position="1360,920" size="400,55" font="Regular;30" foregroundColor="#3fb950" backgroundColor="#161b22" halign="right" valign="center" transparent="1" zPosition="2" />
+        <widget name="key_red" position="160,920" size="400,55" font="Regular;30" foregroundColor="#ff7b72" backgroundColor="#00161b22" valign="center" transparent="1" zPosition="2" />
+        <widget name="key_green" position="1360,920" size="400,55" font="Regular;30" foregroundColor="#3fb950" backgroundColor="#00161b22" halign="right" valign="center" transparent="1" zPosition="2" />
     </screen>
     """
 
@@ -55,6 +57,8 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
 
         self["title"] = Label("PVR & Download Settings")
         self["hint"] = Label("Press OK on folder entries to browse HDD/USB directories. Press GREEN to save.")
+        self["HelpWindow"] = Pixmap()
+        self["HelpWindow"].hide()
         self["key_red"] = Label("Cancel")
         self["key_green"] = Label("Save")
 
@@ -96,6 +100,27 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
             ],
         ))
         self.autoRemoveDoneCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("auto_remove_completed_queue", False))))
+        self.interceptOpenViXCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("intercept_openvix_iptv_rec", False))))
+
+        meta_choices = [
+            ("epg_first", "Program - Channel (Best for OpenViX MovieList)"),
+            ("full_dated", "Date - [Category] Channel - Program"),
+        ]
+        cur_meta = str(self.pvr_cfg.get("meta_title_style", "epg_first"))
+        if cur_meta not in [c[0] for c in meta_choices]:
+            cur_meta = "epg_first"
+        self.metaStyleCfg = NoSave(ConfigSelection(default=cur_meta, choices=meta_choices))
+
+        comp_choices = [
+            ("copy", "None - Original .ts Copy (0% CPU, 100% Quality, Recommended)"),
+            ("strip_tracks", "[Experimental] Strip Extra Audio/Teletext PIDs (0% Loss, -5..15%)"),
+            ("x264_720p25", "[Experimental CPU] Re-encode 720p25 H.264 (High CPU load)"),
+            ("x264_480p25", "[Experimental CPU] Re-encode 480p25 H.264 (Small Size, Lower Quality)"),
+        ]
+        cur_comp = str(self.pvr_cfg.get("live_record_compression", "copy"))
+        if cur_comp not in [c[0] for c in comp_choices]:
+            cur_comp = "copy"
+        self.liveCompCfg = NoSave(ConfigSelection(default=cur_comp, choices=comp_choices))
 
         delay_choices = [("0.5", "0.5 s"), ("1.0", "1.0 s"), ("1.5", "1.5 s (Recommended)"), ("2.0", "2.0 s"), ("3.0", "3.0 s")]
         cur_delay = str(self.pvr_cfg.get("release_delay_sec", 1.5))
@@ -125,8 +150,11 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
             getConfigListEntry("Live Recordings Folder (.ts):", self.recordDirCfg),
             getConfigListEntry("VOD / Series / Catch-Up Root Folder:", self.downloadDirCfg),
             getConfigListEntry("Recordings Browser Start Folder:", self.browserDirCfg),
+            getConfigListEntry("MovieList Meta Title Format:", self.metaStyleCfg),
             getConfigListEntry("When Adding Items to Download Queue:", self.autostartCfg),
             getConfigListEntry("Auto-remove Completed Items from Queue:", self.autoRemoveDoneCfg),
+            getConfigListEntry("[Experimental] Intercept OpenViX Bouquet IPTV REC/Timers:", self.interceptOpenViXCfg),
+            getConfigListEntry("Live Recording Compression [Experimental]:", self.liveCompCfg),
             getConfigListEntry("Socket Release Courtesy Delay:", self.releaseDelayCfg),
             getConfigListEntry("Live Buffer Countdown (min 12s):", self.bufferSecCfg),
             getConfigListEntry("Max Live Recording Limit (minutes):", self.maxRecMinCfg),
@@ -168,8 +196,11 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         self.pvr_cfg["record_dir"] = self.recordDirCfg.value.rstrip("/") or PVR_ROOT_DIR
         self.pvr_cfg["download_dir"] = self.downloadDirCfg.value.rstrip("/") or PVR_ROOT_DIR
         self.pvr_cfg["recordings_browser_dir"] = self.browserDirCfg.value.rstrip("/") or PVR_ROOT_DIR
+        self.pvr_cfg["meta_title_style"] = self.metaStyleCfg.value
         self.pvr_cfg["queue_autostart_mode"] = self.autostartCfg.value
         self.pvr_cfg["auto_remove_completed_queue"] = bool(self.autoRemoveDoneCfg.value)
+        self.pvr_cfg["intercept_openvix_iptv_rec"] = bool(self.interceptOpenViXCfg.value)
+        self.pvr_cfg["live_record_compression"] = self.liveCompCfg.value
         self.pvr_cfg["release_delay_sec"] = float(self.releaseDelayCfg.value)
         self.pvr_cfg["buffer_countdown_sec"] = max(12, int(self.bufferSecCfg.value))
         self.pvr_cfg["max_record_minutes"] = int(self.maxRecMinCfg.value)

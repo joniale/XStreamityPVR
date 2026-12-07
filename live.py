@@ -278,6 +278,8 @@ class XStreamity_Live_Categories(Screen):
             "channelDown": self.pageDown,
             "0": self.reset,
             "1": self.returnToPlayingFullscreen,
+            "3": self.openEPGSearch,
+            "4": self.openTimersScreen,
             "greenlong": self.returnToPlayingFullscreen,
             "subtitleSelection": self.returnToPlayingFullscreen,
             "OKLong": self.returnToPlayingFullscreen,
@@ -310,6 +312,8 @@ class XStreamity_Live_Categories(Screen):
             "0": self.reset,
             "menu": menu_handler,
             "1": self.returnToPlayingFullscreen,
+            "3": self.openEPGSearch,
+            "4": self.openTimersScreen,
             "greenlong": self.returnToPlayingFullscreen,
             "subtitleSelection": self.returnToPlayingFullscreen,
             "OKLong": self.returnToPlayingFullscreen,
@@ -1524,6 +1528,7 @@ class XStreamity_Live_Categories(Screen):
             if self.level == 1:
                 if self.list1:
                     self._pvr_category_name = str(self["main_list"].getCurrent()[0]).strip()
+                    glob.pvr_category_name = self._pvr_category_name
                     category_id = self["main_list"].getCurrent()[3]
 
                     next_url = "{0}&action=get_live_streams&category_id={1}".format(self.player_api, category_id)
@@ -2192,8 +2197,62 @@ class XStreamity_Live_Categories(Screen):
             epg_desc=epg_desc,
             category_name=getattr(self, "_pvr_category_name", ""),
             user_agent=str(cfg.useragent.value),
-            on_legacy_timer=lambda: self._legacyDownloadStream(limitEvent),
+            on_legacy_timer=self._openPVRTimerFromCurrent,
             on_done=self.reload,
+        )
+
+    def openEPGSearch(self):
+        from .screens.epg_search import EPGSearchScreen
+        self.session.open(EPGSearchScreen, glob.active_playlist)
+
+    def openTimersScreen(self):
+        from .screens.timers_screen import TimersScreen
+        self.session.open(TimersScreen, glob.active_playlist)
+
+    def _openPVRTimerFromCurrent(self):
+        cur = self["main_list"].getCurrent()
+        if not cur:
+            return
+        ch_name = str(cur[0]).strip()
+        stream_url = str(cur[3]).strip() if len(cur) > 3 else ""
+        epg_id = str(cur[4]).strip() if len(cur) > 4 else ""
+        idx = self["main_list"].getIndex()
+        begin = int(time.time()) + 60
+        end = begin + 3600
+        title = ch_name + " Recording"
+        desc = ""
+        try:
+            if self.showingshortEPG and self.epgshortlist:
+                eidx = self["epg_short_list"].getIndex()
+                row = self.epgshortlist[eidx]
+                title = str(row[0] or title).strip()
+                desc = str(row[3] or "").strip()
+                begin = int(row[7] or begin)
+                end = int(row[8] or end)
+            elif len(self.epglist) > idx:
+                row = self.epglist[idx]
+                title = str(row[3] or row[0] or title).strip()
+                desc = str(row[4] or "").strip()
+                if row[9]:
+                    begin = int(row[9])
+                if row[10]:
+                    end = int(row[10])
+        except Exception:
+            pass
+        from .screens.timer_editor import TimerEditorScreen
+        self.session.open(
+            TimerEditorScreen,
+            {
+                "playlist": glob.active_playlist,
+                "channel_name": ch_name,
+                "category_name": getattr(self, "_pvr_category_name", ""),
+                "stream_url": stream_url,
+                "epg_channel_id": epg_id,
+                "title": title,
+                "description": desc,
+                "start_ts": begin,
+                "end_ts": end,
+            },
         )
 
     def _legacyDownloadStream(self, limitEvent=True):

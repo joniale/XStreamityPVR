@@ -200,6 +200,8 @@ class XStreamity_MainMenu(Screen):
         if self.playlists_all:
             self.list.extend([
                 [1, _("Playlists")],
+                [10, _("EPG Global Search & Schedule")],
+                [11, _("PVR Timers & AutoTimers")],
                 [7, _("Download Queue (PVR)")],
                 [8, _("Recordings (HDD)")],
                 [6, _("Dummy Channel Mode (0 Connections / SSH)")],
@@ -210,6 +212,7 @@ class XStreamity_MainMenu(Screen):
         else:
             self.list.extend([
                 [3, _("Add Playlist")],
+                [11, _("PVR Timers & AutoTimers")],
                 [7, _("Download Queue (PVR)")],
                 [8, _("Recordings (HDD)")],
                 [6, _("Dummy Channel Mode (0 Connections / SSH)")],
@@ -255,6 +258,28 @@ class XStreamity_MainMenu(Screen):
         from .screens.pvr_settings_screen import PVRSettingsScreen
         self.session.openWithCallback(self.start, PVRSettingsScreen)
 
+    def _pick_playlist_then(self, title, on_chosen):
+        if glob.active_playlist and glob.active_playlist.get("playlist_info"):
+            on_chosen(glob.active_playlist)
+            return
+        if not self.playlists_all:
+            self.session.open(MessageBox, "No playlists configured yet.", MessageBox.TYPE_INFO, timeout=4)
+            return
+        if len(self.playlists_all) == 1:
+            on_chosen(self.playlists_all[0])
+            return
+        choices = [((p.get("playlist_info", {}) or {}).get("name", "Playlist"), p) for p in self.playlists_all]
+        self.session.openWithCallback(lambda ans: on_chosen(ans[1]) if ans else None, ChoiceBox, title=title, list=choices)
+
+    def epgSearch(self):
+        from .screens.epg_search import EPGSearchScreen
+        self._pick_playlist_then("Select Playlist for EPG Search", lambda pl: self.session.openWithCallback(self.start, EPGSearchScreen, pl))
+
+    def timersScreen(self):
+        from .screens.timers_screen import TimersScreen
+        pl = glob.active_playlist if (glob.active_playlist and glob.active_playlist.get("playlist_info")) else (self.playlists_all[0] if self.playlists_all else {})
+        self.session.openWithCallback(self.start, TimersScreen, pl)
+
     def __next__(self):
         current_entry = self["list"].getCurrent()
 
@@ -276,6 +301,10 @@ class XStreamity_MainMenu(Screen):
                 self.recordingsManager()
             elif index == 9:
                 self.pvrSettings()
+            elif index == 10:
+                self.epgSearch()
+            elif index == 11:
+                self.timersScreen()
 
     def quit(self, data=None):
         try:
@@ -394,6 +423,8 @@ def buildListEntry(index, title):
         7: "vod_download.png",
         8: "playlists.png",
         9: "settings.png",
+        10: "playlists.png",
+        11: "settings.png",
     }
 
     png = None

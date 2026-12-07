@@ -58,13 +58,21 @@ def build_recording_filepath(channel_name, epg_title="", category_name="", recor
 
 
 def format_live_meta_title(start_ts, category_name, channel_name, epg_title):
+    style = get_setting("meta_title_style", "epg_first")
+    ch = str(channel_name or "IPTV").strip()
+    epg = str(epg_title or "").strip()
+    if style == "epg_first":
+        if epg:
+            return "{} - {}".format(epg, ch)
+        return ch
+
     dt_str = datetime.fromtimestamp(float(start_ts or time.time())).strftime("%Y%m%d_%H%M")
     parts = [dt_str]
     if category_name and str(category_name).strip():
         parts.append("[{}]".format(str(category_name).strip()))
-    parts.append(str(channel_name or "IPTV").strip())
-    if epg_title and str(epg_title).strip():
-        parts.append(str(epg_title).strip())
+    parts.append(ch)
+    if epg:
+        parts.append(epg)
     return " - ".join(parts)
 
 
@@ -97,7 +105,6 @@ def write_ts_meta(ts_filepath, title, channel_name, description="", start_ts=Non
 
 
 def find_ts_sync_offset(chunk):
-    """Locate aligned MPEG-TS packet boundary (0x47 every 188 bytes)."""
     length = len(chunk)
     for i in range(min(length, TS_PACKET_SIZE * 3)):
         if chunk[i] == TS_SYNC_BYTE:
@@ -139,6 +146,7 @@ class StreamRecorder:
         self.max_minutes = int(max_minutes if max_minutes is not None else get_setting("max_record_minutes", 180))
         self.min_free_gb = float(get_setting("min_free_gb", 2.0) or 2.0)
         self.max_reconnects = int(get_setting("max_reconnect_attempts", 8) or 8)
+        self.compression_mode = str(get_setting("live_record_compression", "copy") or "copy")
 
         self.on_started = on_started
         self.on_progress = on_progress
@@ -189,8 +197,11 @@ class StreamRecorder:
 
     def _meta_fields(self):
         meta_title = format_live_meta_title(self.start_time, self.category_name, self.channel_name, self.epg_title)
+        dt_str = datetime.fromtimestamp(float(self.start_time or time.time())).strftime("%Y%m%d_%H%M")
         cat_tag = "[{}] ".format(self.category_name) if self.category_name else ""
-        meta_desc = "{}{}".format(cat_tag, self.channel_name)
+        meta_desc = "{} | {}{}".format(dt_str, cat_tag, self.channel_name)
+        if self.epg_title:
+            meta_desc = "{} - {}".format(meta_desc, self.epg_title)
         if self.epg_description:
             meta_desc = "{} | {}".format(meta_desc, self.epg_description)
         return meta_title, meta_desc
@@ -353,8 +364,8 @@ class StreamRecorder:
         return True
 
     def _record_loop(self):
-        if self._is_hls():
-            self._record_hls_ffmpeg()
+        if self._is_hls() or self.compression_mode != "copy":
+            self._record_ffmpeg()
             return
 
         headers = {"User-Agent": self.user_agent, "Connection": "close"}
@@ -452,7 +463,7 @@ class StreamRecorder:
             if not self._stop_event.is_set():
                 self._finalize()
 
-    def _record_hls_ffmpeg(self):
+    def _record_ffmpeg(self):
         cmd = [
             "ffmpeg",
             "-y",
@@ -463,10 +474,28 @@ class StreamRecorder:
             "-reconnect_streamed", "1",
             "-reconnect_delay_max", "5",
             "-i", self.stream_url,
-            "-c", "copy",
-            "-f", "mpegts",
-            self.filepath,
         ]
+        if self.compression_mode == "strip_tracks":
+            cmd.extend(["-map", "0:v:0", "-map", "0:a:0?", "-c", "copy"])
+        elif self.compression_mode == "x264_720p25":
+            cmd.extend([
+                "-map", "0:v:0", "-map", "0:a:0?",
+                "-vf", "scale=-2:720", "-r", "25",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25",
+                "-c:a", "copy",
+            ])
+        elif self.compression_mode == "x264_480p25":
+            cmd.extend([
+                "-map", "0:v:0", "-map", "0:a:0?",
+                "-vf", "scale=-2:480", "-r", "25",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26",
+                "-c:a", "copy",
+            ])
+        else:
+            cmd.extend(["-c", "copy"])
+
+        cmd.extend(["-f", "mpegts", self.filepath])
+
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
             with self._lock:

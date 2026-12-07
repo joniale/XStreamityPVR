@@ -283,8 +283,8 @@ def attach_live_hint(screen):
         if has_preview and playing_name:
             return "[1] / [Long-GREEN]: Fullscreen ({})  |  REC/5: Record".format(playing_name[:26])
         if getattr(screen, "level", 1) == 1:
-            return "Live Categories | Open category (OK) to browse channels & EPG"
-        return "Live | OK: Preview/Play  |  INFO: Guide  |  REC/5: Record"
+            return "Live | [3] EPG Search  |  [4] Timers  |  OK: Category"
+        return "Live | OK: Play | [3] EPG Search | [4] Timers | REC: Record"
     screen._pvr_hint_watcher = ScreenHintWatcher(screen, _provider)
 
 

@@ -521,6 +521,11 @@ class XSAutoStartTimer:
         print("\n *********** Updating XStreamity EPG ************ \n")
         from . import update
         update.XStreamity_Update(self.session)
+        try:
+            from .core.timer_manager import TimerManager
+            TimerManager.get_instance().evaluate_autotimers()
+        except Exception as e:
+            print("[XStreamityPVR] AutoTimer post-EPG error:", e)
 
 
 xsAutoStartTimer = None
@@ -528,6 +533,16 @@ xsAutoStartTimer = None
 
 def autostart(reason, session=None, **kwargs):
     global xsAutoStartTimer
+    if reason == 0 and session is not None:
+        try:
+            from .core.timer_manager import TimerDaemon
+            from .core.openvix_hook import install_openvix_hooks
+            from .core.live_pvr_session import LivePVRSessionManager
+            TimerDaemon.get_instance(session).start(session)
+            install_openvix_hooks(session)
+            LivePVRSessionManager.get_instance().ensure_indicator(session)
+        except Exception as e:
+            print("[XStreamityPVR] autostart PVR daemon error:", e)
     if reason == 0 and session and cfg.autoepg.value and xsAutoStartTimer is None:
         xsAutoStartTimer = XSAutoStartTimer(session)
 

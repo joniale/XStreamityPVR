@@ -17,19 +17,19 @@ MIN_VALID_BYTES = 65536
 
 class CountdownBufferScreen(Screen):
     skin = """
-    <screen name="XStreamityPVR_BufferCountdown" position="360,240" size="1200,560" backgroundColor="#100d1117" flags="wfNoBorder" zPosition="10">
-        <eLabel position="0,0" size="1200,6" backgroundColor="#da3633" zPosition="1" />
-        <eLabel position="0,554" size="1200,6" backgroundColor="#da3633" zPosition="1" />
+    <screen name="XStreamityPVR_BufferCountdown" position="280,230" size="1360,580" backgroundColor="#000d1117" flags="wfNoBorder" zPosition="10">
+        <eLabel position="0,0" size="1360,6" backgroundColor="#da3633" zPosition="1" />
+        <eLabel position="0,574" size="1360,6" backgroundColor="#da3633" zPosition="1" />
 
-        <widget name="header" position="50,35" size="1100,55" font="Regular;38" foregroundColor="#ff7b72" backgroundColor="#100d1117" halign="center" valign="center" transparent="1" zPosition="2" />
-        <widget name="channel_title" position="50,105" size="1100,55" font="Regular;34" foregroundColor="#f0f6fc" backgroundColor="#100d1117" halign="center" valign="center" transparent="1" zPosition="2" />
+        <widget name="header" position="40,32" size="1280,52" font="Regular;32" foregroundColor="#ff7b72" backgroundColor="#000d1117" halign="center" valign="center" transparent="1" zPosition="2" />
+        <widget name="channel_title" position="40,100" size="1280,60" font="Regular;30" foregroundColor="#f0f6fc" backgroundColor="#000d1117" halign="center" valign="center" transparent="1" zPosition="2" />
 
-        <widget name="countdown_label" position="50,185" size="1100,90" font="Regular;64" foregroundColor="#3fb950" backgroundColor="#100d1117" halign="center" valign="center" transparent="1" zPosition="2" />
-        <widget name="progress" position="120,295" size="960,26" backgroundColor="#21262d" foregroundColor="#2ea043" zPosition="2" />
+        <widget name="countdown_label" position="40,180" size="1280,95" font="Regular;64" foregroundColor="#3fb950" backgroundColor="#000d1117" halign="center" valign="center" transparent="1" zPosition="2" />
+        <widget name="progress" position="140,295" size="1080,26" backgroundColor="#0021262d" foregroundColor="#2ea043" zPosition="2" />
 
-        <widget name="stats_label" position="50,345" size="1100,50" font="Regular;28" foregroundColor="#58a6ff" backgroundColor="#100d1117" halign="center" valign="center" transparent="1" zPosition="2" />
-        <widget name="status_label" position="50,405" size="1100,55" font="Regular;26" foregroundColor="#c9d1d9" backgroundColor="#100d1117" halign="center" valign="center" transparent="1" zPosition="2" />
-        <widget name="footer" position="50,485" size="1100,45" font="Regular;26" foregroundColor="#8b949e" backgroundColor="#100d1117" halign="center" valign="center" transparent="1" zPosition="2" />
+        <widget name="stats_label" position="40,350" size="1280,50" font="Regular;28" foregroundColor="#58a6ff" backgroundColor="#000d1117" halign="center" valign="center" transparent="1" zPosition="2" />
+        <widget name="status_label" position="40,415" size="1280,55" font="Regular;26" foregroundColor="#c9d1d9" backgroundColor="#000d1117" halign="center" valign="center" transparent="1" zPosition="2" />
+        <widget name="footer" position="40,498" size="1280,45" font="Regular;24" foregroundColor="#8b949e" backgroundColor="#000d1117" halign="center" valign="center" transparent="1" zPosition="2" />
     </screen>
     """
 
@@ -52,7 +52,7 @@ class CountdownBufferScreen(Screen):
         self._error_msg = None
         self._finished = False
 
-        self["header"] = Label("● PVR BUFFER-RECORD-PLAY (1-CONNECTION PROTECTED)")
+        self["header"] = Label("● PVR BUFFER-RECORD-PLAY (1-CONN PROTECTED)")
         cat_tag = "[{}] ".format(category_name) if category_name else ""
         display_epg = " - {}".format(epg_title) if epg_title else ""
         self["channel_title"] = Label("{}{}{}".format(cat_tag, channel_name, display_epg))
