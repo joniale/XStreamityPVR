@@ -2996,6 +2996,7 @@ class XStreamity_Series_Categories(Screen):
 
             if self.level == 1:
                 if self.list1:
+                    self._pvr_category_name = str(self["main_list"].getCurrent()[0]).strip()
                     category_id = self["main_list"].getCurrent()[3]
                     self.group_title = self["main_list"].getCurrent()[0]
 
@@ -3093,7 +3094,11 @@ class XStreamity_Series_Categories(Screen):
                         self.reference = eServiceReference(int(streamtype), 0, next_url)
                     self.reference.setName(glob.currentchannellist[glob.currentchannellistindex][0])
                     # self.session.nav.playService(self.reference)
-                    self.session.openWithCallback(self.setIndex, vodplayer.XStreamity_VodPlayer, str(next_url), str(streamtype), stream_id)
+                    from .core.live_pvr_helpers import check_live_play_allowed
+                    check_live_play_allowed(
+                        self.session, glob.active_playlist,
+                        lambda u=str(next_url), st=str(streamtype), sid=stream_id: self.session.openWithCallback(self.setIndex, vodplayer.XStreamity_VodPlayer, u, st, sid)
+                    )
 
                 else:
                     self.createSetup()
@@ -3355,6 +3360,7 @@ class XStreamity_Series_Categories(Screen):
             series_year=syear,
             series_info=getattr(self, "series_info", None),
             is_dict=getattr(self, "isdict", True),
+            category_name=getattr(self, "_pvr_category_name", ""),
         )
         return entries[0] if entries else None
 
@@ -3383,6 +3389,7 @@ class XStreamity_Series_Categories(Screen):
             series_year=syear,
             series_info=getattr(self, "series_info", None),
             is_dict=getattr(self, "isdict", True),
+            category_name=getattr(self, "_pvr_category_name", ""),
         )
         handle_download_action(self.session, single, all_entries, glob.active_playlist, header_title="Batch Select: " + (sname or "Episodes"))
 
@@ -3399,6 +3406,7 @@ class XStreamity_Series_Categories(Screen):
             series_year=syear,
             series_info=getattr(self, "series_info", None),
             is_dict=getattr(self, "isdict", True),
+            category_name=getattr(self, "_pvr_category_name", ""),
         )
         open_batch_select(self.session, all_entries, glob.active_playlist, header_title="Batch Select: " + (sname or "Episodes"))
 

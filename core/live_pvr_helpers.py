@@ -18,6 +18,7 @@ def start_buffer_record_play(
     channel_name,
     epg_title="",
     epg_desc="",
+    category_name="",
     user_agent=None,
     watch_after_buffer=True,
     on_before_open_player=None,
@@ -36,21 +37,21 @@ def start_buffer_record_play(
                 pvr_mgr,
             ),
             on_stop_and_continue=lambda: _launch_countdown(
-                session, pvr_mgr, playlist, stream_url, channel_name, epg_title, epg_desc, user_agent,
-                watch_after_buffer, on_before_open_player, on_done
+                session, pvr_mgr, playlist, stream_url, channel_name, epg_title, epg_desc,
+                category_name, user_agent, watch_after_buffer, on_before_open_player, on_done
             ),
         )
         return
 
     _launch_countdown(
-        session, pvr_mgr, playlist, stream_url, channel_name, epg_title, epg_desc, user_agent,
-        watch_after_buffer, on_before_open_player, on_done
+        session, pvr_mgr, playlist, stream_url, channel_name, epg_title, epg_desc,
+        category_name, user_agent, watch_after_buffer, on_before_open_player, on_done
     )
 
 
 def _launch_countdown(
-    session, pvr_mgr, playlist, stream_url, channel_name, epg_title, epg_desc, user_agent,
-    watch_after_buffer, on_close_underlying, on_done
+    session, pvr_mgr, playlist, stream_url, channel_name, epg_title, epg_desc,
+    category_name, user_agent, watch_after_buffer, on_close_underlying, on_done
 ):
     def _after_pvr_closed(action=None):
         if on_close_underlying:
@@ -102,7 +103,8 @@ def _launch_countdown(
         channel_name,
         epg_title=epg_title,
         epg_desc=epg_desc,
-        channel_info={"channel_name": channel_name, "epg_title": epg_title},
+        category_name=category_name,
+        channel_info={"channel_name": channel_name, "epg_title": epg_title, "category_name": category_name},
         user_agent=user_agent,
     )
 
@@ -139,6 +141,7 @@ def handle_live_record_menu(
     channel_name,
     epg_title="",
     epg_desc="",
+    category_name="",
     user_agent=None,
     on_legacy_timer=None,
     on_before_open_player=None,
@@ -155,8 +158,8 @@ def handle_live_record_menu(
                 pvr_mgr,
             ),
             on_stop_and_continue=lambda: handle_live_record_menu(
-                session, playlist, stream_url, channel_name, epg_title, epg_desc, user_agent,
-                on_legacy_timer, on_before_open_player, on_done
+                session, playlist, stream_url, channel_name, epg_title, epg_desc,
+                category_name, user_agent, on_legacy_timer, on_before_open_player, on_done
             ),
         )
         return
@@ -176,12 +179,14 @@ def handle_live_record_menu(
             return
         if ans[1] == "watch_rec":
             start_buffer_record_play(
-                session, playlist, stream_url, channel_name, epg_title, epg_desc, user_agent,
+                session, playlist, stream_url, channel_name, epg_title, epg_desc,
+                category_name=category_name, user_agent=user_agent,
                 watch_after_buffer=True, on_before_open_player=on_before_open_player, on_done=on_done,
             )
         elif ans[1] == "bg_rec":
             start_buffer_record_play(
-                session, playlist, stream_url, channel_name, epg_title, epg_desc, user_agent,
+                session, playlist, stream_url, channel_name, epg_title, epg_desc,
+                category_name=category_name, user_agent=user_agent,
                 watch_after_buffer=False, on_before_open_player=on_before_open_player, on_done=on_done,
             )
         elif ans[1] == "timer" and on_legacy_timer:
@@ -212,7 +217,7 @@ def check_live_play_allowed(session, playlist, on_allowed):
             lambda ans: _stop_busy_and_play(ans, on_allowed),
             MessageBox,
             "1-Connection Mode: Another task is currently using the line:\n{}\n\n"
-            "Stop that task and watch Live TV instead?".format(desc),
+            "Stop that task and start playback instead?".format(desc),
             MessageBox.TYPE_YESNO,
             default=False,
         )

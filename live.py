@@ -1523,6 +1523,7 @@ class XStreamity_Live_Categories(Screen):
 
             if self.level == 1:
                 if self.list1:
+                    self._pvr_category_name = str(self["main_list"].getCurrent()[0]).strip()
                     category_id = self["main_list"].getCurrent()[3]
 
                     next_url = "{0}&action=get_live_streams&category_id={1}".format(self.player_api, category_id)
@@ -2189,6 +2190,7 @@ class XStreamity_Live_Categories(Screen):
             channel_name,
             epg_title=epg_title,
             epg_desc=epg_desc,
+            category_name=getattr(self, "_pvr_category_name", ""),
             user_agent=str(cfg.useragent.value),
             on_legacy_timer=lambda: self._legacyDownloadStream(limitEvent),
             on_done=self.reload,

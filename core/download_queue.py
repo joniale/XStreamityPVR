@@ -70,7 +70,6 @@ def make_dated_collision_path(filepath):
 
 
 def fetch_remote_content_length(url, timeout=(10, 12)):
-    """Fetch remote file size via HTTP HEAD/GET headers without downloading the body."""
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/145.0.0.0 Safari/537.36"}
     size_val = 0
     try:
@@ -169,7 +168,6 @@ class DownloadQueueManager:
             atomic_write_json(QUEUE_FILE, self._items)
 
     def import_legacy_downloads(self):
-        """Import legacy downloads2.json entries without duplicating URLs."""
         if not os.path.isfile(LEGACY_DOWNLOADS_FILE) or os.path.getsize(LEGACY_DOWNLOADS_FILE) == 0:
             return 0
         imported = 0
@@ -187,12 +185,7 @@ class DownloadQueueManager:
                     if not url or url in existing_urls:
                         continue
                     raw_type = str(row[0]).lower()
-                    if "catch" in raw_type:
-                        dtype = "catchup"
-                    elif "ser" in raw_type:
-                        dtype = "series"
-                    else:
-                        dtype = "vod"
+                    dtype = "catchup" if "catch" in raw_type else ("series" if "ser" in raw_type else "vod")
                     title = str(row[1]).strip()
                     raw_state = str(row[3]) if len(row) > 3 else ""
                     status = STATUS_COMPLETED if raw_state == "Downloaded" else STATUS_PENDING
@@ -207,6 +200,7 @@ class DownloadQueueManager:
                         "dtype": dtype,
                         "title": title,
                         "channel": channel,
+                        "category_name": "",
                         "series_name": "",
                         "season": "",
                         "year": "",
@@ -270,25 +264,31 @@ class DownloadQueueManager:
         url,
         channel="",
         date_str="",
+        category_name="",
         series_name="",
         season="",
+        year="",
         description="",
         container_ext="",
         target_dir=None,
     ):
         base_dir = target_dir or self.get_download_dir()
+        cat_clean = sanitize_filename(category_name) if category_name and str(category_name).strip() else ""
+        yr_clean = str(year or "").strip()
 
         if dtype == "series":
             s_name_clean = sanitize_filename(series_name) if series_name and str(series_name).strip() else ""
             ep_clean = sanitize_filename(title)
             season_folder = extract_season_label(title, season)
 
-            if s_name_clean and season_folder:
-                dest_dir = os.path.join(base_dir, "Series", s_name_clean, season_folder)
-            elif s_name_clean:
-                dest_dir = os.path.join(base_dir, "Series", s_name_clean)
-            else:
-                dest_dir = os.path.join(base_dir, "Series")
+            parts = [base_dir, "Series"]
+            if cat_clean:
+                parts.append(cat_clean)
+            if s_name_clean:
+                parts.append(s_name_clean)
+            if season_folder:
+                parts.append(season_folder)
+            dest_dir = os.path.join(*parts)
 
             if s_name_clean and not ep_clean.lower().startswith(s_name_clean.lower()):
                 base = "{} - {}".format(s_name_clean, ep_clean)
@@ -302,18 +302,32 @@ class DownloadQueueManager:
                     if extra and extra.lower() not in base.lower():
                         base = "{} - {}".format(base, extra)
 
+            if yr_clean and yr_clean not in base:
+                base = "{} ({})".format(base, yr_clean)
+
             ext = self._detect_ext(url, container_ext=container_ext, default=".mp4")
+
         elif dtype == "catchup":
             dest_dir = os.path.join(base_dir, "CatchUp")
             clean_title = sanitize_filename(title)
             clean_ch = sanitize_filename(channel) if channel else ""
             prefix = sanitize_filename(date_str) if date_str else ""
-            parts = [p for p in (prefix, clean_ch, clean_title) if p]
-            base = " - ".join(parts) if parts else clean_title
+            name_parts = []
+            if prefix:
+                name_parts.append(prefix)
+            if cat_clean:
+                name_parts.append("[{}]".format(cat_clean))
+            if clean_ch:
+                name_parts.append(clean_ch)
+            name_parts.append(clean_title)
+            base = " - ".join(name_parts) if name_parts else clean_title
             ext = ".ts"
+
         else:
-            dest_dir = os.path.join(base_dir, "Movies")
+            dest_dir = os.path.join(base_dir, "Movies", cat_clean) if cat_clean else os.path.join(base_dir, "Movies")
             base = sanitize_filename(title)
+            if yr_clean and yr_clean not in base:
+                base = "{} ({})".format(base, yr_clean)
             ext = self._detect_ext(url, container_ext=container_ext, default=".mp4")
 
         return os.path.join(dest_dir, base + ext)
@@ -349,8 +363,10 @@ class DownloadQueueManager:
             entry.get("url", ""),
             channel=entry.get("channel", ""),
             date_str=entry.get("date_str", ""),
+            category_name=entry.get("category_name", ""),
             series_name=entry.get("series_name", ""),
             season=entry.get("season", ""),
+            year=entry.get("year", ""),
             description=entry.get("description", ""),
             container_ext=entry.get("container_ext", ""),
         )
@@ -379,6 +395,7 @@ class DownloadQueueManager:
                     "dtype": dtype,
                     "title": title,
                     "channel": channel,
+                    "category_name": str(e.get("category_name", "")).strip(),
                     "series_name": str(e.get("series_name", "")).strip(),
                     "season": str(e.get("season", "")).strip(),
                     "year": str(e.get("year", "")).strip(),
@@ -605,6 +622,7 @@ class DownloadQueueManager:
                         (it["id"], it["url"], it.get("playlist", {}))
                         for it in self._items
                         if int(it.get("total_bytes", 0) or 0) <= 0
+                        and int(it.get("estimated_bytes", 0) or 0) <= 0
                         and it["status"] in (STATUS_PENDING, STATUS_PAUSED, STATUS_PAUSED_TIMER)
                     ]
                 for item_id, url, playlist in targets:
@@ -772,7 +790,10 @@ class DownloadQueueManager:
             dtype = item["dtype"]
             title = item["title"]
             channel = item.get("channel", "")
+            cat_name = item.get("category_name", "")
             series_name = item.get("series_name", "")
+            year = item.get("year", "")
+            date_str = item.get("date_str", "")
             desc = item.get("description", "")
             duration = item.get("duration", 0)
             overwrite = bool(item.get("overwrite", False))
@@ -792,12 +813,21 @@ class DownloadQueueManager:
             item["resuming"] = True
 
         os.makedirs(os.path.dirname(filepath), exist_ok=True)
-        meta_title = "{} - {}".format(series_name, title) if (series_name and not title.lower().startswith(series_name.lower())) else title
-        write_ts_meta(filepath, meta_title, channel, desc, duration_sec=int(duration or 0) * 60, filesize=0)
+        cat_prefix = "[{}] ".format(cat_name) if cat_name else ""
+        if dtype == "catchup":
+            date_part = "{} - ".format(date_str) if date_str else ""
+            meta_title = "{}{}{}{} - {}".format(date_part, cat_prefix, channel, (" - " if channel else ""), title)
+        else:
+            base_name = "{} - {}".format(series_name, title) if (series_name and not title.lower().startswith(series_name.lower())) else title
+            yr_part = " ({})".format(year) if (year and year not in base_name) else ""
+            meta_title = "{}{}{}".format(cat_prefix, base_name, yr_part)
+
+        meta_desc = "{}{} | {}".format(cat_prefix, channel or dtype.upper(), desc).strip(" |")
+        write_ts_meta(filepath, meta_title, channel, meta_desc, duration_sec=int(duration or 0) * 60, filesize=0)
 
         lower = url.split("?")[0].lower()
         if dtype == "catchup" and (lower.endswith(".m3u8") or "/m3u8" in lower):
-            self._download_hls_ffmpeg(item_id, url, filepath, meta_title, channel, desc, duration)
+            self._download_hls_ffmpeg(item_id, url, filepath, meta_title, channel, meta_desc, duration)
             return
 
         headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/145.0.0.0 Safari/537.36"}
@@ -822,7 +852,7 @@ class DownloadQueueManager:
                     resp.close()
                     sess.close()
                     if code == 416 and existing_size > 0:
-                        self._mark_completed(item_id, filepath, dtype, meta_title, channel, desc, duration, existing_size)
+                        self._mark_completed(item_id, filepath, dtype, meta_title, channel, meta_desc, duration, existing_size)
                         return
                     raise IOError("HTTP {}".format(code))
 
@@ -883,7 +913,7 @@ class DownloadQueueManager:
                 if total_bytes > 0 and downloaded < total_bytes and dtype != "catchup":
                     raise EOFError("Incomplete download ({}/{})".format(downloaded, total_bytes))
 
-                self._mark_completed(item_id, filepath, dtype, meta_title, channel, desc, duration, downloaded)
+                self._mark_completed(item_id, filepath, dtype, meta_title, channel, meta_desc, duration, downloaded)
                 return
 
             except Exception as e:

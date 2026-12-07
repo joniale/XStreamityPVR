@@ -17,23 +17,23 @@ MIN_VALID_BYTES = 65536
 
 class CountdownBufferScreen(Screen):
     skin = """
-    <screen name="XStreamityPVR_BufferCountdown" position="360,240" size="1200,560" backgroundColor="#0d1117" flags="wfNoBorder" zPosition="10">
+    <screen name="XStreamityPVR_BufferCountdown" position="360,240" size="1200,560" backgroundColor="#100d1117" flags="wfNoBorder" zPosition="10">
         <eLabel position="0,0" size="1200,6" backgroundColor="#da3633" zPosition="1" />
         <eLabel position="0,554" size="1200,6" backgroundColor="#da3633" zPosition="1" />
 
-        <widget name="header" position="50,35" size="1100,55" font="Regular;38" foregroundColor="#ff7b72" backgroundColor="#0d1117" halign="center" valign="center" transparent="1" zPosition="2" />
-        <widget name="channel_title" position="50,105" size="1100,55" font="Regular;34" foregroundColor="#f0f6fc" backgroundColor="#0d1117" halign="center" valign="center" transparent="1" zPosition="2" />
+        <widget name="header" position="50,35" size="1100,55" font="Regular;38" foregroundColor="#ff7b72" backgroundColor="#100d1117" halign="center" valign="center" transparent="1" zPosition="2" />
+        <widget name="channel_title" position="50,105" size="1100,55" font="Regular;34" foregroundColor="#f0f6fc" backgroundColor="#100d1117" halign="center" valign="center" transparent="1" zPosition="2" />
 
-        <widget name="countdown_label" position="50,185" size="1100,90" font="Regular;64" foregroundColor="#3fb950" backgroundColor="#0d1117" halign="center" valign="center" transparent="1" zPosition="2" />
+        <widget name="countdown_label" position="50,185" size="1100,90" font="Regular;64" foregroundColor="#3fb950" backgroundColor="#100d1117" halign="center" valign="center" transparent="1" zPosition="2" />
         <widget name="progress" position="120,295" size="960,26" backgroundColor="#21262d" foregroundColor="#2ea043" zPosition="2" />
 
-        <widget name="stats_label" position="50,345" size="1100,50" font="Regular;28" foregroundColor="#58a6ff" backgroundColor="#0d1117" halign="center" valign="center" transparent="1" zPosition="2" />
-        <widget name="status_label" position="50,405" size="1100,55" font="Regular;26" foregroundColor="#c9d1d9" backgroundColor="#0d1117" halign="center" valign="center" transparent="1" zPosition="2" />
-        <widget name="footer" position="50,485" size="1100,45" font="Regular;26" foregroundColor="#8b949e" backgroundColor="#0d1117" halign="center" valign="center" transparent="1" zPosition="2" />
+        <widget name="stats_label" position="50,345" size="1100,50" font="Regular;28" foregroundColor="#58a6ff" backgroundColor="#100d1117" halign="center" valign="center" transparent="1" zPosition="2" />
+        <widget name="status_label" position="50,405" size="1100,55" font="Regular;26" foregroundColor="#c9d1d9" backgroundColor="#100d1117" halign="center" valign="center" transparent="1" zPosition="2" />
+        <widget name="footer" position="50,485" size="1100,45" font="Regular;26" foregroundColor="#8b949e" backgroundColor="#100d1117" halign="center" valign="center" transparent="1" zPosition="2" />
     </screen>
     """
 
-    def __init__(self, session, pvr_session_mgr, playlist, stream_url, channel_name, epg_title="", epg_desc="", channel_info=None, user_agent=None):
+    def __init__(self, session, pvr_session_mgr, playlist, stream_url, channel_name, epg_title="", epg_desc="", category_name="", channel_info=None, user_agent=None):
         Screen.__init__(self, session)
         self.pvr_mgr = pvr_session_mgr
         self.playlist = playlist
@@ -41,6 +41,7 @@ class CountdownBufferScreen(Screen):
         self.channel_name = channel_name
         self.epg_title = epg_title
         self.epg_desc = epg_desc
+        self.category_name = category_name
         self.channel_info = channel_info or {}
         self.user_agent = user_agent
 
@@ -52,8 +53,9 @@ class CountdownBufferScreen(Screen):
         self._finished = False
 
         self["header"] = Label("● PVR BUFFER-RECORD-PLAY (1-CONNECTION PROTECTED)")
+        cat_tag = "[{}] ".format(category_name) if category_name else ""
         display_epg = " - {}".format(epg_title) if epg_title else ""
-        self["channel_title"] = Label("{}{}".format(channel_name, display_epg))
+        self["channel_title"] = Label("{}{}{}".format(cat_tag, channel_name, display_epg))
         self["countdown_label"] = Label("{} s".format(self.total_seconds))
         self["progress"] = ProgressBar()
         self["progress"].setValue(0)
@@ -82,7 +84,6 @@ class CountdownBufferScreen(Screen):
             pass
 
     def _startRecording(self):
-        # Release any existing live/external IPTV playback first (1-connection protection)
         ConnectionManager.get_instance().force_release_all(stop_external=True, apply_cooldown=True)
 
         ok = self.pvr_mgr.start_live_recording(
@@ -92,6 +93,7 @@ class CountdownBufferScreen(Screen):
             channel_name=self.channel_name,
             epg_title=self.epg_title,
             epg_description=self.epg_desc,
+            category_name=self.category_name,
             channel_info=self.channel_info,
             user_agent=self.user_agent,
             is_timer=False,
@@ -150,7 +152,6 @@ class CountdownBufferScreen(Screen):
                 self["status_label"].setText("Connecting to IPTV server (waiting for first TS packets)...")
             return
 
-        # Countdown hit 0: verify file size & TS sync header before launching playback
         if self._has_valid_ts_header(fpath):
             self._finished = True
             self._tick_timer.stop()

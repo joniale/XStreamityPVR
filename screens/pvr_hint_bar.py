@@ -5,11 +5,12 @@ from enigma import eTimer
 
 
 class PVRHintBar(Screen):
+    # Note: In Enigma2 ARGB hex, 00 = opaque, ff = transparent
     skin = """
-    <screen name="XStreamityPVR_HintBar" position="160,8" size="1300,42" backgroundColor="#d90d1117" flags="wfNoBorder" zPosition="10">
-        <eLabel position="0,0" size="1300,2" backgroundColor="#2ea043" zPosition="1" />
-        <eLabel position="0,40" size="1300,2" backgroundColor="#2ea043" zPosition="1" />
-        <widget name="hint_text" position="14,4" size="1272,34" font="Regular;22" foregroundColor="#3fb950" backgroundColor="#d90d1117" halign="center" valign="center" transparent="1" zPosition="2" />
+    <screen name="XStreamityPVR_HintBar" position="560,12" size="930,44" backgroundColor="#100b1324" flags="wfNoBorder" zPosition="10">
+        <eLabel position="0,0" size="930,2" backgroundColor="#2ea043" zPosition="1" />
+        <eLabel position="0,42" size="930,2" backgroundColor="#2ea043" zPosition="1" />
+        <widget name="hint_text" position="12,4" size="906,36" font="Regular;21" foregroundColor="#f0f6fc" backgroundColor="#100b1324" halign="center" valign="center" transparent="1" zPosition="2" />
     </screen>
     """
 

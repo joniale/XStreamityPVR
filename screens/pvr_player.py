@@ -20,13 +20,13 @@ def _fmt_hms(sec):
 class PVRPlayerScreen(Screen):
     skin = """
     <screen name="XStreamityPVR_Player" position="0,0" size="1920,1080" backgroundColor="#ff000000" flags="wfNoBorder">
-        <widget name="infobar_bg" position="70,795" size="1780,220" backgroundColor="#d90d1117" zPosition="2" />
+        <widget name="infobar_bg" position="70,795" size="1780,220" backgroundColor="#120d1117" zPosition="2" />
         <widget name="infobar_bar" position="70,795" size="1780,6" backgroundColor="#da3633" zPosition="3" />
-        <widget name="badge_label" position="100,815" size="1250,42" font="Regular;28" foregroundColor="#ff7b72" backgroundColor="#d90d1117" transparent="1" zPosition="4" />
-        <widget name="state_label" position="1360,815" size="460,42" font="Regular;28" foregroundColor="#3fb950" backgroundColor="#d90d1117" halign="right" transparent="1" zPosition="4" />
-        <widget name="title_label" position="100,868" size="1720,48" font="Regular;34" foregroundColor="#f0f6fc" backgroundColor="#d90d1117" transparent="1" zPosition="4" />
-        <widget name="time_label" position="100,924" size="1720,38" font="Regular;26" foregroundColor="#58a6ff" backgroundColor="#d90d1117" transparent="1" zPosition="4" />
-        <widget name="hint_label" position="100,968" size="1720,36" font="Regular;22" foregroundColor="#8b949e" backgroundColor="#d90d1117" transparent="1" zPosition="4" />
+        <widget name="badge_label" position="100,815" size="1250,42" font="Regular;28" foregroundColor="#ff7b72" backgroundColor="#120d1117" transparent="1" zPosition="4" />
+        <widget name="state_label" position="1360,815" size="460,42" font="Regular;28" foregroundColor="#3fb950" backgroundColor="#120d1117" halign="right" transparent="1" zPosition="4" />
+        <widget name="title_label" position="100,868" size="1720,48" font="Regular;34" foregroundColor="#f0f6fc" backgroundColor="#120d1117" transparent="1" zPosition="4" />
+        <widget name="time_label" position="100,924" size="1720,38" font="Regular;26" foregroundColor="#58a6ff" backgroundColor="#120d1117" transparent="1" zPosition="4" />
+        <widget name="hint_label" position="100,968" size="1720,36" font="Regular;22" foregroundColor="#8b949e" backgroundColor="#120d1117" transparent="1" zPosition="4" />
     </screen>
     """
 
@@ -224,6 +224,7 @@ class PVRPlayerScreen(Screen):
         stats = self.pvr_mgr.get_stats()
         is_rec = self.pvr_mgr.is_recording()
         ch = self.pvr_mgr.channel_info.get("channel_name", "PVR Channel")
+        cat = self.pvr_mgr.channel_info.get("category_name", "")
         epg = self.pvr_mgr.channel_info.get("epg_title", "")
         mb = float(stats.get("mb_written", 0.0) or 0.0)
         rec_sec = int(stats.get("elapsed_sec", 0) or 0)
@@ -234,8 +235,9 @@ class PVRPlayerScreen(Screen):
         else:
             self["badge_label"].setText("PVR LOCAL PLAYBACK (RECORDING FINISHED)")
 
+        cat_prefix = "[{}] ".format(cat) if cat else ""
         self["state_label"].setText("PAUSED" if self._paused else "PLAYING")
-        self["title_label"].setText("{}  -  {}".format(ch, epg) if epg else ch)
+        self["title_label"].setText("{}{}{}".format(cat_prefix, ch, (" - " + epg) if epg else ""))
         self["time_label"].setText(
             "Playback: {}  /  Recorded: {}   |   File: {:.1f} MB   |   HDD Free: {:.1f} GB".format(
                 _fmt_hms(self._play_offset_sec), _fmt_hms(rec_sec), mb, free_gb

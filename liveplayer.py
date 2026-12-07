@@ -539,6 +539,7 @@ class XStreamity_StreamPlayer(
             channel_name,
             epg_title=epg_title,
             epg_desc=epg_desc,
+            category_name=str(getattr(glob, "categoryname", "") or ""),
             user_agent=str(cfg.useragent.value),
             on_legacy_timer=lambda: self._legacyInstantRec(limitEvent),
             on_before_open_player=self.back,

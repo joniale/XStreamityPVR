@@ -14,7 +14,7 @@ from .connection_manager import (
     STATE_TIMER_RECORDING,
 )
 from .pvr_config import (
-    HDD_MOVIE_DIR,
+    PVR_ROOT_DIR,
     get_hdd_free_gb,
     get_setting,
 )
@@ -25,32 +25,47 @@ TS_SYNC_BYTE = 0x47
 
 def sanitize_filename(name):
     if not name:
-        return "Sin_Titulo"
+        return "Untitled"
     text = str(name).strip()
     text = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", text)
     text = re.sub(r"\s+", " ", text).strip(" .")
-    return text[:120] or "Sin_Titulo"
+    return text[:100] or "Untitled"
 
 
-def build_recording_filepath(channel_name, epg_title="", record_dir=None, start_dt=None):
-    target_dir = record_dir or get_setting("record_dir", HDD_MOVIE_DIR) or HDD_MOVIE_DIR
+def build_recording_filepath(channel_name, epg_title="", category_name="", record_dir=None, start_dt=None):
+    target_dir = record_dir or get_setting("record_dir", PVR_ROOT_DIR) or PVR_ROOT_DIR
     os.makedirs(target_dir, exist_ok=True)
     dt = start_dt or datetime.now()
     ts_prefix = dt.strftime("%Y%m%d_%H%M")
+    cat_clean = sanitize_filename(category_name) if category_name and str(category_name).strip() else ""
     ch_clean = sanitize_filename(channel_name)
     title_clean = sanitize_filename(epg_title) if epg_title and str(epg_title).strip() else ""
 
+    parts = [ts_prefix]
+    if cat_clean:
+        parts.append("[{}]".format(cat_clean))
+    parts.append(ch_clean)
     if title_clean:
-        base = "{} - {} - {}".format(ts_prefix, ch_clean, title_clean)
-    else:
-        base = "{} - {}".format(ts_prefix, ch_clean)
+        parts.append(title_clean)
 
+    base = " - ".join(parts)
     candidate = os.path.join(target_dir, base + ".ts")
     idx = 2
     while os.path.exists(candidate):
         candidate = os.path.join(target_dir, "{} ({}).ts".format(base, idx))
         idx += 1
     return candidate
+
+
+def format_live_meta_title(start_ts, category_name, channel_name, epg_title):
+    dt_str = datetime.fromtimestamp(float(start_ts or time.time())).strftime("%Y%m%d_%H%M")
+    parts = [dt_str]
+    if category_name and str(category_name).strip():
+        parts.append("[{}]".format(str(category_name).strip()))
+    parts.append(str(channel_name or "IPTV").strip())
+    if epg_title and str(epg_title).strip():
+        parts.append(str(epg_title).strip())
+    return " - ".join(parts)
 
 
 def write_ts_meta(ts_filepath, title, channel_name, description="", start_ts=None, duration_sec=0, filesize=None):
@@ -77,12 +92,12 @@ def write_ts_meta(ts_filepath, title, channel_name, description="", start_ts=Non
             f.write("\n".join(lines))
         return meta_path
     except Exception as e:
-        print("[XStreamityPVR][Recorder] Error escribiendo .meta:", e)
+        print("[XStreamityPVR][Recorder] Error writing .meta:", e)
         return None
 
 
 def find_ts_sync_offset(chunk):
-    """Localiza el inicio alineado de paquetes TS (0x47 cada 188 bytes)."""
+    """Locate aligned MPEG-TS packet boundary (0x47 every 188 bytes)."""
     length = len(chunk)
     for i in range(min(length, TS_PACKET_SIZE * 3)):
         if chunk[i] == TS_SYNC_BYTE:
@@ -102,6 +117,7 @@ class StreamRecorder:
         channel_name,
         epg_title="",
         epg_description="",
+        category_name="",
         is_timer=False,
         user_agent=None,
         max_minutes=None,
@@ -113,9 +129,10 @@ class StreamRecorder:
     ):
         self.playlist = playlist
         self.stream_url = str(stream_url)
-        self.channel_name = str(channel_name or "Canal IPTV")
+        self.channel_name = str(channel_name or "IPTV Channel")
         self.epg_title = str(epg_title or "").strip()
         self.epg_description = str(epg_description or "").strip()
+        self.category_name = str(category_name or "").strip()
         self.is_timer = bool(is_timer)
         self.user_agent = user_agent or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/145.0.0.0 Safari/537.36"
 
@@ -150,7 +167,7 @@ class StreamRecorder:
     def start(self, callback_busy=None):
         free_gb = get_hdd_free_gb()
         if free_gb < self.min_free_gb:
-            msg = "Espacio insuficiente en /media/hdd ({:.2f} GB libres < {:.2f} GB requeridos).".format(
+            msg = "Insufficient space on /media/hdd ({:.2f} GB free < {:.2f} GB required).".format(
                 free_gb, self.min_free_gb
             )
             if self.on_error:
@@ -170,6 +187,14 @@ class StreamRecorder:
             allow_in_dummy=self.is_timer,
         )
 
+    def _meta_fields(self):
+        meta_title = format_live_meta_title(self.start_time, self.category_name, self.channel_name, self.epg_title)
+        cat_tag = "[{}] ".format(self.category_name) if self.category_name else ""
+        meta_desc = "{}{}".format(cat_tag, self.channel_name)
+        if self.epg_description:
+            meta_desc = "{} | {}".format(meta_desc, self.epg_description)
+        return meta_title, meta_desc
+
     def _on_token_acquired(self, token):
         with self._lock:
             self._token = token
@@ -183,13 +208,15 @@ class StreamRecorder:
             self.filepath = build_recording_filepath(
                 self.channel_name,
                 self.epg_title,
+                category_name=self.category_name,
                 start_dt=datetime.fromtimestamp(self.start_time),
             )
+            meta_title, meta_desc = self._meta_fields()
             write_ts_meta(
                 self.filepath,
-                self.epg_title or self.channel_name,
+                meta_title,
                 self.channel_name,
-                self.epg_description,
+                meta_desc,
                 start_ts=self.start_time,
                 duration_sec=0,
                 filesize=0,
@@ -203,13 +230,13 @@ class StreamRecorder:
             try:
                 self.on_started(self.filepath)
             except Exception as e:
-                print("[XStreamityPVR][Recorder] Error en on_started:", e)
+                print("[XStreamityPVR][Recorder] Error in on_started:", e)
 
     def extend_max_duration(self, extra_minutes=60):
         with self._lock:
             self.max_minutes += int(extra_minutes)
             self._max_duration_notified = False
-        print("[XStreamityPVR][Recorder] Limite ampliado a {} min".format(self.max_minutes))
+        print("[XStreamityPVR][Recorder] Limit extended to {} min".format(self.max_minutes))
 
     def get_elapsed_seconds(self):
         if not self.start_time:
@@ -224,6 +251,7 @@ class StreamRecorder:
                 "is_recording": self.is_recording,
                 "filepath": self.filepath,
                 "channel": self.channel_name,
+                "category": self.category_name,
                 "title": self.epg_title or self.channel_name,
                 "elapsed_sec": elapsed,
                 "bytes_written": self.bytes_written,
@@ -284,11 +312,12 @@ class StreamRecorder:
             reason = self.stop_reason or "FINISHED"
 
         if fpath and os.path.isfile(fpath):
+            meta_title, meta_desc = self._meta_fields()
             write_ts_meta(
                 fpath,
-                self.epg_title or self.channel_name,
+                meta_title,
                 self.channel_name,
-                self.epg_description,
+                meta_desc,
                 start_ts=self.start_time,
                 duration_sec=elapsed,
                 filesize=os.path.getsize(fpath),
@@ -301,7 +330,7 @@ class StreamRecorder:
             try:
                 self.on_stopped(reason, fpath, elapsed, self.bytes_written)
             except Exception as e:
-                print("[XStreamityPVR][Recorder] Error en on_stopped:", e)
+                print("[XStreamityPVR][Recorder] Error in on_stopped:", e)
 
     def _check_safety_limits(self):
         free_gb = get_hdd_free_gb()
@@ -309,7 +338,7 @@ class StreamRecorder:
             self.stop_reason = "DISK_FULL"
             self._stop_event.set()
             if self.on_error:
-                self.on_error("DISK_FULL", "Disco casi lleno ({:.2f} GB). Grabacion detenida.".format(free_gb))
+                self.on_error("DISK_FULL", "Disk almost full ({:.2f} GB). Recording stopped.".format(free_gb))
             return False
 
         if self.max_minutes > 0:
@@ -320,7 +349,7 @@ class StreamRecorder:
                     try:
                         self.on_max_duration_reached(self.max_minutes)
                     except Exception as e:
-                        print("[XStreamityPVR][Recorder] Error en on_max_duration_reached:", e)
+                        print("[XStreamityPVR][Recorder] Error in on_max_duration_reached:", e)
         return True
 
     def _record_loop(self):
@@ -350,7 +379,7 @@ class StreamRecorder:
                             code = resp.status_code
                             resp.close()
                             sess.close()
-                            msg = "Servidor IPTV devolvio HTTP {}".format(code)
+                            msg = "IPTV server returned HTTP {}".format(code)
                             print("[XStreamityPVR][Recorder]", msg)
                             if self.bytes_written == 0:
                                 self.stop_reason = "HTTP_{}".format(code)
@@ -394,7 +423,7 @@ class StreamRecorder:
 
                         if self._stop_event.is_set():
                             break
-                        raise EOFError("Stream HTTP cerrado inesperadamente (EOF).")
+                        raise EOFError("HTTP stream closed unexpectedly (EOF).")
 
                     except Exception as e:
                         if self._stop_event.is_set():
@@ -402,7 +431,7 @@ class StreamRecorder:
                         attempts += 1
                         with self._lock:
                             self.reconnect_count += 1
-                        print("[XStreamityPVR][Recorder] Corte/error ({}/{}): {}".format(attempts, self.max_reconnects, e))
+                        print("[XStreamityPVR][Recorder] Drop/error ({}/{}): {}".format(attempts, self.max_reconnects, e))
 
                         if self.bytes_written == 0 and attempts >= 2:
                             self.stop_reason = "STREAM_DEAD"
@@ -413,7 +442,7 @@ class StreamRecorder:
                         if attempts > self.max_reconnects:
                             self.stop_reason = "MAX_RECONNECTS"
                             if self.on_error:
-                                self.on_error("MAX_RECONNECTS", "Se supero el maximo de reconexiones.")
+                                self.on_error("MAX_RECONNECTS", "Maximum reconnect attempts exceeded.")
                             break
 
                         backoff = min(8.0, 1.5 * attempts)
@@ -459,7 +488,7 @@ class StreamRecorder:
                     if self.bytes_written == 0 and self.on_error:
                         err = proc.stderr.read().decode("utf-8", errors="ignore")[-300:]
                         self.stop_reason = "FFMPEG_ERROR"
-                        self.on_error("FFMPEG_ERROR", err or "ffmpeg finalizo sin datos.")
+                        self.on_error("FFMPEG_ERROR", err or "ffmpeg exited with no data.")
                     break
                 self._stop_event.wait(2.0)
         finally:

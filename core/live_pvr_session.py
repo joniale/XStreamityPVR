@@ -178,6 +178,7 @@ class LivePVRSessionManager:
         channel_name,
         epg_title="",
         epg_description="",
+        category_name="",
         channel_info=None,
         user_agent=None,
         is_timer=False,
@@ -200,6 +201,7 @@ class LivePVRSessionManager:
             self.channel_info = dict(channel_info or {})
             self.channel_info.setdefault("channel_name", channel_name)
             self.channel_info.setdefault("epg_title", epg_title)
+            self.channel_info.setdefault("category_name", category_name)
             self._external_on_error = on_error
             self._external_on_stopped = on_stopped
 
@@ -230,6 +232,7 @@ class LivePVRSessionManager:
                 channel_name=channel_name,
                 epg_title=epg_title,
                 epg_description=epg_description,
+                category_name=category_name,
                 is_timer=is_timer,
                 user_agent=user_agent,
                 max_minutes=int(get_setting("max_record_minutes", 180) or 180),
@@ -262,6 +265,7 @@ class LivePVRSessionManager:
             "is_recording": False,
             "filepath": self.last_filepath,
             "channel": self.channel_info.get("channel_name", ""),
+            "category": self.channel_info.get("category_name", ""),
             "title": self.channel_info.get("epg_title", ""),
             "elapsed_sec": 0,
             "bytes_written": 0,

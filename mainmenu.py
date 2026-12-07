@@ -1,141 +1,403 @@
+#!/usr/bin/python
 # -*- coding: utf-8 -*-
-from Components.Label import Label
+
+import datetime
+import json
+import os
+import sys
+
+from Components.ActionMap import ActionMap
+from Components.Sources.List import List
+from Components.config import configfile
+from enigma import eServiceReference
+from Screens.ChoiceBox import ChoiceBox
+from Screens.Console import Console
 from Screens.MessageBox import MessageBox
 from Screens.Screen import Screen
-from enigma import eTimer
-import Tools.Notifications as Notifications
+from Tools.LoadPixmap import LoadPixmap
 
-from ..core.connection_manager import ConnectionManager
-from ..core.pvr_config import get_setting, is_single_connection_enforced
+from . import _
+from . import processfiles as loadfiles
+from . import xstreamity_globals as glob
+from .plugin import cfg, common_path, dir_tmp, downloads_json, skin_directory, version
+from .utils import _cleanup_epg_folders, _get_current_aspect_ratio, clearCaches
+from .xStaticText import StaticText
+
+try:
+    from enigma import eAVSwitch
+except Exception:
+    from enigma import eAVControl as eAVSwitch
 
 
-class RecIndicatorOverlay(Screen):
-    skin = """
-    <screen name="XStreamityPVR_RecIndicator" position="1510,24" size="370,48" backgroundColor="#cc8b0000" flags="wfNoBorder" zPosition="15">
-        <eLabel position="0,0" size="370,2" backgroundColor="#ff4d4d" zPosition="1" />
-        <eLabel position="0,46" size="370,2" backgroundColor="#ff4d4d" zPosition="1" />
-        <widget name="rec_text" position="10,4" size="350,40" font="Regular;23" foregroundColor="#ffffff" backgroundColor="#cc8b0000" halign="center" valign="center" transparent="1" zPosition="2" />
-    </screen>
-    """
+class XStreamity_MainMenu(Screen):
+    ALLOW_SUSPEND = True
 
     def __init__(self, session):
         Screen.__init__(self, session)
-        self["rec_text"] = Label("● REC  00:00:00")
 
-    def updateRecText(self, text):
-        try:
-            self["rec_text"].setText(str(text))
-        except Exception:
-            pass
-
-
-def _get_rec_dialog(session):
-    dlg = getattr(session, "_xstreamitypvr_rec_dlg", None)
-    if dlg is None:
-        dlg = session.instantiateDialog(RecIndicatorOverlay)
-        session._xstreamitypvr_rec_dlg = dlg
-    return dlg
-
-
-class RecIndicatorController:
-    """
-    Keeps the red REC pilot visible across all screens, handles max-duration
-    prompts, and blocks accidental external OpenViX IPTV zapping in 1-conn mode.
-    """
-
-    def __init__(self, session, session_mgr):
+        clearCaches()
         self.session = session
-        self.session_mgr = session_mgr
-        self._timer = eTimer()
-        self._timer.callback.append(self._tick)
-        self._visible = False
-        self._dialog_open = False
-        self._last_ext_warn_ts = 0
 
-    def start(self):
-        self._tick()
+        if cfg.interface.value == "xstreamity":
+            skin_path = os.path.join(skin_directory, cfg.interface.value, cfg.xstreamity_skin.value)
+        else:
+            skin_path = os.path.join(skin_directory, cfg.interface.value, cfg.xklass_skin.value)
+
+        skin = os.path.join(skin_path, "mainmenu.xml")
+
+        with open(skin, "r") as f:
+            self.skin = f.read()
+
+        self.list = []
+        self.drawList = []
+        self.playlists_all = []
+        self.onlineUpdater = None
+        self.onlineUpdateStarted = False
+        self["list"] = List(self.drawList, enableWrapAround=True)
+
+        self.playlists_json = cfg.playlists_json.value
+        self.setup_title = _("XStreamityPVR - Main Menu")
+        self["key_red"] = StaticText(_("Back"))
+        self["key_green"] = StaticText(_("OK"))
+        self["key_blue"] = StaticText(_("Reset JSON"))
+        self["version"] = StaticText()
+
+        self["actions"] = ActionMap(["XStreamityActions"], {
+            "red": self.quit,
+            "green": self.__next__,
+            "ok": self.__next__,
+            "cancel": self.quit,
+            "menu": self.settings,
+            "help": self.resetData,
+            "blue": self.resetData,
+            "0": lambda: self.keyPressed("0"),
+            "1": lambda: self.keyPressed("1"),
+            "2": lambda: self.keyPressed("2"),
+            "3": lambda: self.keyPressed("3"),
+            "4": lambda: self.keyPressed("4"),
+            "5": lambda: self.keyPressed("5"),
+            "6": lambda: self.keyPressed("6"),
+            "7": lambda: self.keyPressed("7"),
+            "8": lambda: self.keyPressed("8"),
+            "9": lambda: self.keyPressed("9"),
+        }, -2)
+
+        self["version"].setText("PVR " + str(version))
+
+        self.key_sequence = []
+        self.hackavision_added = False
+
+        if self.session.nav.getCurrentlyPlayingServiceReference():
+            glob.currentPlayingServiceRef = self.session.nav.getCurrentlyPlayingServiceReference()
+            glob.currentPlayingServiceRefString = self.session.nav.getCurrentlyPlayingServiceReference().toString()
+            glob.newPlayingServiceRef = self.session.nav.getCurrentlyPlayingServiceReference()
+            glob.newPlayingServiceRefString = glob.newPlayingServiceRef.toString()
+
+        glob.original_aspect_ratio = _get_current_aspect_ratio()
+
+        self.onFirstExecBegin.append(self.check_dependencies)
+        self.onLayoutFinish.append(self.__layoutFinished)
+
+        if cfg.autoupdateprompt.value:
+            self.onClose.append(self.closeOnlineUpdater)
+
+    def __layoutFinished(self):
+        self.setTitle(self.setup_title)
         try:
-            self._timer.start(1000, False)
+            from .core.live_pvr_session import LivePVRSessionManager
+            LivePVRSessionManager.get_instance().ensure_indicator(self.session)
         except Exception:
             pass
 
-    def stop(self):
-        try:
-            self._timer.stop()
-        except Exception:
-            pass
-        self._hide()
+    def getDynamicKeyCombo(self):
+        today = datetime.date.today()
+        day = str(today.day).zfill(2)
+        month = str(today.month).zfill(2)
+        return day + month
 
-    def _hide(self):
-        if self._visible:
+    def keyPressed(self, key):
+        self.key_sequence.append(key)
+        if "".join(self.key_sequence[-4:]) == self.getDynamicKeyCombo():
+            self.showHackAVision()
+
+    def showHackAVision(self):
+        if not self.hackavision_added:
+            self.hackavision_added = True
+            self.createSetup()
+
+    def check_python_dependencies(self):
+        try:
+            import requests  # noqa: F401
+            from PIL import Image  # noqa: F401
+            if sys.version_info < (3, 9):
+                from multiprocessing.pool import ThreadPool  # noqa: F401
+            return True
+        except Exception as e:
+            print("Failed to import dependencies:", e)
+            return False
+
+    def check_dependencies(self):
+        try:
+            if not cfg.location_valid.value:
+                self.session.open(
+                    MessageBox,
+                    _("Playlists.txt location is invalid and has been reset."),
+                    type=MessageBox.TYPE_INFO,
+                    timeout=5,
+                )
+                cfg.location_valid.setValue(True)
+                cfg.save()
+                configfile.save()
+        except Exception as e:
+            print("Error checking location validity:", e)
+
+        dependencies = self.check_python_dependencies()
+
+        if not dependencies:
+            script_file = os.path.join(os.path.dirname(__file__), "dependencies.sh")
             try:
-                dlg = getattr(self.session, "_xstreamitypvr_rec_dlg", None)
-                if dlg is not None:
-                    dlg.hide()
+                os.chmod(script_file, 0o755)
+            except Exception as e:
+                print(e)
+
+            cmd = ". {}".format(script_file)
+            self.session.openWithCallback(
+                self.retry_check_dependencies,
+                Console,
+                title="Checking Python Dependencies",
+                cmdlist=[cmd],
+                closeOnSuccess=True,
+            )
+        else:
+            self.start()
+
+    def retry_check_dependencies(self):
+        dependencies = self.check_python_dependencies()
+        if not dependencies:
+            self.session.openWithCallback(
+                self.close,
+                MessageBox,
+                _("Dependencies not installed.\n\nTrying installing older version from feeds first..."),
+                type=MessageBox.TYPE_INFO,
+                timeout=10,
+            )
+        else:
+            self.start()
+
+    def start(self, answer=None):
+        self.playlists_json = cfg.playlists_json.value
+        self.playlists_all = loadfiles.process_files()
+        _cleanup_epg_folders(self.playlists_all, cfg, dir_tmp)
+        self.createSetup()
+
+    def closeOnlineUpdater(self):
+        if self.onlineUpdater is not None:
+            self.onlineUpdater.close()
+
+    def createSetup(self):
+        self.list = []
+
+        if self.playlists_all:
+            self.list.extend([
+                [1, _("Playlists")],
+                [7, _("Download Queue (PVR)")],
+                [8, _("Recordings (HDD)")],
+                [6, _("Dummy Channel Mode (0 Connections / SSH)")],
+                [9, _("PVR Settings")],
+                [3, _("Add Playlist")],
+                [2, _("Main Settings")],
+            ])
+        else:
+            self.list.extend([
+                [3, _("Add Playlist")],
+                [7, _("Download Queue (PVR)")],
+                [8, _("Recordings (HDD)")],
+                [6, _("Dummy Channel Mode (0 Connections / SSH)")],
+                [9, _("PVR Settings")],
+                [2, _("Main Settings")],
+            ])
+
+        if self.hackavision_added:
+            self.list.append([5, _("Hack-A-Vision")])
+
+        self.drawList = [buildListEntry(x[0], x[1]) for x in self.list]
+        self["list"].setList(self.drawList)
+
+    def playlists(self):
+        from . import playlists
+        self.session.openWithCallback(self.start, playlists.XStreamity_Playlists)
+
+    def settings(self):
+        from . import settings
+        self.session.openWithCallback(self.start, settings.XStreamity_Settings)
+
+    def addServer(self):
+        from . import server
+        self.session.openWithCallback(self.start, server.XStreamity_AddServer)
+
+    def hackavision(self):
+        from . import scanner
+        self.session.openWithCallback(self.start, scanner.XStreamity_Scanner)
+
+    def dummyMode(self):
+        from .screens.dummy_mode import DummyModeScreen
+        self.session.openWithCallback(self.start, DummyModeScreen)
+
+    def downloadQueue(self):
+        from .screens.download_queue_screen import DownloadQueueScreen
+        self.session.openWithCallback(self.start, DownloadQueueScreen)
+
+    def recordingsManager(self):
+        from .screens.recordings_manager import open_recordings_browser
+        open_recordings_browser(self.session, on_done=self.start)
+
+    def pvrSettings(self):
+        from .screens.pvr_settings_screen import PVRSettingsScreen
+        self.session.openWithCallback(self.start, PVRSettingsScreen)
+
+    def __next__(self):
+        current_entry = self["list"].getCurrent()
+
+        if current_entry:
+            index = current_entry[0]
+            if index == 1:
+                self.playlists()
+            elif index == 2:
+                self.settings()
+            elif index == 3:
+                self.addServer()
+            elif index == 5:
+                self.hackavision()
+            elif index == 6:
+                self.dummyMode()
+            elif index == 7:
+                self.downloadQueue()
+            elif index == 8:
+                self.recordingsManager()
+            elif index == 9:
+                self.pvrSettings()
+
+    def quit(self, data=None):
+        try:
+            from .core.live_pvr_session import LivePVRSessionManager
+            pvr_mgr = LivePVRSessionManager.get_instance()
+            if pvr_mgr.is_recording():
+                ch = pvr_mgr.channel_info.get("channel_name", "Live Channel")
+                choices = [
+                    ("1. Cancel (Stay in XStreamityPVR)", "cancel"),
+                    ("2. Stop recording and exit plugin", "stop_exit"),
+                    ("3. Keep recording in background (exit to idle OpenViX)", "bg_exit"),
+                ]
+                self.session.openWithCallback(
+                    self._onQuitWithRecordingChoice,
+                    ChoiceBox,
+                    title="PVR Recording Active on '{}' - Exit XStreamityPVR?".format(ch),
+                    list=choices,
+                )
+                return
+        except Exception:
+            pass
+
+        self.clearData()
+        self.playOriginalChannel()
+
+    def _onQuitWithRecordingChoice(self, ans):
+        if not ans or ans[1] == "cancel":
+            return
+        if ans[1] == "stop_exit":
+            try:
+                from .core.live_pvr_session import LivePVRSessionManager
+                LivePVRSessionManager.get_instance().stop_recording("USER_EXIT_PLUGIN")
             except Exception:
                 pass
-            self._visible = False
+            self.clearData()
+            self.playOriginalChannel()
+        elif ans[1] == "bg_exit":
+            try:
+                self.session.nav.stopService()
+            except Exception:
+                pass
+            self.clearData()
+            clearCaches()
+            self.close()
 
-    def _tick(self):
+    def clearData(self):
+        for playlist in self.playlists_all:
+            playlist["data"]["live_categories"] = []
+            playlist["data"]["vod_categories"] = []
+            playlist["data"]["series_categories"] = []
+            playlist["data"]["live_streams"] = []
+            playlist["data"]["data_downloaded"] = False
+            playlist["data"]["fail_count"] = 0
+
         try:
-            if self.session_mgr.is_recording():
-                stats = self.session_mgr.get_stats()
-                sec = int(stats.get("elapsed_sec", 0) or 0)
-                h, rem = divmod(sec, 3600)
-                m, s = divmod(rem, 60)
-                mb = float(stats.get("mb_written", 0.0) or 0.0)
-                dlg = _get_rec_dialog(self.session)
-                dlg.updateRecText("● REC {:02d}:{:02d}:{:02d} ({:.0f} MB)".format(h, m, s, mb))
-                dlg.show()
-                self._visible = True
+            with open(self.playlists_json, "w") as f:
+                json.dump(self.playlists_all, f, indent=4)
+        except Exception as e:
+            print("JSON write error:", e)
 
-                # Protect 1-connection recording if OpenViX starts an external IPTV bouquet stream
-                if is_single_connection_enforced(self.session_mgr.playlist):
-                    cm = ConnectionManager.get_instance()
-                    ext = cm.check_external_iptv_service()
-                    if ext:
-                        cm.stop_external_enigma2_service()
-                        import time
-                        now = time.monotonic()
-                        if now - self._last_ext_warn_ts > 5.0:
-                            self._last_ext_warn_ts = now
-                            ch = self.session_mgr.channel_info.get("channel_name", "Live IPTV")
-                            Notifications.AddNotification(
-                                MessageBox,
-                                "1-Connection PVR Protection:\nExternal IPTV playback was stopped because '{}' is recording.\n"
-                                "Open XStreamityPVR to watch or stop the recording.".format(ch),
-                                MessageBox.TYPE_WARNING,
-                                timeout=6,
-                            )
-
-                max_mins = self.session_mgr.consume_max_duration_alert()
-                if max_mins is not None and not self._dialog_open:
-                    self._open_max_duration_prompt(max_mins)
-            else:
-                self._hide()
+    def playOriginalChannel(self):
+        try:
+            from .core.connection_manager import ConnectionManager
+            summary = ConnectionManager.get_instance().get_status_summary()
+            if summary.get("active_count", 0) > 0 or summary.get("dummy_mode"):
+                clearCaches()
+                self.close()
+                return
         except Exception:
             pass
 
-    def _open_max_duration_prompt(self, max_mins):
-        timeout_sec = int(get_setting("max_record_confirm_sec", 60) or 60)
-        self._dialog_open = True
-        hrs = max_mins / 60.0
-        ch = self.session_mgr.channel_info.get("channel_name", "Live IPTV")
-        msg = (
-            "PVR Recording Safety Limit Reached!\n\n"
-            "Channel: {}\n"
-            "You have been recording for {} minutes ({:.1f} h).\n\n"
-            "Do you want to CONTINUE recording for 1 more hour?\n"
-            "(Recording will STOP automatically if you choose No or do not answer within {}s)"
-        ).format(ch, max_mins, hrs, timeout_sec)
+        if glob.currentPlayingServiceRefString:
+            if glob.currentPlayingServiceRefString != glob.newPlayingServiceRefString:
+                try:
+                    self.session.nav.playService(eServiceReference(glob.currentPlayingServiceRefString))
+                except Exception:
+                    pass
+            try:
+                if glob.original_aspect_ratio is not None:
+                    eAVSwitch.getInstance().setAspectRatio(glob.original_aspect_ratio)
+            except Exception:
+                pass
+        else:
+            try:
+                self.session.nav.stopService()
+            except Exception:
+                pass
 
-        def _cb(ans=None):
-            self._dialog_open = False
-            if ans is True:
-                self.session_mgr.extend_recording_minutes(60)
-            else:
-                self.session_mgr.stop_recording("MAX_DURATION_TIMEOUT")
+        clearCaches()
+        self.close()
 
-        Notifications.AddNotificationWithCallback(
-            _cb, MessageBox, msg, MessageBox.TYPE_YESNO, timeout=timeout_sec, default=False
-        )
+    def resetData(self, answer=None):
+        if answer is None:
+            self.session.openWithCallback(
+                self.resetData,
+                MessageBox,
+                _("Warning: delete stored json data for all playlists... Settings, favourites etc. \nPlaylists will not be deleted.\nDo you wish to continue?"),
+            )
+        elif answer:
+            try:
+                os.remove(self.playlists_json)
+                with open(self.playlists_json, "a"):
+                    pass
+            except OSError as e:
+                print("Error deleting or recreating JSON file:", e)
+            self.quit()
+
+
+def buildListEntry(index, title):
+    image_mapping = {
+        1: "playlists.png",
+        2: "settings.png",
+        3: "addplaylist.png",
+        5: "playlists.png",
+        6: "settings.png",
+        7: "vod_download.png",
+        8: "playlists.png",
+        9: "settings.png",
+    }
+
+    png = None
+    if index in image_mapping:
+        png = LoadPixmap(os.path.join(common_path, image_mapping[index]))
+
+    return index, str(title), png

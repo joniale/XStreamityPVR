@@ -1121,6 +1121,7 @@ class XStreamity_Catchup_Categories(Screen):
 
             if self.level == 1:
                 if self.list1:
+                    self._pvr_category_name = str(self["main_list"].getCurrent()[0]).strip()
                     category_id = self["main_list"].getCurrent()[3]
                     next_url = "{0}&action=get_live_streams&category_id={1}".format(self.player_api, category_id) if category_id != "0" else "{0}&action=get_live_streams".format(self.player_api)
                     self.level += 1
@@ -1292,7 +1293,7 @@ class XStreamity_Catchup_Categories(Screen):
         if not main_current or not epg_current:
             return
         from .core.queue_ui_helpers import extract_catchup_entries, handle_download_action
-        all_entries = extract_catchup_entries(main_current, self["epg_short_list"].list, self.host, self.username, self.password)
+        all_entries = extract_catchup_entries(main_current, self["epg_short_list"].list, self.host, self.username, self.password, category_name=getattr(self, "_pvr_category_name", ""))
         idx = self["epg_short_list"].getIndex()
         single = all_entries[idx] if 0 <= idx < len(all_entries) else (all_entries[0] if all_entries else None)
         handle_download_action(self.session, single, all_entries, glob.active_playlist, header_title="Batch Select Catch-Up Programs")
@@ -1305,7 +1306,7 @@ class XStreamity_Catchup_Categories(Screen):
         if not main_current:
             return
         from .core.queue_ui_helpers import extract_catchup_entries, open_batch_select
-        all_entries = extract_catchup_entries(main_current, self["epg_short_list"].list, self.host, self.username, self.password)
+        all_entries = extract_catchup_entries(main_current, self["epg_short_list"].list, self.host, self.username, self.password, category_name=getattr(self, "_pvr_category_name", ""))
         open_batch_select(self.session, all_entries, glob.active_playlist, header_title="Batch Select Catch-Up Programs")
 
     def opendownloader(self, answer=None):
@@ -1329,7 +1330,11 @@ class XStreamity_Catchup_Categories(Screen):
                 streamtype = glob.active_playlist["player_info"]["vodtype"]
                 glob.catchupdata = [str(epg_short_list_current_item[0]), str(epg_short_list_current_item[3])]
 
-                self.session.openWithCallback(self.createSetup, catchupplayer.XStreamity_CatchupPlayer, str(playurl), str(streamtype))
+                from .core.live_pvr_helpers import check_live_play_allowed
+                check_live_play_allowed(
+                    self.session, glob.active_playlist,
+                    lambda u=str(playurl), st=str(streamtype): self.session.openWithCallback(self.createSetup, catchupplayer.XStreamity_CatchupPlayer, u, st)
+                )
             else:
                 self.session.open(MessageBox, _("Catchup error. No data for this slot"), MessageBox.TYPE_WARNING, timeout=5)
 

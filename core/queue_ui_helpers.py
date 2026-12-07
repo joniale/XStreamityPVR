@@ -60,7 +60,6 @@ def extract_year(raw_date="", title_fallback=""):
 
 
 def extract_resolution_and_estimate(info_dict, duration_min=0):
-    """Extract resolution label (4K/1080p/720p/SD) and estimated bytes from bitrate + duration."""
     if not isinstance(info_dict, dict):
         return "", 0
     res = ""
@@ -94,7 +93,7 @@ def extract_resolution_and_estimate(info_dict, duration_min=0):
     return res, est_bytes
 
 
-def extract_vod_entries(main_list):
+def extract_vod_entries(main_list, category_name=""):
     entries = []
     for row in (main_list or []):
         try:
@@ -108,6 +107,7 @@ def extract_vod_entries(main_list):
                 "title": title,
                 "url": url,
                 "channel": "VOD",
+                "category_name": str(category_name or "").strip(),
                 "year": extract_year(added, title),
                 "resolution": "",
                 "estimated_bytes": 0,
@@ -121,7 +121,7 @@ def extract_vod_entries(main_list):
 
 
 def extract_series_episode_entries(
-    main_list, series_name="", season_name="", series_year="", series_info=None, is_dict=True
+    main_list, series_name="", season_name="", series_year="", series_info=None, is_dict=True, category_name=""
 ):
     ep_info_map = {}
     if isinstance(series_info, dict) and isinstance(series_info.get("episodes"), dict):
@@ -156,6 +156,7 @@ def extract_series_episode_entries(
             entries.append({
                 "dtype": "series",
                 "title": title,
+                "category_name": str(category_name or "").strip(),
                 "series_name": str(series_name or "").strip(),
                 "season": str(season_name or "").strip(),
                 "year": yr,
@@ -173,7 +174,7 @@ def extract_series_episode_entries(
     return entries
 
 
-def extract_catchup_entries(main_current, epg_list, host, username, password):
+def extract_catchup_entries(main_current, epg_list, host, username, password, category_name=""):
     entries = []
     if not main_current or len(main_current) < 4:
         return entries
@@ -213,6 +214,7 @@ def extract_catchup_entries(main_current, epg_list, host, username, password):
                 "title": otitle,
                 "url": playurl,
                 "channel": channel,
+                "category_name": str(category_name or "").strip(),
                 "year": str(current_year),
                 "resolution": "",
                 "estimated_bytes": 0,
@@ -238,8 +240,8 @@ def prompt_enter_selection(session, message, on_enter_callback):
 def attach_vod_hint(screen):
     def _provider():
         if getattr(screen, "level", 1) == 1:
-            return "VOD Categories | Open a category (OK) -> press REC/5 to Queue Movie or 6 for Batch Multi-Select"
-        return "VOD Movies | REC / 5: Queue / Multi-Select Options | 6 / Long-Blue: Direct Batch Multi-Select"
+            return "VOD | Open category (OK) -> REC/5: Queue or 6: Batch"
+        return "VOD | REC/5: Queue Movie  |  6 / Long-Blue: Batch Select"
     screen._pvr_hint_watcher = ScreenHintWatcher(screen, _provider)
 
 
@@ -247,12 +249,12 @@ def attach_series_hint(screen):
     def _provider():
         lvl = getattr(screen, "level", 1)
         if lvl == 1:
-            return "Series Categories | Open Category -> Series -> Season -> REC/5 (Queue) or 6 (Batch)"
+            return "Series | Open Category -> Series -> Season -> REC/5 or 6"
         if lvl == 2:
-            return "Series List | Open Series (OK) -> Season -> REC/5 to Queue Episode or 6 for Batch Multi-Select"
+            return "Series | Open Series (OK) -> Season -> REC/5 or 6 (Batch)"
         if lvl == 3:
-            return "Seasons | Open Season (OK) -> press REC/5 to Queue Episode or 6 to Batch-Select Season"
-        return "Episodes | REC / 5: Queue / Multi-Select Options | 6 / Long-Blue: Direct Batch Multi-Select"
+            return "Seasons | Open Season (OK) -> REC/5: Queue or 6: Batch"
+        return "Episodes | REC/5: Queue Episode  |  6 / Long-Blue: Batch Select"
     screen._pvr_hint_watcher = ScreenHintWatcher(screen, _provider)
 
 
@@ -260,13 +262,13 @@ def attach_catchup_hint(screen):
     def _provider():
         lvl = getattr(screen, "level", 1)
         if lvl == 1:
-            return "Catch-Up Categories | Open Category (OK) -> Channel -> RIGHT (Programs) -> REC/5 or 6"
+            return "Catch-Up | Open Category -> Channel -> RIGHT -> REC/5 or 6"
         try:
             if getattr(screen, "selectedlist", None) == screen["epg_short_list"]:
-                return "Catch-Up Programs | REC / 5: Queue / Multi-Select | 6 / Long-Blue: Batch Multi-Select"
+                return "Catch-Up Programs | REC/5: Queue  |  6: Batch Multi-Select"
         except Exception:
             pass
-        return "Catch-Up Channels | Press RIGHT to focus Programs list, then REC/5 to Queue or 6 for Batch"
+        return "Catch-Up | RIGHT: Programs List  |  REC/5: Queue  |  6: Batch"
     screen._pvr_hint_watcher = ScreenHintWatcher(screen, _provider)
 
 
@@ -279,10 +281,10 @@ def attach_live_hint(screen):
         except Exception:
             pass
         if has_preview and playing_name:
-            return "Live TV | [1] or [Long-GREEN] or [SUBTITLE]: Fullscreen ({})  |  REC/5: Record".format(playing_name[:35])
+            return "[1] / [Long-GREEN]: Fullscreen ({})  |  REC/5: Record".format(playing_name[:26])
         if getattr(screen, "level", 1) == 1:
             return "Live Categories | Open category (OK) to browse channels & EPG"
-        return "Live Channels | OK: Preview / Fullscreen  |  INFO/EPG: Guide  |  REC/5: Record"
+        return "Live | OK: Preview/Play  |  INFO: Guide  |  REC/5: Record"
     screen._pvr_hint_watcher = ScreenHintWatcher(screen, _provider)
 
 

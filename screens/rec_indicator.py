@@ -1,4 +1,6 @@
 # -*- coding: utf-8 -*-
+import time
+
 from Components.Label import Label
 from Screens.MessageBox import MessageBox
 from Screens.Screen import Screen
@@ -11,10 +13,10 @@ from ..core.pvr_config import get_setting, is_single_connection_enforced
 
 class RecIndicatorOverlay(Screen):
     skin = """
-    <screen name="XStreamityPVR_RecIndicator" position="1510,24" size="370,48" backgroundColor="#cc8b0000" flags="wfNoBorder" zPosition="15">
+    <screen name="XStreamityPVR_RecIndicator" position="1510,12" size="370,46" backgroundColor="#087a0000" flags="wfNoBorder" zPosition="15">
         <eLabel position="0,0" size="370,2" backgroundColor="#ff4d4d" zPosition="1" />
-        <eLabel position="0,46" size="370,2" backgroundColor="#ff4d4d" zPosition="1" />
-        <widget name="rec_text" position="10,4" size="350,40" font="Regular;23" foregroundColor="#ffffff" backgroundColor="#cc8b0000" halign="center" valign="center" transparent="1" zPosition="2" />
+        <eLabel position="0,44" size="370,2" backgroundColor="#ff4d4d" zPosition="1" />
+        <widget name="rec_text" position="10,4" size="350,38" font="Regular;22" foregroundColor="#ffffff" backgroundColor="#087a0000" halign="center" valign="center" transparent="1" zPosition="2" />
     </screen>
     """
 
@@ -89,13 +91,11 @@ class RecIndicatorController:
                 dlg.show()
                 self._visible = True
 
-                # Protect 1-connection recording if OpenViX starts an external IPTV bouquet stream
                 if is_single_connection_enforced(self.session_mgr.playlist):
                     cm = ConnectionManager.get_instance()
                     ext = cm.check_external_iptv_service()
                     if ext:
                         cm.stop_external_enigma2_service()
-                        import time
                         now = time.monotonic()
                         if now - self._last_ext_warn_ts > 5.0:
                             self._last_ext_warn_ts = now
