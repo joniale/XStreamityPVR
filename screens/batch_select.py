@@ -25,23 +25,23 @@ def _fmt_dur(minutes):
 
 class BatchSelectQueueScreen(Screen):
     skin = """
-    <screen name="XStreamityPVR_BatchSelect" position="0,0" size="1920,1080" backgroundColor="#0d1117" flags="wfNoBorder">
-        <eLabel position="70,50" size="1780,980" backgroundColor="#161b22" zPosition="0" />
+    <screen name="XStreamityPVR_BatchSelect" position="0,0" size="1920,1080" backgroundColor="#000d1117" flags="wfNoBorder">
+        <eLabel position="70,50" size="1780,980" backgroundColor="#00161b22" zPosition="0" />
         <eLabel position="70,50" size="1780,6" backgroundColor="#2ea043" zPosition="1" />
 
-        <widget name="title" position="110,75" size="1150,60" font="Regular;40" foregroundColor="#f0f6fc" backgroundColor="#161b22" transparent="1" zPosition="2" />
-        <widget name="counter" position="1270,75" size="540,60" font="Regular;30" foregroundColor="#3fb950" backgroundColor="#161b22" halign="right" valign="center" transparent="1" zPosition="2" />
+        <widget name="title" position="110,75" size="1150,60" font="Regular;40" foregroundColor="#f0f6fc" backgroundColor="#00161b22" transparent="1" zPosition="2" />
+        <widget name="counter" position="1270,75" size="540,60" font="Regular;30" foregroundColor="#3fb950" backgroundColor="#00161b22" halign="right" valign="center" transparent="1" zPosition="2" />
 
-        <widget name="subtitle" position="110,145" size="1700,45" font="Regular;26" foregroundColor="#8b949e" backgroundColor="#161b22" transparent="1" zPosition="2" />
-        <eLabel position="110,200" size="1700,2" backgroundColor="#30363d" zPosition="2" />
+        <widget name="subtitle" position="110,145" size="1700,45" font="Regular;26" foregroundColor="#8b949e" backgroundColor="#00161b22" transparent="1" zPosition="2" />
+        <eLabel position="110,200" size="1700,2" backgroundColor="#0030363d" zPosition="2" />
 
-        <widget name="items_list" position="110,220" size="1700,665" font="Regular;26" itemHeight="48" foregroundColor="#e6edf3" backgroundColor="#161b22" zPosition="2" />
+        <widget name="items_list" position="110,220" size="1700,665" font="Regular;26" itemHeight="48" foregroundColor="#e6edf3" backgroundColor="#00161b22" zPosition="2" />
 
-        <eLabel position="110,905" size="1700,2" backgroundColor="#30363d" zPosition="2" />
-        <widget name="key_red" position="110,930" size="340,55" font="Regular;28" foregroundColor="#ff7b72" backgroundColor="#161b22" valign="center" transparent="1" zPosition="2" />
-        <widget name="key_green" position="470,930" size="440,55" font="Regular;28" foregroundColor="#3fb950" backgroundColor="#161b22" valign="center" transparent="1" zPosition="2" />
-        <widget name="key_yellow" position="930,930" size="440,55" font="Regular;28" foregroundColor="#d29922" backgroundColor="#161b22" valign="center" transparent="1" zPosition="2" />
-        <widget name="key_blue" position="1390,930" size="420,55" font="Regular;28" foregroundColor="#58a6ff" backgroundColor="#161b22" halign="right" valign="center" transparent="1" zPosition="2" />
+        <eLabel position="110,905" size="1700,2" backgroundColor="#0030363d" zPosition="2" />
+        <widget name="key_red" position="110,930" size="340,55" font="Regular;28" foregroundColor="#ff7b72" backgroundColor="#00161b22" valign="center" transparent="1" zPosition="2" />
+        <widget name="key_green" position="470,930" size="440,55" font="Regular;28" foregroundColor="#3fb950" backgroundColor="#00161b22" valign="center" transparent="1" zPosition="2" />
+        <widget name="key_yellow" position="930,930" size="440,55" font="Regular;28" foregroundColor="#d29922" backgroundColor="#00161b22" valign="center" transparent="1" zPosition="2" />
+        <widget name="key_blue" position="1390,930" size="420,55" font="Regular;28" foregroundColor="#58a6ff" backgroundColor="#00161b22" halign="right" valign="center" transparent="1" zPosition="2" />
     </screen>
     """
 
@@ -62,7 +62,7 @@ class BatchSelectQueueScreen(Screen):
         self["key_blue"] = Label("Invert Selection")
 
         self["actions"] = ActionMap(
-            ["OkCancelActions", "ColorActions"],
+            ["OkCancelActions", "ColorActions", "DirectionActions"],
             {
                 "cancel": self.close,
                 "red": self.close,
@@ -70,11 +70,20 @@ class BatchSelectQueueScreen(Screen):
                 "yellow": self.toggleAll,
                 "blue": self.invertSelection,
                 "green": self.confirmEnqueue,
+                "up": lambda: self._move("moveUp"),
+                "down": lambda: self._move("moveDown"),
+                "left": lambda: self._move("pageUp"),
+                "right": lambda: self._move("pageDown"),
             },
             -2,
         )
 
         self.onLayoutFinish.append(self.refreshList)
+
+    def _move(self, direction):
+        ml = self["items_list"]
+        if ml and ml.instance:
+            ml.instance.moveSelection(getattr(ml.instance, direction))
 
     def refreshList(self):
         cur = self["items_list"].getSelectedIndex()

@@ -15,6 +15,7 @@ from .pvr_config import (
     get_setting,
     is_single_connection_enforced,
 )
+from .ratings_manager import strip_rating_prefix
 from ..screens.batch_select import BatchSelectQueueScreen
 from ..screens.download_queue_screen import DownloadQueueScreen
 from ..screens.pvr_hint_bar import ScreenHintWatcher
@@ -50,7 +51,7 @@ def parse_duration_minutes(raw_duration, raw_secs=0):
 
 
 def extract_year(raw_date="", title_fallback=""):
-    for src in (str(raw_date or "").strip(), str(title_fallback or "").strip()):
+    for src in (str(raw_date or "").strip(), strip_rating_prefix(str(title_fallback or "").strip())):
         if not src:
             continue
         m = re.search(r"\b(19\d{2}|20\d{2})\b", src)
@@ -97,18 +98,21 @@ def extract_vod_entries(main_list, category_name=""):
     entries = []
     for row in (main_list or []):
         try:
-            title = str(row[0]).strip()
+            title = strip_rating_prefix(str(row[0]).strip())
             url = str(row[3]).strip() if len(row) > 3 else ""
             if not url or url == "None":
                 continue
-            added = str(row[5]).strip() if len(row) > 5 else ""
+            added = str(row[6]).strip() if len(row) > 6 else ""
+            cont_ext = str(row[8]).strip() if len(row) > 8 else ""
+            yr = extract_year(added if not added.isdigit() else "", title)
             entries.append({
                 "dtype": "vod",
                 "title": title,
                 "url": url,
                 "channel": "VOD",
                 "category_name": str(category_name or "").strip(),
-                "year": extract_year(added, title),
+                "year": yr,
+                "container_ext": cont_ext,
                 "resolution": "",
                 "estimated_bytes": 0,
                 "description": "",
@@ -136,7 +140,7 @@ def extract_series_episode_entries(
     entries = []
     for row in (main_list or []):
         try:
-            title = str(row[0]).strip()
+            title = strip_rating_prefix(str(row[0]).strip())
             url = str(row[3]).strip() if len(row) > 3 else ""
             if not url or url == "None":
                 continue
@@ -157,14 +161,14 @@ def extract_series_episode_entries(
                 "dtype": "series",
                 "title": title,
                 "category_name": str(category_name or "").strip(),
-                "series_name": str(series_name or "").strip(),
+                "series_name": strip_rating_prefix(str(series_name or "").strip()),
                 "season": str(season_name or "").strip(),
                 "year": yr,
                 "resolution": res,
                 "estimated_bytes": est_bytes,
                 "container_ext": cont_ext,
                 "url": url,
-                "channel": str(series_name or "Series").strip(),
+                "channel": strip_rating_prefix(str(series_name or "Series").strip()),
                 "description": desc,
                 "date_str": "",
                 "duration": dur,
@@ -240,8 +244,8 @@ def prompt_enter_selection(session, message, on_enter_callback):
 def attach_vod_hint(screen):
     def _provider():
         if getattr(screen, "level", 1) == 1:
-            return "VOD | Open category (OK) -> REC/5: Queue or 6: Batch"
-        return "VOD | REC/5: Queue Movie  |  6 / Long-Blue: Batch Select"
+            return "VOD | Open category (OK) -> [2] Ratings  |  REC/5: Queue  |  6: Batch"
+        return "VOD | [2]: Ratings/Compare  |  REC/5: Queue  |  6 / Long-Blue: Batch"
     screen._pvr_hint_watcher = ScreenHintWatcher(screen, _provider)
 
 
@@ -249,9 +253,9 @@ def attach_series_hint(screen):
     def _provider():
         lvl = getattr(screen, "level", 1)
         if lvl == 1:
-            return "Series | Open Category -> Series -> Season -> REC/5 or 6"
+            return "Series | Open Category -> [2] Ratings/Compare or Series -> REC/5 or 6"
         if lvl == 2:
-            return "Series | Open Series (OK) -> Season -> REC/5 or 6 (Batch)"
+            return "Series | [2]: Ratings/Compare  |  OK: Seasons -> REC/5 or 6 (Batch)"
         if lvl == 3:
             return "Seasons | Open Season (OK) -> REC/5: Queue or 6: Batch"
         return "Episodes | REC/5: Queue Episode  |  6 / Long-Blue: Batch Select"

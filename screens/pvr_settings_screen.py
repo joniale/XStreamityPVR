@@ -22,10 +22,19 @@ except ImportError:
     LocationBox = None
 
 from ..core.pvr_config import (
+    DESC_SOURCE_FA,
+    DESC_SOURCE_IMDB,
+    DESC_SOURCE_RT,
+    DESC_SOURCE_TMDB,
     PVR_ROOT_DIR,
     QUEUE_AUTOSTART_ASK,
     QUEUE_AUTOSTART_AUTO,
     QUEUE_AUTOSTART_MANUAL,
+    RATING_SOURCE_FA,
+    RATING_SOURCE_IMDB,
+    RATING_SOURCE_RT_AUDIENCE,
+    RATING_SOURCE_RT_CRITIC,
+    RATING_SOURCE_TMDB,
     load_pvr_settings,
     save_pvr_settings,
 )
@@ -91,6 +100,43 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         self.downloadDirCfg = NoSave(ConfigDirectory(default=dl_dir))
         self.browserDirCfg = NoSave(ConfigDirectory(default=browser_dir))
 
+        rating_choices = [
+            (RATING_SOURCE_TMDB, "TMDB (0-10)"),
+            (RATING_SOURCE_IMDB, "IMDb (0-10)"),
+            (RATING_SOURCE_RT_CRITIC, "Rotten Tomatoes Critics (%)"),
+            (RATING_SOURCE_RT_AUDIENCE, "Rotten Tomatoes Audience (%)"),
+            (RATING_SOURCE_FA, "FilmAffinity (0-10)"),
+        ]
+        cur_rat = str(self.pvr_cfg.get("rating_source", RATING_SOURCE_TMDB))
+        if cur_rat not in [c[0] for c in rating_choices]:
+            cur_rat = RATING_SOURCE_TMDB
+        self.ratingSourceCfg = NoSave(ConfigSelection(default=cur_rat, choices=rating_choices))
+
+        desc_choices = [
+            (DESC_SOURCE_TMDB, "TMDB"),
+            (DESC_SOURCE_IMDB, "IMDb (Cinemeta)"),
+            (DESC_SOURCE_RT, "Rotten Tomatoes"),
+            (DESC_SOURCE_FA, "FilmAffinity"),
+        ]
+        cur_desc = str(self.pvr_cfg.get("desc_source", DESC_SOURCE_TMDB))
+        if cur_desc not in [c[0] for c in desc_choices]:
+            cur_desc = DESC_SOURCE_TMDB
+        self.descSourceCfg = NoSave(ConfigSelection(default=cur_desc, choices=desc_choices))
+
+        rlang_choices = [
+            ("auto", "Auto (Follow TMDB Language)"),
+            ("es", "Spanish (FilmAffinity ES + TMDB ES)"),
+            ("en", "English (FilmAffinity EN + TMDB EN)"),
+        ]
+        cur_rlang = str(self.pvr_cfg.get("ratings_language", "auto"))
+        if cur_rlang not in [c[0] for c in rlang_choices]:
+            cur_rlang = "auto"
+        self.ratingsLangCfg = NoSave(ConfigSelection(default=cur_rlang, choices=rlang_choices))
+
+        self.fetchImdbCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("ratings_fetch_imdb", True))))
+        self.fetchRtCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("ratings_fetch_rt", True))))
+        self.fetchFaCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("ratings_fetch_fa", True))))
+
         self.autostartCfg = NoSave(ConfigSelection(
             default=str(self.pvr_cfg.get("queue_autostart_mode", QUEUE_AUTOSTART_ASK)),
             choices=[
@@ -147,6 +193,12 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         ))
 
         self.list = [
+            getConfigListEntry("Default VOD/Series Rating Source:", self.ratingSourceCfg),
+            getConfigListEntry("Default VOD/Series Description Source:", self.descSourceCfg),
+            getConfigListEntry("Ratings & Descriptions Language:", self.ratingsLangCfg),
+            getConfigListEntry("Fetch IMDb Scores in Multi-Source Batch:", self.fetchImdbCfg),
+            getConfigListEntry("Fetch Rotten Tomatoes (Critics & Audience):", self.fetchRtCfg),
+            getConfigListEntry("Fetch FilmAffinity Scores & Synopsis:", self.fetchFaCfg),
             getConfigListEntry("Live Recordings Folder (.ts):", self.recordDirCfg),
             getConfigListEntry("VOD / Series / Catch-Up Root Folder:", self.downloadDirCfg),
             getConfigListEntry("Recordings Browser Start Folder:", self.browserDirCfg),
@@ -193,6 +245,13 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
                 self.session.open(MessageBox, "Cannot use folder:\n{}".format(e), MessageBox.TYPE_ERROR, timeout=5)
 
     def save(self):
+        self.pvr_cfg["rating_source"] = self.ratingSourceCfg.value
+        self.pvr_cfg["desc_source"] = self.descSourceCfg.value
+        self.pvr_cfg["ratings_language"] = self.ratingsLangCfg.value
+        self.pvr_cfg["ratings_fetch_imdb"] = bool(self.fetchImdbCfg.value)
+        self.pvr_cfg["ratings_fetch_rt"] = bool(self.fetchRtCfg.value)
+        self.pvr_cfg["ratings_fetch_fa"] = bool(self.fetchFaCfg.value)
+
         self.pvr_cfg["record_dir"] = self.recordDirCfg.value.rstrip("/") or PVR_ROOT_DIR
         self.pvr_cfg["download_dir"] = self.downloadDirCfg.value.rstrip("/") or PVR_ROOT_DIR
         self.pvr_cfg["recordings_browser_dir"] = self.browserDirCfg.value.rstrip("/") or PVR_ROOT_DIR

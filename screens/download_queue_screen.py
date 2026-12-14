@@ -62,27 +62,27 @@ def _disk_summary(path):
 
 class DownloadQueueScreen(Screen):
     skin = """
-    <screen name="XStreamityPVR_DownloadQueue" position="0,0" size="1920,1080" backgroundColor="#0d1117" flags="wfNoBorder">
-        <eLabel position="70,50" size="1780,980" backgroundColor="#161b22" zPosition="0" />
+    <screen name="XStreamityPVR_DownloadQueue" position="0,0" size="1920,1080" backgroundColor="#000d1117" flags="wfNoBorder">
+        <eLabel position="70,50" size="1780,980" backgroundColor="#00161b22" zPosition="0" />
         <eLabel position="70,50" size="1780,6" backgroundColor="#1f6feb" zPosition="1" />
 
-        <widget name="title" position="110,75" size="1050,60" font="Regular;42" foregroundColor="#f0f6fc" backgroundColor="#161b22" transparent="1" zPosition="2" />
-        <widget name="hdd_label" position="1170,75" size="640,60" font="Regular;28" foregroundColor="#8b949e" backgroundColor="#161b22" halign="right" valign="center" transparent="1" zPosition="2" />
+        <widget name="title" position="110,75" size="1050,60" font="Regular;42" foregroundColor="#f0f6fc" backgroundColor="#00161b22" transparent="1" zPosition="2" />
+        <widget name="hdd_label" position="1170,75" size="640,60" font="Regular;28" foregroundColor="#8b949e" backgroundColor="#00161b22" halign="right" valign="center" transparent="1" zPosition="2" />
 
-        <widget name="active_title" position="110,145" size="1700,45" font="Regular;32" foregroundColor="#58a6ff" backgroundColor="#161b22" transparent="1" zPosition="2" />
-        <widget name="progress" position="110,198" size="1700,26" backgroundColor="#21262d" foregroundColor="#2ea043" zPosition="2" />
-        <widget name="active_stats" position="110,235" size="1700,38" font="Regular;28" foregroundColor="#c9d1d9" backgroundColor="#161b22" transparent="1" zPosition="2" />
-        <widget name="active_path" position="110,275" size="1700,34" font="Regular;24" foregroundColor="#8b949e" backgroundColor="#161b22" transparent="1" zPosition="2" />
+        <widget name="active_title" position="110,145" size="1700,45" font="Regular;32" foregroundColor="#58a6ff" backgroundColor="#00161b22" transparent="1" zPosition="2" />
+        <widget name="progress" position="110,198" size="1700,26" backgroundColor="#0021262d" foregroundColor="#2ea043" zPosition="2" />
+        <widget name="active_stats" position="110,235" size="1700,38" font="Regular;28" foregroundColor="#c9d1d9" backgroundColor="#00161b22" transparent="1" zPosition="2" />
+        <widget name="active_path" position="110,275" size="1700,34" font="Regular;24" foregroundColor="#8b949e" backgroundColor="#00161b22" transparent="1" zPosition="2" />
 
-        <eLabel position="110,320" size="1700,2" backgroundColor="#30363d" zPosition="2" />
-        <widget name="priority_hint" position="110,328" size="1700,36" font="Regular;24" foregroundColor="#3fb950" backgroundColor="#161b22" transparent="1" zPosition="2" />
-        <widget name="queue_list" position="110,372" size="1700,515" font="Regular;26" itemHeight="48" foregroundColor="#e6edf3" backgroundColor="#161b22" zPosition="2" />
+        <eLabel position="110,320" size="1700,2" backgroundColor="#0030363d" zPosition="2" />
+        <widget name="priority_hint" position="110,328" size="1700,36" font="Regular;24" foregroundColor="#3fb950" backgroundColor="#00161b22" transparent="1" zPosition="2" />
+        <widget name="queue_list" position="110,372" size="1700,515" font="Regular;26" itemHeight="48" foregroundColor="#e6edf3" backgroundColor="#00161b22" zPosition="2" />
 
-        <eLabel position="110,905" size="1700,2" backgroundColor="#30363d" zPosition="2" />
-        <widget name="key_red" position="110,930" size="320,55" font="Regular;28" foregroundColor="#ff7b72" backgroundColor="#161b22" valign="center" transparent="1" zPosition="2" />
-        <widget name="key_green" position="450,930" size="420,55" font="Regular;28" foregroundColor="#3fb950" backgroundColor="#161b22" valign="center" transparent="1" zPosition="2" />
-        <widget name="key_yellow" position="890,930" size="440,55" font="Regular;28" foregroundColor="#d29922" backgroundColor="#161b22" valign="center" transparent="1" zPosition="2" />
-        <widget name="key_blue" position="1350,930" size="460,55" font="Regular;28" foregroundColor="#58a6ff" backgroundColor="#161b22" halign="right" valign="center" transparent="1" zPosition="2" />
+        <eLabel position="110,905" size="1700,2" backgroundColor="#0030363d" zPosition="2" />
+        <widget name="key_red" position="110,930" size="320,55" font="Regular;28" foregroundColor="#ff7b72" backgroundColor="#00161b22" valign="center" transparent="1" zPosition="2" />
+        <widget name="key_green" position="450,930" size="420,55" font="Regular;28" foregroundColor="#3fb950" backgroundColor="#00161b22" valign="center" transparent="1" zPosition="2" />
+        <widget name="key_yellow" position="890,930" size="440,55" font="Regular;28" foregroundColor="#d29922" backgroundColor="#00161b22" valign="center" transparent="1" zPosition="2" />
+        <widget name="key_blue" position="1350,930" size="460,55" font="Regular;28" foregroundColor="#58a6ff" backgroundColor="#00161b22" halign="right" valign="center" transparent="1" zPosition="2" />
     </screen>
     """
 
@@ -107,7 +107,7 @@ class DownloadQueueScreen(Screen):
         self["key_blue"] = Label("Standby on finish: NO")
 
         self["actions"] = ActionMap(
-            ["XStreamityActions", "NumberActions", "OkCancelActions", "ColorActions", "ChannelSelectBaseActions", "MenuActions"],
+            ["XStreamityActions", "NumberActions", "OkCancelActions", "ColorActions", "DirectionActions", "ChannelSelectBaseActions", "MenuActions"],
             {
                 "cancel": self.closeScreen,
                 "red": self.closeScreen,
@@ -115,6 +115,10 @@ class DownloadQueueScreen(Screen):
                 "ok": self.toggleStartPause,
                 "yellow": self.openActionsMenu,
                 "blue": self.toggleStandby,
+                "up": lambda: self._moveCursor("moveUp"),
+                "down": lambda: self._moveCursor("moveDown"),
+                "left": lambda: self._moveCursor("pageUp"),
+                "right": lambda: self._moveCursor("pageDown"),
                 "nextBouquet": self.moveUp,
                 "prevBouquet": self.moveDown,
                 "channelUp": self.moveUp,
@@ -133,6 +137,11 @@ class DownloadQueueScreen(Screen):
         self._refresh_timer.callback.append(self.refreshUI)
         self.onLayoutFinish.append(self._onReady)
         self.onClose.append(self._onCloseCleanup)
+
+    def _moveCursor(self, direction):
+        ml = self["queue_list"]
+        if ml and ml.instance:
+            ml.instance.moveSelection(getattr(ml.instance, direction))
 
     def _onReady(self):
         self.refreshUI()

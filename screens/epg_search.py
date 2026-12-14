@@ -115,23 +115,23 @@ def _load_visible_channels(playlist):
 
 class EPGSearchScreen(Screen):
     skin = """
-    <screen name="XStreamityPVR_EPGSearch" position="0,0" size="1920,1080" backgroundColor="#0d1117" flags="wfNoBorder">
-        <eLabel position="70,50" size="1780,980" backgroundColor="#161b22" zPosition="0" />
+    <screen name="XStreamityPVR_EPGSearch" position="0,0" size="1920,1080" backgroundColor="#000d1117" flags="wfNoBorder">
+        <eLabel position="70,50" size="1780,980" backgroundColor="#00161b22" zPosition="0" />
         <eLabel position="70,50" size="1780,6" backgroundColor="#58a6ff" zPosition="1" />
 
-        <widget name="title" position="110,75" size="1150,60" font="Regular;42" foregroundColor="#f0f6fc" backgroundColor="#161b22" transparent="1" zPosition="2" />
-        <widget name="counter" position="1270,75" size="540,60" font="Regular;30" foregroundColor="#3fb950" backgroundColor="#161b22" halign="right" valign="center" transparent="1" zPosition="2" />
+        <widget name="title" position="110,75" size="1150,60" font="Regular;42" foregroundColor="#f0f6fc" backgroundColor="#00161b22" transparent="1" zPosition="2" />
+        <widget name="counter" position="1270,75" size="540,60" font="Regular;30" foregroundColor="#3fb950" backgroundColor="#00161b22" halign="right" valign="center" transparent="1" zPosition="2" />
 
-        <widget name="subtitle" position="110,145" size="1700,45" font="Regular;26" foregroundColor="#8b949e" backgroundColor="#161b22" transparent="1" zPosition="2" />
-        <eLabel position="110,200" size="1700,2" backgroundColor="#30363d" zPosition="2" />
+        <widget name="subtitle" position="110,145" size="1700,45" font="Regular;26" foregroundColor="#8b949e" backgroundColor="#00161b22" transparent="1" zPosition="2" />
+        <eLabel position="110,200" size="1700,2" backgroundColor="#0030363d" zPosition="2" />
 
-        <widget name="results_list" position="110,220" size="1700,665" font="Regular;26" itemHeight="48" foregroundColor="#e6edf3" backgroundColor="#161b22" zPosition="2" />
+        <widget name="results_list" position="110,220" size="1700,665" font="Regular;26" itemHeight="48" foregroundColor="#e6edf3" backgroundColor="#00161b22" zPosition="2" />
 
-        <eLabel position="110,905" size="1700,2" backgroundColor="#30363d" zPosition="2" />
-        <widget name="key_red" position="110,930" size="320,55" font="Regular;28" foregroundColor="#ff7b72" backgroundColor="#161b22" valign="center" transparent="1" zPosition="2" />
-        <widget name="key_green" position="450,930" size="460,55" font="Regular;28" foregroundColor="#3fb950" backgroundColor="#161b22" valign="center" transparent="1" zPosition="2" />
-        <widget name="key_yellow" position="930,930" size="420,55" font="Regular;28" foregroundColor="#d29922" backgroundColor="#161b22" valign="center" transparent="1" zPosition="2" />
-        <widget name="key_blue" position="1370,930" size="440,55" font="Regular;28" foregroundColor="#58a6ff" backgroundColor="#161b22" halign="right" valign="center" transparent="1" zPosition="2" />
+        <eLabel position="110,905" size="1700,2" backgroundColor="#0030363d" zPosition="2" />
+        <widget name="key_red" position="110,930" size="320,55" font="Regular;28" foregroundColor="#ff7b72" backgroundColor="#00161b22" valign="center" transparent="1" zPosition="2" />
+        <widget name="key_green" position="450,930" size="460,55" font="Regular;28" foregroundColor="#3fb950" backgroundColor="#00161b22" valign="center" transparent="1" zPosition="2" />
+        <widget name="key_yellow" position="930,930" size="420,55" font="Regular;28" foregroundColor="#d29922" backgroundColor="#00161b22" valign="center" transparent="1" zPosition="2" />
+        <widget name="key_blue" position="1370,930" size="440,55" font="Regular;28" foregroundColor="#58a6ff" backgroundColor="#00161b22" halign="right" valign="center" transparent="1" zPosition="2" />
     </screen>
     """
 
@@ -156,7 +156,7 @@ class EPGSearchScreen(Screen):
         self["key_blue"] = Label("Search Keyword")
 
         self["actions"] = ActionMap(
-            ["XStreamityActions", "NumberActions", "OkCancelActions", "ColorActions"],
+            ["XStreamityActions", "NumberActions", "OkCancelActions", "ColorActions", "DirectionActions"],
             {
                 "cancel": self.close,
                 "red": self.close,
@@ -165,12 +165,21 @@ class EPGSearchScreen(Screen):
                 "ok": self.toggleCurrent,
                 "yellow": self.toggleAll,
                 "green": self.scheduleSelected,
+                "up": lambda: self._move("moveUp"),
+                "down": lambda: self._move("moveDown"),
+                "left": lambda: self._move("pageUp"),
+                "right": lambda: self._move("pageDown"),
                 "0": self.createAutoTimerFromSearch,
             },
             -2,
         )
 
         self.onFirstExecBegin.append(self.openSearchKeyboard)
+
+    def _move(self, direction):
+        ml = self["results_list"]
+        if ml and ml.instance:
+            ml.instance.moveSelection(getattr(ml.instance, direction))
 
     def openSearchKeyboard(self):
         self.session.openWithCallback(
@@ -297,7 +306,6 @@ class EPGSearchScreen(Screen):
             return
 
         chosen = [self.results[i] for i in sorted(self.selected)]
-        # Check internal overlaps among selected items AND against existing timers.json
         overlaps_notes = []
         for i in range(len(chosen)):
             a = chosen[i]
@@ -331,6 +339,7 @@ class EPGSearchScreen(Screen):
                 "playlist": self.playlist,
                 "playlist_key": get_playlist_key(self.playlist),
                 "channel_name": r["channel_name"],
+                "category_name": r.get("category_name", ""),
                 "stream_url": r["stream_url"],
                 "epg_channel_id": r["epg_channel_id"],
                 "title": r["title"],

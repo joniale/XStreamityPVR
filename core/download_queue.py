@@ -10,6 +10,12 @@ from datetime import datetime
 
 import requests
 
+try:
+    import urllib3
+    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+except Exception:
+    pass
+
 from .connection_manager import ConnectionManager, STATE_DOWNLOAD_QUEUE
 from .pvr_config import (
     ETC_DIR,
@@ -73,7 +79,7 @@ def fetch_remote_content_length(url, timeout=(10, 12)):
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/145.0.0.0 Safari/537.36"}
     size_val = 0
     try:
-        r = requests.head(url, headers=headers, allow_redirects=True, timeout=timeout)
+        r = requests.head(url, headers=headers, allow_redirects=True, timeout=timeout, verify=False)
         cl = r.headers.get("content-length")
         if cl and cl.isdigit():
             size_val = int(cl)
@@ -82,7 +88,7 @@ def fetch_remote_content_length(url, timeout=(10, 12)):
         pass
 
     if size_val <= 0:
-        r = requests.get(url, headers=headers, stream=True, timeout=timeout)
+        r = requests.get(url, headers=headers, stream=True, timeout=timeout, verify=False)
         try:
             cl = r.headers.get("content-length")
             if cl and cl.isdigit():
@@ -843,7 +849,7 @@ class DownloadQueueManager:
 
             try:
                 sess = requests.Session()
-                resp = sess.get(url, headers=req_headers, stream=True, timeout=(12, 20))
+                resp = sess.get(url, headers=req_headers, stream=True, timeout=(12, 20), verify=False)
                 with self._lock:
                     self._active_resp = resp
 

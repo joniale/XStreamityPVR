@@ -1,0 +1,1153 @@
+# -*- coding: utf-8 -*-
+import base64
+import difflib
+import html
+import json
+import os
+import re
+import threading
+import time
+import unicodedata
+import zlib
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import quote, quote_plus
+
+import requests
+
+try:
+    import urllib3
+    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+except Exception:
+    pass
+
+try:
+    from enigma import eTimer
+except ImportError:
+    eTimer = None
+
+from .pvr_config import (
+    DESC_SOURCE_FA,
+    DESC_SOURCE_IMDB,
+    DESC_SOURCE_RT,
+    DESC_SOURCE_TMDB,
+    ETC_DIR,
+    RATING_SOURCE_FA,
+    RATING_SOURCE_IMDB,
+    RATING_SOURCE_RT_AUDIENCE,
+    RATING_SOURCE_RT_CRITIC,
+    RATING_SOURCE_TMDB,
+    USB_DIR,
+    get_setting,
+)
+
+TMDB_TOKEN_OBF = "ZUp6enk4cko4ZzBKTlBMTFNxN3djd25MOHEzeU5Zak1Bdkd6S3lPTmdqSjhxeUxMSTBNOFRhUGNBMjBCVmxBTzlBPT0K"
+
+RATING_SOURCE_LABELS = {
+    RATING_SOURCE_TMDB: "TMDB",
+    RATING_SOURCE_IMDB: "IMDb",
+    RATING_SOURCE_RT_CRITIC: "RT Critics",
+    RATING_SOURCE_RT_AUDIENCE: "RT Audience",
+    RATING_SOURCE_FA: "FilmAffinity",
+}
+
+DESC_SOURCE_LABELS = {
+    DESC_SOURCE_TMDB: "TMDB",
+    DESC_SOURCE_IMDB: "IMDb (Cinemeta)",
+    DESC_SOURCE_RT: "Rotten Tomatoes",
+    DESC_SOURCE_FA: "FilmAffinity",
+}
+
+ALL_RATING_SOURCES = [
+    RATING_SOURCE_IMDB,
+    RATING_SOURCE_RT_CRITIC,
+    RATING_SOURCE_RT_AUDIENCE,
+    RATING_SOURCE_FA,
+    RATING_SOURCE_TMDB,
+]
+
+ALL_DESC_SOURCES = [
+    DESC_SOURCE_TMDB,
+    DESC_SOURCE_IMDB,
+    DESC_SOURCE_RT,
+    DESC_SOURCE_FA,
+]
+
+_BAD_SUBSTRINGS = [
+    "ae|", "al|", "ar|", "at|", "ba|", "be|", "bg|", "br|", "cg|", "ch|", "cz|", "da|", "de|", "dk|",
+    "ee|", "en|", "es|", "eu|", "ex-yu|", "fi|", "fr|", "gr|", "hr|", "hu|", "in|", "ir|", "it|", "lt|",
+    "mk|", "mx|", "nl|", "no|", "pl|", "pt|", "ro|", "rs|", "ru|", "se|", "si|", "sk|", "sp|", "tr|",
+    "uk|", "us|", "yu|",
+    "1080p", "4k", "720p", "8k", "3840p", "fhd", "uhd", "hdrip", "blueray", "bluray", "webrip",
+    "web-dl", "x264", "x265", "hevc", "aac", "dolby", "hdr", "50fps", "60fps", "multi-audio",
+    "multi-sub", "multi-subs", "multisub", "multi:", "dual", "latino", "castellano", "hindi", "vod",
+]
+_RE_BAD_STRINGS = re.compile("|".join(map(re.escape, _BAD_SUBSTRINGS)), re.IGNORECASE)
+_RE_PREFIX_XX_COLON = re.compile(r"^\w{2,4}:\s*", re.IGNORECASE)
+_RE_PREFIX_PIPE = re.compile(r"^[\|\u2503]{1,2}.*?[\|\u2503]{1,2}\s*")
+_RE_ANY_PIPE = re.compile(r"[\|\u2503].*?[\|\u2503]")
+_RE_PARENS = re.compile(r"\(\(.*?\)\)|\([^()]*\)")
+_RE_BRACKETS = re.compile(r"\[\[.*?\]\]|\[.*?\]")
+_RE_LANG_DASH = re.compile(r"^[A-Za-z0-9\-]{1,7}\s*-\s*", re.IGNORECASE)
+_RE_TRAILING_YEAR = re.compile(r"[\s\-]*(?:[\(\[\"]?\d{4}[\)\]\"]?)$")
+_RE_RATING_PREFIX = re.compile(r"^\[\d+(?:\.\d+)?%?\]\s+")
+_RE_END_THE = re.compile(r"\s*,\s*the$", re.IGNORECASE)
+
+_UA_BASE = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
+
+
+def strip_rating_prefix(title):
+    if not title:
+        return ""
+    return _RE_RATING_PREFIX.sub("", str(title)).strip()
+
+
+def clean_iptv_title(raw_title):
+    s = strip_rating_prefix(raw_title or "")
+    s = _RE_PREFIX_PIPE.sub("", s)
+    s = _RE_ANY_PIPE.sub("", s)
+    s = _RE_PREFIX_XX_COLON.sub("", s)
+    s = _RE_LANG_DASH.sub("", s)
+    s = _RE_PARENS.sub("", s)
+    s = _RE_BRACKETS.sub("", s)
+    if not re.match(r"^\d{4}$", s.strip()):
+        s = _RE_TRAILING_YEAR.sub("", s)
+    s = _RE_BAD_STRINGS.sub("", s)
+    if _RE_END_THE.search(s):
+        s = "The " + _RE_END_THE.sub("", s)
+    s = re.sub(r"[._\*]+", " ", s)
+    s = re.sub(r"\s+", " ", s).strip(" -:")
+    return s or strip_rating_prefix(raw_title or "")
+
+
+def normalize_compare(text):
+    s = unicodedata.normalize("NFKD", str(text or "")).encode("ascii", "ignore").decode("ascii")
+    s = re.sub(r"[^a-z0-9\s]", " ", s.lower())
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _decode_tmdb_key():
+    res = base64.b64decode(TMDB_TOKEN_OBF)
+    res = zlib.decompress(base64.b64decode(res))
+    return base64.b64decode(res).decode("utf-8")
+
+
+def _title_similarity(a, b):
+    na = normalize_compare(a)
+    nb = normalize_compare(b)
+    if not na or not nb:
+        return 0.0
+    if na == nb:
+        return 1.0
+    return difflib.SequenceMatcher(None, na, nb).ratio()
+
+
+def _year_distance_score(target_year, candidate_year):
+    if not target_year or not candidate_year:
+        return 0.0
+    try:
+        diff = abs(int(str(target_year)[:4]) - int(str(candidate_year)[:4]))
+    except Exception:
+        return 0.0
+    if diff == 0:
+        return 0.35
+    if diff == 1:
+        return 0.20
+    if diff <= 2:
+        return 0.0
+    return -0.45
+
+
+def _strip_html(text):
+    t = re.sub(r"<[^>]+>", " ", str(text or ""))
+    t = html.unescape(t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def get_current_xstreamity_language_param():
+    """Directly use the active language configured in XStreamity settings."""
+    try:
+        from ..plugin import cfg
+        lang = str(cfg.TMDBLanguage2.value or "").strip()
+        if lang:
+            return lang
+    except Exception:
+        pass
+    return "en-US"
+
+
+def get_current_xstreamity_language_code():
+    """2-letter code from XStreamity settings for FilmAffinity and headers."""
+    try:
+        from ..plugin import cfg
+        lang = str(cfg.TMDBLanguage2.value or "").strip().lower()
+        if lang:
+            return lang.split("-")[0]
+    except Exception:
+        pass
+    return "en"
+
+
+class _HostThrottler:
+    """Rate limiter and circuit breaker per scraped host to prevent 403/429 bans."""
+
+    def __init__(self, min_interval_sec=0.30, max_consecutive_blocks=4):
+        self._lock = threading.Lock()
+        self._min_interval = float(min_interval_sec)
+        self._last_ts = 0.0
+        self._consec_blocks = 0
+        self._max_blocks = int(max_consecutive_blocks)
+        self.blocked = False
+
+    def reset_breaker(self):
+        with self._lock:
+            self._consec_blocks = 0
+            self.blocked = False
+
+    def wait_slot(self):
+        with self._lock:
+            if self.blocked:
+                return False
+            now = time.monotonic()
+            wait = self._min_interval - (now - self._last_ts)
+            if wait > 0:
+                time.sleep(wait)
+            self._last_ts = time.monotonic()
+            return True
+
+    def report_ok(self):
+        with self._lock:
+            self._consec_blocks = 0
+
+    def report_block(self):
+        with self._lock:
+            self._consec_blocks += 1
+            if self._consec_blocks >= self._max_blocks:
+                self.blocked = True
+
+
+class RatingsBatchJob:
+    def __init__(self, manager, items, media_type, category_name="", force_refetch=False):
+        self.manager = manager
+        self.items = list(items or [])
+        self.media_type = media_type  # "movie" or "tv"
+        self.category_name = str(category_name or "").strip()
+        self.force_refetch = bool(force_refetch)
+        self.total = len(self.items)
+        self.done = 0
+        self.cached_hits = 0
+        self.fetched = 0
+        self.errors = 0
+        self.current_title = ""
+        self.last_preview = ""
+        self.finished = False
+        self.cancelled = False
+        self.started_at = time.monotonic()
+        self.cancel_event = threading.Event()
+        self._lock = threading.RLock()
+        self._thread = None
+
+    def start(self):
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def cancel(self):
+        self.cancelled = True
+        self.cancel_event.set()
+        self.manager.flush_cache(force=True)
+
+    def is_active(self):
+        with self._lock:
+            return not self.finished and not self.cancelled
+
+    def get_snapshot(self):
+        with self._lock:
+            elapsed = max(0.1, time.monotonic() - self.started_at)
+            processed_now = max(0, self.fetched + self.errors)
+            remaining_items = max(0, self.total - self.done)
+            if processed_now > 0 and self.done > self.cached_hits:
+                rate = elapsed / float(max(1, self.done - self.cached_hits))
+                eta = int(remaining_items * rate)
+            else:
+                eta = 0
+            return {
+                "total": self.total,
+                "done": self.done,
+                "cached_hits": self.cached_hits,
+                "fetched": self.fetched,
+                "errors": self.errors,
+                "current_title": self.current_title,
+                "last_preview": self.last_preview,
+                "finished": self.finished,
+                "cancelled": self.cancelled,
+                "category_name": self.category_name,
+                "media_type": self.media_type,
+                "eta_sec": eta,
+                "rt_blocked": self.manager._rt_throttle.blocked,
+                "fa_blocked": self.manager._fa_throttle.blocked,
+            }
+
+    def _run(self):
+        try:
+            self.manager._rt_throttle.reset_breaker()
+            self.manager._fa_throttle.reset_breaker()
+
+            uids = [it["uid"] for it in self.items]
+            existing = self.manager.get_records_for_uids(uids) if not self.force_refetch else {}
+            to_fetch = []
+
+            for it in self.items:
+                rec = existing.get(it["uid"])
+                if rec and self.manager.is_record_sufficient(rec) and not self.force_refetch:
+                    with self._lock:
+                        self.done += 1
+                        self.cached_hits += 1
+                else:
+                    to_fetch.append(it)
+
+            if to_fetch and not self.cancel_event.is_set():
+                def _worker(item):
+                    if self.cancel_event.is_set():
+                        return
+                    with self._lock:
+                        self.current_title = item.get("title", "")
+                    try:
+                        rec = self.manager.fetch_and_cache_item(
+                            item,
+                            self.media_type,
+                            cancel_event=self.cancel_event,
+                            force=self.force_refetch,
+                        )
+                        if self.cancel_event.is_set():
+                            return
+                        preview = self.manager.format_compact_summary(rec) if rec else "No match"
+                        with self._lock:
+                            self.done += 1
+                            if rec:
+                                self.fetched += 1
+                            else:
+                                self.errors += 1
+                            self.last_preview = "{}: {}".format(item.get("title", "")[:34], preview or "No scores")
+                    except Exception as e:
+                        print("[XStreamityPVR][Ratings] Worker error:", e)
+                        with self._lock:
+                            self.done += 1
+                            self.errors += 1
+
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    futures = [pool.submit(_worker, item) for item in to_fetch]
+                    for fut in futures:
+                        if self.cancel_event.is_set():
+                            break
+                        try:
+                            fut.result()
+                        except Exception:
+                            pass
+        finally:
+            self.manager.flush_cache(force=True)
+            with self._lock:
+                self.finished = True
+
+
+class RatingsManager:
+    _instance = None
+    _singleton_lock = threading.RLock()
+
+    @classmethod
+    def get_instance(cls):
+        with cls._singleton_lock:
+            if cls._instance is None:
+                cls._instance = cls()
+            return cls._instance
+
+    def __init__(self):
+        self._db_lock = threading.RLock()
+        self._tmdb_key = _decode_tmdb_key()
+        self._rt_throttle = _HostThrottler(min_interval_sec=0.28, max_consecutive_blocks=4)
+        self._fa_throttle = _HostThrottler(min_interval_sec=0.40, max_consecutive_blocks=4)
+        self._cache_path = self._resolve_cache_path()
+        self._records = {}
+        self._links = {}
+        self._dirty_count = 0
+        self.active_job = None
+        self._hud_overlay = None
+        self._hud_timer = None
+        self._load_cache()
+
+    def _resolve_cache_path(self):
+        if os.path.isdir("/media/usb"):
+            try:
+                os.makedirs(USB_DIR, exist_ok=True)
+                return os.path.join(USB_DIR, "ratings_cache.json")
+            except OSError:
+                pass
+        os.makedirs(ETC_DIR, exist_ok=True)
+        return os.path.join(ETC_DIR, "ratings_cache.json")
+
+    def _load_cache(self):
+        with self._db_lock:
+            if not os.path.isfile(self._cache_path):
+                self._records = {}
+                self._links = {}
+                return
+            try:
+                with open(self._cache_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    recs = data.get("records", {})
+                    links = data.get("links", {})
+                    self._records = recs if isinstance(recs, dict) else {}
+                    self._links = links if isinstance(links, dict) else {}
+            except Exception as e:
+                print("[XStreamityPVR][Ratings] Cache load error:", e)
+                self._records = {}
+                self._links = {}
+
+    def flush_cache(self, force=False):
+        with self._db_lock:
+            if not force and self._dirty_count <= 0:
+                return
+            if self._dirty_count <= 0 and os.path.isfile(self._cache_path):
+                return
+            try:
+                os.makedirs(os.path.dirname(self._cache_path), exist_ok=True)
+                tmp_path = self._cache_path + ".tmp"
+                payload = {
+                    "records": self._records,
+                    "links": self._links,
+                }
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, ensure_ascii=False)
+                os.replace(tmp_path, self._cache_path)
+                self._dirty_count = 0
+            except Exception as e:
+                print("[XStreamityPVR][Ratings] Cache save error:", e)
+
+    def get_records_for_uids(self, uids):
+        uids = [str(u) for u in (uids or []) if u]
+        if not uids:
+            return {}
+        out = {}
+        with self._db_lock:
+            for uid in uids:
+                ck = self._links.get(uid)
+                if ck and ck in self._records:
+                    out[uid] = dict(self._records[ck])
+        return out
+
+    def get_record(self, uid):
+        if not uid:
+            return None
+        return self.get_records_for_uids([uid]).get(str(uid))
+
+    def is_record_sufficient(self, rec):
+        if not rec:
+            return False
+        if float(rec.get("updated_at", 0) or 0) <= 0:
+            return False
+        return True
+
+    def get_missing_items(self, items):
+        uids = [it["uid"] for it in (items or [])]
+        cached = self.get_records_for_uids(uids)
+        return [it for it in (items or []) if not self.is_record_sufficient(cached.get(it["uid"]))]
+
+    def start_batch_job(self, items, media_type, category_name="", force_refetch=False):
+        if self.active_job and self.active_job.is_active():
+            self.active_job.cancel()
+        job = RatingsBatchJob(
+            self,
+            items,
+            media_type,
+            category_name=category_name,
+            force_refetch=force_refetch,
+        )
+        self.active_job = job
+        job.start()
+        return job
+
+    def cancel_active_job(self):
+        if self.active_job is not None:
+            try:
+                self.active_job.cancel()
+            except Exception:
+                pass
+            self.active_job = None
+        self.hide_hud()
+
+    def ensure_hud(self, session):
+        from ..screens.ratings_downloader import RatingsHUDOverlay
+        if self._hud_overlay is None or getattr(self._hud_overlay, "session", None) != session:
+            try:
+                self._hud_overlay = session.instantiateDialog(RatingsHUDOverlay)
+            except Exception as e:
+                print("[XStreamityPVR][Ratings] instantiate HUD error:", e)
+                self._hud_overlay = None
+        return self._hud_overlay
+
+    def show_hud(self, session, text):
+        hud = self.ensure_hud(session)
+        if hud is not None:
+            hud.updateText(text)
+            hud.show()
+
+    def hide_hud(self):
+        if self._hud_timer is not None:
+            try:
+                self._hud_timer.stop()
+            except Exception:
+                pass
+        if self._hud_overlay is not None:
+            try:
+                self._hud_overlay.hide()
+            except Exception:
+                pass
+
+    def start_background_hud(self, session):
+        """Persistent HUD watcher that never dies when modal dialogs close."""
+        if eTimer is None:
+            return
+        if self._hud_timer is None:
+            self._hud_timer = eTimer()
+
+        def _hud_tick():
+            job = self.active_job
+            if job is None or not job.is_active():
+                try:
+                    self._hud_timer.stop()
+                except Exception:
+                    pass
+                if job and job.finished and not job.cancelled:
+                    self.show_hud(session, "★ Ratings: Done! ({})".format(job.total))
+                    done_timer = eTimer()
+
+                    def _auto_hide():
+                        try:
+                            done_timer.stop()
+                        except Exception:
+                            pass
+                        self.hide_hud()
+
+                    done_timer.callback.append(_auto_hide)
+                    done_timer.start(3500, True)
+                else:
+                    self.hide_hud()
+                return
+
+            snap = job.get_snapshot()
+            pct = int((snap["done"] * 100.0) / float(max(1, snap["total"])))
+            hud_text = "★ Ratings: {}/{} ({}%) [Key 2]".format(snap["done"], snap["total"], pct)
+            self.show_hud(session, hud_text)
+
+        try:
+            self._hud_timer.callback[:] = []
+        except Exception:
+            pass
+        self._hud_timer.callback.append(_hud_tick)
+        self._hud_timer.start(1000, False)
+
+    def get_rating_value(self, rec, source):
+        if not rec:
+            return None
+        if source == RATING_SOURCE_TMDB:
+            val = rec.get("tmdb_score")
+            return float(val) if val is not None and float(val) > 0.0 else None
+        if source == RATING_SOURCE_IMDB:
+            val = rec.get("imdb_score")
+            return float(val) if val is not None and float(val) > 0.0 else None
+        if source == RATING_SOURCE_RT_CRITIC:
+            val = rec.get("rt_critic")
+            return float(val) if val is not None and int(val) >= 0 else None
+        if source == RATING_SOURCE_RT_AUDIENCE:
+            val = rec.get("rt_audience")
+            return float(val) if val is not None and int(val) >= 0 else None
+        if source == RATING_SOURCE_FA:
+            val = rec.get("fa_score")
+            return float(val) if val is not None and float(val) > 0.0 else None
+        return None
+
+    def get_normalized_10(self, rec, source):
+        val = self.get_rating_value(rec, source)
+        if val is None:
+            return None
+        if source in (RATING_SOURCE_RT_CRITIC, RATING_SOURCE_RT_AUDIENCE):
+            return round(val / 10.0, 1)
+        return round(val, 1)
+
+    def format_score(self, rec, source):
+        val = self.get_rating_value(rec, source)
+        if val is None:
+            return "--"
+        if source in (RATING_SOURCE_RT_CRITIC, RATING_SOURCE_RT_AUDIENCE):
+            return "{}%".format(int(round(val)))
+        return "{:.1f}".format(float(val))
+
+    def format_list_prefix(self, rec, source):
+        s = self.format_score(rec, source)
+        if s == "--":
+            return ""
+        return "[{}] ".format(s)
+
+    def format_title_with_rating(self, clean_title, rec, source):
+        clean = strip_rating_prefix(clean_title)
+        pref = self.format_list_prefix(rec, source)
+        return pref + clean if pref else clean
+
+    def format_compact_summary(self, rec):
+        if not rec:
+            return ""
+        parts = []
+        if self.get_rating_value(rec, RATING_SOURCE_IMDB) is not None:
+            parts.append("IMDb {}".format(self.format_score(rec, RATING_SOURCE_IMDB)))
+        rtc = self.format_score(rec, RATING_SOURCE_RT_CRITIC)
+        rta = self.format_score(rec, RATING_SOURCE_RT_AUDIENCE)
+        if rtc != "--" or rta != "--":
+            parts.append("RT {}/{}".format(rtc, rta))
+        if self.get_rating_value(rec, RATING_SOURCE_FA) is not None:
+            parts.append("FA {}".format(self.format_score(rec, RATING_SOURCE_FA)))
+        if self.get_rating_value(rec, RATING_SOURCE_TMDB) is not None:
+            parts.append("TMDB {}".format(self.format_score(rec, RATING_SOURCE_TMDB)))
+        return " | ".join(parts)
+
+    def get_description(self, rec, desc_source, fallback=True):
+        if not rec:
+            return "", ""
+        mapping = {
+            DESC_SOURCE_TMDB: ("tmdb_desc", "TMDB"),
+            DESC_SOURCE_IMDB: ("imdb_desc", "IMDb"),
+            DESC_SOURCE_RT: ("rt_desc", "Rotten Tomatoes"),
+            DESC_SOURCE_FA: ("fa_desc", "FilmAffinity"),
+        }
+        col, lbl = mapping.get(desc_source, ("tmdb_desc", "TMDB"))
+        txt = str(rec.get(col) or "").strip()
+        if txt:
+            return txt, lbl
+        if not fallback:
+            return "", lbl
+        for src in (DESC_SOURCE_TMDB, DESC_SOURCE_FA, DESC_SOURCE_IMDB, DESC_SOURCE_RT):
+            c2, l2 = mapping[src]
+            t2 = str(rec.get(c2) or "").strip()
+            if t2:
+                return t2, "{} (fallback)".format(l2)
+        return "", lbl
+
+    def sort_key_for_score(self, rec, source, title_str, descending=True):
+        val = self.get_rating_value(rec, source)
+        tkey = strip_rating_prefix(title_str or "").lower()
+        if val is None:
+            return (1, 0.0, tkey)
+        return (0, -val if descending else val, tkey)
+
+    def _headers(self, lang="en"):
+        al = "es-ES,es;q=0.9,en;q=0.8" if lang == "es" else "en-US,en;q=0.9,es;q=0.7"
+        return {
+            "User-Agent": _UA_BASE,
+            "Accept-Language": al,
+        }
+
+    def fetch_and_cache_item(self, item, media_type, cancel_event=None, force=False):
+        uid = str(item.get("uid", "")).strip()
+        raw_title = strip_rating_prefix(item.get("title", ""))
+        year = str(item.get("year", "") or "").strip()
+        hint_tmdb = str(item.get("tmdb_id", "") or "").strip()
+        clean_title = clean_iptv_title(raw_title)
+
+        if not year:
+            m = re.search(r"\b(19\d{2}|20\d{2})\b", raw_title)
+            if m:
+                year = m.group(1)
+
+        if cancel_event and cancel_event.is_set():
+            return None
+
+        # Fetch TMDB using current XStreamity language setting
+        tmdb_info = self._fetch_tmdb(clean_title, year, hint_tmdb, media_type)
+
+        resolved_tmdb_id = tmdb_info.get("tmdb_id", "")
+        resolved_imdb_id = tmdb_info.get("imdb_id", "")
+        canon_title = tmdb_info.get("title") or clean_title
+        orig_title = tmdb_info.get("orig_title") or canon_title
+        canon_year = tmdb_info.get("year") or year
+
+        if resolved_tmdb_id:
+            cache_key = "{}:tmdb:{}".format(media_type, resolved_tmdb_id)
+        else:
+            cache_key = "{}:name:{}:{}".format(media_type, normalize_compare(clean_title), canon_year)
+
+        if not force:
+            existing_shared = self._get_by_cache_key(cache_key)
+            if existing_shared and self.is_record_sufficient(existing_shared):
+                self._link_uid(uid, cache_key)
+                return existing_shared
+
+        rec = {
+            "cache_key": cache_key,
+            "media_type": media_type,
+            "tmdb_id": resolved_tmdb_id,
+            "imdb_id": resolved_imdb_id,
+            "title": canon_title,
+            "orig_title": orig_title,
+            "year": canon_year,
+            "tmdb_score": tmdb_info.get("tmdb_score"),
+            "tmdb_desc": tmdb_info.get("tmdb_desc", ""),
+            "imdb_score": None,
+            "imdb_votes": 0,
+            "imdb_desc": "",
+            "rt_critic": None,
+            "rt_audience": None,
+            "rt_desc": "",
+            "rt_url": "",
+            "fa_score": None,
+            "fa_desc": "",
+            "fa_url": "",
+            "updated_at": time.time(),
+        }
+
+        if cancel_event and cancel_event.is_set():
+            return None
+
+        fetch_imdb = bool(get_setting("ratings_fetch_imdb", True))
+        fetch_rt = bool(get_setting("ratings_fetch_rt", True))
+        fetch_fa = bool(get_setting("ratings_fetch_fa", True))
+
+        if fetch_imdb:
+            imdb_res = self._fetch_imdb_cinemeta(
+                resolved_imdb_id, orig_title or canon_title, canon_year, media_type
+            )
+            if imdb_res:
+                if imdb_res.get("imdb_id") and not rec["imdb_id"]:
+                    rec["imdb_id"] = imdb_res["imdb_id"]
+                rec["imdb_score"] = imdb_res.get("imdb_score")
+                rec["imdb_desc"] = imdb_res.get("imdb_desc", "")
+
+        if cancel_event and cancel_event.is_set():
+            return None
+
+        if fetch_rt and not self._rt_throttle.blocked:
+            rt_query = orig_title if re.match(r"^[\x00-\x7F]+$", orig_title or "") else canon_title
+            rt_res = self._fetch_rotten_tomatoes(rt_query, canon_title, canon_year, media_type)
+            if rt_res:
+                rec["rt_critic"] = rt_res.get("rt_critic")
+                rec["rt_audience"] = rt_res.get("rt_audience")
+                rec["rt_desc"] = rt_res.get("rt_desc", "")
+                rec["rt_url"] = rt_res.get("rt_url", "")
+
+        if cancel_event and cancel_event.is_set():
+            return None
+
+        if fetch_fa and not self._fa_throttle.blocked:
+            fa_lang = get_current_xstreamity_language_code()
+            fa_query = canon_title if fa_lang == "es" else (orig_title or canon_title)
+            fa_res = self._fetch_filmaffinity(fa_query, orig_title, canon_year, media_type, fa_lang=fa_lang)
+            if fa_res:
+                rec["fa_score"] = fa_res.get("fa_score")
+                rec["fa_desc"] = fa_res.get("fa_desc", "")
+                rec["fa_url"] = fa_res.get("fa_url", "")
+
+        self._save_record(rec, uid)
+        return rec
+
+    def _get_by_cache_key(self, cache_key):
+        with self._db_lock:
+            rec = self._records.get(cache_key)
+            return dict(rec) if rec else None
+
+    def _link_uid(self, uid, cache_key):
+        if not uid or not cache_key:
+            return
+        with self._db_lock:
+            self._links[str(uid)] = str(cache_key)
+            self._dirty_count += 1
+        if self._dirty_count >= 10:
+            self.flush_cache(force=True)
+
+    def _save_record(self, rec, uid):
+        with self._db_lock:
+            self._records[rec["cache_key"]] = dict(rec)
+            if uid:
+                self._links[str(uid)] = rec["cache_key"]
+            self._dirty_count += 1
+            should_flush = self._dirty_count >= 10
+        if should_flush:
+            self.flush_cache(force=True)
+
+    def _fetch_tmdb(self, clean_title, year, hint_tmdb, media_type):
+        ep = "tv" if media_type == "tv" else "movie"
+        lang_param = get_current_xstreamity_language_param()
+        hdr = self._headers(get_current_xstreamity_language_code())
+
+        resolved_id = ""
+        is_imdb_hint = False
+
+        if hint_tmdb and hint_tmdb != "0":
+            if hint_tmdb.startswith("tt"):
+                is_imdb_hint = True
+            elif hint_tmdb.isdigit():
+                resolved_id = hint_tmdb
+
+        if is_imdb_hint and not resolved_id:
+            try:
+                u = "https://api.themoviedb.org/3/find/{}?api_key={}&external_source=imdb_id".format(
+                    quote(hint_tmdb), self._tmdb_key
+                )
+                r = requests.get(u, headers=hdr, timeout=(6, 10), verify=False)
+                if r.status_code == 200:
+                    data = r.json()
+                    res_list = data.get("tv_results" if ep == "tv" else "movie_results") or []
+                    if res_list:
+                        resolved_id = str(res_list[0].get("id", ""))
+                r.close()
+            except Exception:
+                pass
+
+        if not resolved_id and clean_title:
+            for try_year in ([year, ""] if year else [""]):
+                try:
+                    yr_q = ""
+                    if try_year:
+                        yr_key = "first_air_date_year" if ep == "tv" else "primary_release_year"
+                        yr_q = "&{}={}".format(yr_key, quote(str(try_year)))
+                    u = "https://api.themoviedb.org/3/search/{}?api_key={}&query={}{}&language={}".format(
+                        ep, self._tmdb_key, quote(clean_title), yr_q, quote(lang_param)
+                    )
+                    r = requests.get(u, headers=hdr, timeout=(6, 10), verify=False)
+                    if r.status_code == 200:
+                        results = r.json().get("results") or []
+                        r.close()
+                        if results:
+                            best = self._pick_tmdb_candidate(results, clean_title, year, ep)
+                            if best:
+                                resolved_id = str(best.get("id", ""))
+                                break
+                    else:
+                        r.close()
+                except Exception:
+                    pass
+
+        if not resolved_id:
+            return {}
+
+        try:
+            u = "https://api.themoviedb.org/3/{}/{}?api_key={}&append_to_response=external_ids&language={}".format(
+                ep, resolved_id, self._tmdb_key, quote(lang_param)
+            )
+            r = requests.get(u, headers=hdr, timeout=(6, 10), verify=False)
+            if r.status_code != 200:
+                r.close()
+                return {}
+            d = r.json()
+            r.close()
+
+            title = str(d.get("name" if ep == "tv" else "title") or "").strip()
+            orig_title = str(d.get("original_name" if ep == "tv" else "original_title") or title).strip()
+            rel = str(d.get("first_air_date" if ep == "tv" else "release_date") or "").strip()
+            rel_year = rel[:4] if len(rel) >= 4 and rel[:4].isdigit() else year
+            vote = d.get("vote_average")
+            tmdb_score = round(float(vote), 1) if vote not in (None, 0, 0.0, "0", "0.0") else None
+            overview = str(d.get("overview") or "").strip()
+            imdb_id = str((d.get("external_ids") or {}).get("imdb_id") or d.get("imdb_id") or "").strip()
+
+            if not overview and not lang_param.startswith("en"):
+                try:
+                    u2 = "https://api.themoviedb.org/3/{}/{}?api_key={}&language=en-US".format(
+                        ep, resolved_id, self._tmdb_key
+                    )
+                    r2 = requests.get(u2, headers=hdr, timeout=(5, 8), verify=False)
+                    if r2.status_code == 200:
+                        overview = str(r2.json().get("overview") or "").strip()
+                    r2.close()
+                except Exception:
+                    pass
+
+            return {
+                "tmdb_id": resolved_id,
+                "imdb_id": imdb_id,
+                "title": title,
+                "orig_title": orig_title,
+                "year": rel_year,
+                "tmdb_score": tmdb_score,
+                "tmdb_desc": overview,
+            }
+        except Exception:
+            return {}
+
+    def _pick_tmdb_candidate(self, results, title, year, ep):
+        best_item = results[0]
+        best_score = -999.0
+        for item in results[:8]:
+            t1 = item.get("name" if ep == "tv" else "title") or ""
+            t2 = item.get("original_name" if ep == "tv" else "original_title") or ""
+            rel = str(item.get("first_air_date" if ep == "tv" else "release_date") or "")
+            cy = rel[:4] if len(rel) >= 4 else ""
+            sim = max(_title_similarity(title, t1), _title_similarity(title, t2))
+            sc = sim + _year_distance_score(year, cy)
+            if sc > best_score:
+                best_score = sc
+                best_item = item
+        return best_item
+
+    def _fetch_imdb_cinemeta(self, imdb_id, clean_title, year, media_type):
+        ep = "series" if media_type == "tv" else "movie"
+        hdr = self._headers("en")
+
+        if not imdb_id and clean_title:
+            try:
+                q_first = re.sub(r"[^a-z0-9]", "", clean_title.lower()[:1]) or "x"
+                su = "https://v3.sg.media-imdb.com/suggestion/{}/{}.json".format(q_first, quote(clean_title))
+                rs = requests.get(su, headers=hdr, timeout=(6, 8), verify=False)
+                if rs.status_code == 200:
+                    rows = rs.json().get("d") or []
+                    best_id = ""
+                    best_sc = 0.0
+                    for row in rows[:8]:
+                        rid = str(row.get("id") or "")
+                        if not rid.startswith("tt"):
+                            continue
+                        qid = str(row.get("qid") or "").lower()
+                        if media_type == "tv" and "series" not in qid and "tv" not in qid:
+                            continue
+                        if media_type == "movie" and "series" in qid:
+                            continue
+                        sim = _title_similarity(clean_title, row.get("l", ""))
+                        sc = sim + _year_distance_score(year, row.get("y", ""))
+                        if sc > best_sc and sim >= 0.60:
+                            best_sc = sc
+                            best_id = rid
+                    imdb_id = best_id
+                rs.close()
+            except Exception:
+                pass
+
+        if not imdb_id or not imdb_id.startswith("tt"):
+            return None
+
+        try:
+            u = "https://v3-cinemeta.strem.io/meta/{}/{}.json".format(ep, imdb_id)
+            r = requests.get(u, headers=hdr, timeout=(6, 10), verify=False)
+            if r.status_code != 200:
+                r.close()
+                return None
+            meta = r.json().get("meta") or {}
+            r.close()
+            raw_rat = meta.get("imdbRating")
+            imdb_score = None
+            if raw_rat not in (None, "", "N/A"):
+                try:
+                    val = float(raw_rat)
+                    if val > 0.0:
+                        imdb_score = round(val, 1)
+                except Exception:
+                    pass
+            desc = str(meta.get("description") or "").strip()
+            return {
+                "imdb_id": imdb_id,
+                "imdb_score": imdb_score,
+                "imdb_desc": desc,
+            }
+        except Exception:
+            return None
+
+    def _fetch_rotten_tomatoes(self, query_title, alt_title, year, media_type):
+        if not query_title:
+            return None
+        if not self._rt_throttle.wait_slot():
+            return None
+
+        hdr = self._headers("en")
+        target_prefix = "/tv/" if media_type == "tv" else "/m/"
+
+        try:
+            su = "https://www.rottentomatoes.com/search?search={}".format(quote(query_title))
+            rs = requests.get(su, headers=hdr, timeout=(7, 10), verify=False)
+            if rs.status_code in (403, 429):
+                rs.close()
+                self._rt_throttle.report_block()
+                return None
+            if rs.status_code != 200:
+                rs.close()
+                return None
+            search_html = rs.text
+            rs.close()
+            self._rt_throttle.report_ok()
+        except Exception:
+            return None
+
+        rows = re.findall(r"<search-page-media-row([^>]*)>(.*?)</search-page-media-row>", search_html, re.S)
+        best_url = ""
+        best_score = -999.0
+
+        for attrs, body in rows[:15]:
+            m_href = re.search(r'href="(https://www\.rottentomatoes\.com/(?:m|tv)/[^"]+)"', attrs + " " + body)
+            if not m_href:
+                continue
+            href = m_href.group(1)
+            if target_prefix not in href:
+                continue
+
+            m_title = re.search(r'slot="title"[^>]*>(.*?)</a>', body, re.S)
+            cand_title = _strip_html(m_title.group(1)) if m_title else ""
+
+            m_ry = re.search(r'release-year="(\d{4})"', attrs)
+            m_sy = re.search(r'start-year="(\d{4})"', attrs)
+            cand_year = (m_ry.group(1) if m_ry else (m_sy.group(1) if m_sy else ""))
+
+            sim = max(_title_similarity(query_title, cand_title), _title_similarity(alt_title, cand_title))
+            sc = sim + _year_distance_score(year, cand_year)
+            if sim >= 0.58 and sc > best_score:
+                best_score = sc
+                best_url = href
+
+        if not best_url:
+            return None
+
+        if not self._rt_throttle.wait_slot():
+            return None
+
+        try:
+            rf = requests.get(best_url, headers=hdr, timeout=(7, 10), verify=False)
+            if rf.status_code in (403, 429):
+                rf.close()
+                self._rt_throttle.report_block()
+                return None
+            if rf.status_code != 200:
+                rf.close()
+                return None
+            fhtml = rf.text
+            rf.close()
+            self._rt_throttle.report_ok()
+        except Exception:
+            return None
+
+        rt_critic = None
+        rt_audience = None
+
+        mc = re.search(r'criticsScore[^>]*>\s*(\d{1,3})\s*%', fhtml)
+        if mc:
+            try:
+                rt_critic = int(mc.group(1))
+            except Exception:
+                pass
+
+        ma = re.search(r'audienceScore[^>]*>\s*(\d{1,3})\s*%', fhtml)
+        if ma:
+            try:
+                rt_audience = int(ma.group(1))
+            except Exception:
+                pass
+
+        rt_desc = ""
+        ms = re.search(r'data-qa=["\']synopsis-value["\'][^>]*>(.*?)</', fhtml, re.S)
+        if ms:
+            rt_desc = _strip_html(ms.group(1))
+
+        return {
+            "rt_critic": rt_critic,
+            "rt_audience": rt_audience,
+            "rt_desc": rt_desc,
+            "rt_url": best_url,
+        }
+
+    def _fetch_filmaffinity(self, query_title, alt_title, year, media_type, fa_lang="es"):
+        if not query_title:
+            return None
+        if not self._fa_throttle.wait_slot():
+            return None
+
+        hdr = self._headers(fa_lang)
+        base_dom = "https://www.filmaffinity.com/{}".format(fa_lang)
+
+        try:
+            su = "{}/search.php?stext={}".format(base_dom, quote_plus(query_title))
+            rs = requests.get(su, headers=hdr, timeout=(8, 12), verify=False)
+            if rs.status_code in (403, 429):
+                rs.close()
+                self._fa_throttle.report_block()
+                return None
+            if rs.status_code != 200:
+                rs.close()
+                return None
+            final_url = rs.url
+            search_html = rs.text
+            rs.close()
+            self._fa_throttle.report_ok()
+        except Exception:
+            return None
+
+        film_html = ""
+        film_url = ""
+
+        if re.search(r"/film\d+\.html", final_url):
+            film_url = final_url
+            film_html = search_html
+        else:
+            parts = re.split(r'data-movie-id="\d+"', search_html)
+            best_sc = -999.0
+            for block in parts[1:16]:
+                mh = re.search(r'href="(https://www\.filmaffinity\.com/' + fa_lang + r'/film\d+\.html)"[^>]*>(.*?)</a>', block, re.S)
+                if not mh:
+                    continue
+                cand_url = mh.group(1)
+                cand_title_raw = _strip_html(mh.group(2))
+                is_tv_card = "(serie de tv)" in cand_title_raw.lower() or "(tv series)" in cand_title_raw.lower() or "(miniserie" in cand_title_raw.lower()
+                cand_title = re.sub(r"\((?:serie de tv|tv series|miniserie.*?)\)", "", cand_title_raw, flags=re.I).strip()
+
+                my = re.search(r'class="mc-year[^"]*"[^>]*>(\d{4})<', block)
+                cand_year = my.group(1) if my else ""
+
+                sim = max(_title_similarity(query_title, cand_title), _title_similarity(alt_title, cand_title))
+                type_bonus = 0.0
+                if media_type == "tv":
+                    type_bonus = 0.25 if is_tv_card else -0.20
+                else:
+                    type_bonus = -0.35 if is_tv_card else 0.10
+
+                sc = sim + _year_distance_score(year, cand_year) + type_bonus
+                if sim >= 0.55 and sc > best_sc:
+                    best_sc = sc
+                    film_url = cand_url
+
+        if not film_url:
+            return None
+
+        if not film_html:
+            if not self._fa_throttle.wait_slot():
+                return None
+            try:
+                rf = requests.get(film_url, headers=hdr, timeout=(8, 12), verify=False)
+                if rf.status_code in (403, 429):
+                    rf.close()
+                    self._fa_throttle.report_block()
+                    return None
+                if rf.status_code != 200:
+                    rf.close()
+                    return None
+                film_html = rf.text
+                rf.close()
+                self._fa_throttle.report_ok()
+            except Exception:
+                return None
+
+        fa_score = None
+        mr = re.search(r'id="movie-rat-avg"[^>]*>\s*([0-9]+[.,][0-9]+)', film_html)
+        if not mr:
+            mr = re.search(r'movie-rat-avg[^>]*>\s*([0-9]+[.,][0-9]+)', film_html)
+        if mr:
+            try:
+                val = float(mr.group(1).replace(",", "."))
+                if val > 0.0:
+                    fa_score = round(val, 1)
+            except Exception:
+                pass
+
+        fa_desc = ""
+        md = re.search(r'itemprop="description"[^>]*>(.*?)</dd>', film_html, re.S)
+        if not md:
+            md = re.search(r'itemprop="description"[^>]*>(.*?)<', film_html, re.S)
+        if md:
+            fa_desc = _strip_html(md.group(1))
+            fa_desc = re.sub(r"\s*\(FILMAFFINITY\)\s*$", "", fa_desc, flags=re.I).strip()
+
+        return {
+            "fa_score": fa_score,
+            "fa_desc": fa_desc,
+            "fa_url": film_url,
+        }

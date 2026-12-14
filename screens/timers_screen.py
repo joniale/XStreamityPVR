@@ -25,11 +25,11 @@ class TimersScreen(Screen):
         <widget name="mode_label" position="1180,75" size="580,60" font="Regular;30" foregroundColor="#d29922" backgroundColor="#00161b22" halign="right" valign="center" transparent="1" zPosition="2" />
 
         <widget name="hint" position="110,145" size="1680,45" font="Regular;25" foregroundColor="#8b949e" backgroundColor="#00161b22" transparent="1" zPosition="2" />
-        <eLabel position="110,200" size="1680,2" backgroundColor="#30363d" zPosition="2" />
+        <eLabel position="110,200" size="1680,2" backgroundColor="#0030363d" zPosition="2" />
 
         <widget name="timer_list" position="110,220" size="1680,665" font="Regular;26" itemHeight="48" foregroundColor="#e6edf3" backgroundColor="#00161b22" zPosition="2" />
 
-        <eLabel position="110,905" size="1680,2" backgroundColor="#30363d" zPosition="2" />
+        <eLabel position="110,905" size="1680,2" backgroundColor="#0030363d" zPosition="2" />
         <widget name="key_red" position="110,930" size="320,55" font="Regular;28" foregroundColor="#ff7b72" backgroundColor="#00161b22" valign="center" transparent="1" zPosition="2" />
         <widget name="key_green" position="450,930" size="420,55" font="Regular;28" foregroundColor="#3fb950" backgroundColor="#00161b22" valign="center" transparent="1" zPosition="2" />
         <widget name="key_yellow" position="890,930" size="440,55" font="Regular;28" foregroundColor="#d29922" backgroundColor="#00161b22" valign="center" transparent="1" zPosition="2" />
@@ -55,7 +55,7 @@ class TimersScreen(Screen):
         self["key_blue"] = Label("AutoTimer Rules")
 
         self["actions"] = ActionMap(
-            ["OkCancelActions", "ColorActions", "MenuActions"],
+            ["OkCancelActions", "ColorActions", "DirectionActions", "MenuActions"],
             {
                 "cancel": self.close,
                 "red": self.close,
@@ -64,6 +64,10 @@ class TimersScreen(Screen):
                 "yellow": self.handleYellow,
                 "menu": self.handleYellow,
                 "blue": self.switchView,
+                "up": lambda: self._move("moveUp"),
+                "down": lambda: self._move("moveDown"),
+                "left": lambda: self._move("pageUp"),
+                "right": lambda: self._move("pageDown"),
             },
             -2,
         )
@@ -72,6 +76,11 @@ class TimersScreen(Screen):
         self._tick.callback.append(self.refreshList)
         self.onLayoutFinish.append(self._onReady)
         self.onClose.append(self._onCloseCleanup)
+
+    def _move(self, direction):
+        ml = self["timer_list"]
+        if ml and ml.instance:
+            ml.instance.moveSelection(getattr(ml.instance, direction))
 
     def _onReady(self):
         self.refreshList()

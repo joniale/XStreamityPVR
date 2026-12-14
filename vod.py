@@ -387,6 +387,7 @@ class XStreamity_Vod_Categories(Screen):
             "0": self.reset,
             "menu": menu_handler,
             "1": self.clearWatched,
+            "2": self.openRatingsCompare,
             "OKLong": self.trailer
         }, -2)
 
@@ -811,7 +812,7 @@ class XStreamity_Vod_Categories(Screen):
             # Use the saved sort if already set, otherwise fall back to config
             saved_sort = glob.nextlist[-1].get("sort", "")
             self.sortText = saved_sort if saved_sort else cfg.vodstreamorder.value
-            sortlist = [_("Sort: A-Z"), _("Sort: Z-A"), _("Sort: Added"), _("Sort: Year"), _("Sort: Original")]
+            sortlist = [_("Sort: A-Z"), _("Sort: Z-A"), _("Sort: Added"), _("Sort: Year"), _("Sort: Original"), _("Sort: Rating (High-Low)"), _("Sort: Rating (Low-High)")]
             activelist = self.list2
 
         current_sort = self.sortText
@@ -840,6 +841,15 @@ class XStreamity_Vod_Categories(Screen):
         elif current_sort == _("Sort: Year"):
             activelist.sort(key=lambda x: x[1].lower(), reverse=False)
             activelist.sort(key=lambda x: (x[9] or ""), reverse=True)
+
+        elif current_sort in (_("Sort: Rating (High-Low)"), _("Sort: Rating (Low-High)")) and self.level == 2:
+            from .core.pvr_config import get_setting
+            from .core.ratings_manager import RatingsManager
+            rm = RatingsManager.get_instance()
+            r_src = str(get_setting("rating_source", "tmdb") or "tmdb")
+            rec_map = rm.get_records_for_uids(["vod:" + str(x[2]) for x in activelist])
+            desc = (current_sort == _("Sort: Rating (High-Low)"))
+            activelist.sort(key=lambda x: rm.sort_key_for_score(rec_map.get("vod:" + str(x[2])), r_src, x[1], descending=desc))
 
         elif current_sort == _("Sort: Original"):
             activelist.sort(key=lambda x: x[0], reverse=False)
@@ -1080,9 +1090,15 @@ class XStreamity_Vod_Categories(Screen):
         else:
             filtered_list = [x for x in self.list2 if not x[10]]
 
+        from .core.pvr_config import get_setting
+        from .core.ratings_manager import RatingsManager
+        rm = RatingsManager.get_instance()
+        r_src = str(get_setting("rating_source", "tmdb") or "tmdb")
+        rec_map = rm.get_records_for_uids(["vod:" + str(x[2]) for x in filtered_list])
+
         self.main_list = [
             buildVodStreamList(
-                x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], x[8], x[10], x[11], x[12], x[13],
+                x[0], rm.format_title_with_rating(x[1], rec_map.get("vod:" + str(x[2])), r_src), x[2], x[3], x[4], x[5], x[6], x[7], x[8], x[10], x[11], x[12], x[13],
                 watched_set, self._px_play, self._px_play2, self._px_fav, self._px_watched
             )
             for x in filtered_list
@@ -1323,7 +1339,8 @@ class XStreamity_Vod_Categories(Screen):
             next_url = current_item[3]
 
             if next_url != "None" and "/movie/" in next_url:
-                title = current_item[0]
+                from .core.ratings_manager import strip_rating_prefix
+                title = strip_rating_prefix(current_item[0])
 
                 if self.tmdbresults:
                     if "name" in self.tmdbresults and self.tmdbresults["name"]:
@@ -1792,6 +1809,8 @@ class XStreamity_Vod_Categories(Screen):
                     self.downloadBackdrop()
                     self.downloadCover()
                     self.downloadLogo()
+
+            self._applyMultiSourceRatingsOverlay(current_item)
 
     def resetButtons(self):
         if debugs:
@@ -2401,7 +2420,7 @@ class XStreamity_Vod_Categories(Screen):
         if self.level == 1:
             sortlist = [_("Sort: A-Z"), _("Sort: Z-A"), _("Sort: Original")]
         else:
-            sortlist = [_("Sort: A-Z"), _("Sort: Z-A"), _("Sort: Added"), _("Sort: Year"), _("Sort: Original")]
+            sortlist = [_("Sort: A-Z"), _("Sort: Z-A"), _("Sort: Added"), _("Sort: Year"), _("Sort: Original"), _("Sort: Rating (High-Low)"), _("Sort: Rating (Low-High)")]
 
         for index, item in enumerate(sortlist):
             if str(item) == str(self.sortText):
@@ -2424,6 +2443,10 @@ class XStreamity_Vod_Categories(Screen):
         elif current_sort == _("Sort: Year"):
             activelist.sort(key=lambda x: x[1].lower(), reverse=False)
             activelist.sort(key=lambda x: (x[9] or ""), reverse=True)
+
+        elif current_sort in (_("Sort: Rating (High-Low)"), _("Sort: Rating (Low-High)")) and self.level == 2:
+            self._handleRatingSort(activelist, descending=(current_sort == _("Sort: Rating (High-Low)")), sortlist=sortlist)
+            return
 
         elif current_sort == _("Sort: Original"):
             activelist.sort(key=lambda x: x[0], reverse=False)
@@ -2611,6 +2634,7 @@ class XStreamity_Vod_Categories(Screen):
                 if self.list1:
                     category_id = self["main_list"].getCurrent()[3]
                     self.group_title = self["main_list"].getCurrent()[0]
+                    self._pvr_category_name = str(self.group_title).strip()
 
                     next_url = "{0}&action=get_vod_streams&category_id={1}".format(self.player_api, category_id)
                     self.chosen_category = ""
@@ -2878,7 +2902,8 @@ class XStreamity_Vod_Categories(Screen):
         if not cur or self.level != 2:
             return None
         from .core.queue_ui_helpers import extract_resolution_and_estimate, extract_year, parse_duration_minutes
-        title = str(cur[0]).strip()
+        from .core.ratings_manager import strip_rating_prefix
+        title = strip_rating_prefix(str(cur[0]).strip())
         tmdb = self.tmdbresults if isinstance(getattr(self, "tmdbresults", None), dict) else {}
         rel = str(tmdb.get("release_date", "") or tmdb.get("releasedate", "") or tmdb.get("year", "") or "")
         dur = parse_duration_minutes(tmdb.get("originalduration", 0) or tmdb.get("duration", 0), tmdb.get("duration_secs", 0))
@@ -2926,6 +2951,177 @@ class XStreamity_Vod_Categories(Screen):
         all_entries = extract_vod_entries(self["main_list"].list, category_name=getattr(self, "_pvr_category_name", getattr(self, "group_title", "")))
         open_batch_select(self.session, all_entries, glob.active_playlist, header_title="Batch Select VOD Movies")
 
+
+    def _build_rating_items_vod(self, source_list=None):
+        src = source_list if source_list is not None else self.list2
+        items = []
+        for x in (src or []):
+            if len(x) > 11 and not x[10]:
+                items.append({
+                    "uid": "vod:" + str(x[2]),
+                    "title": str(x[1]),
+                    "year": str(x[9] or ""),
+                    "tmdb_id": str(x[11] or ""),
+                })
+        return items
+
+    def _applyMultiSourceRatingsOverlay(self, current_item):
+        if self.level != 2 or not current_item:
+            return
+        from .core.pvr_config import get_setting
+        from .core.ratings_manager import RatingsManager
+        rm = RatingsManager.get_instance()
+        uid = "vod:" + str(current_item[4])
+        rec = rm.get_record(uid)
+        if not rec:
+            return
+
+        r_src = str(get_setting("rating_source", "tmdb") or "tmdb")
+        d_src = str(get_setting("desc_source", "tmdb") or "tmdb")
+
+        score_txt = rm.format_score(rec, r_src)
+        norm10 = rm.get_normalized_10(rec, r_src)
+        if score_txt != "--" and norm10 is not None:
+            self["rating_text"].setText(score_txt)
+            rating_texts = {
+                (0.0, 0.0): "", (0.1, 0.5): "\ue90d", (0.6, 1.0): "\ue90e", (1.1, 1.5): "\ue90f",
+                (1.6, 2.0): "\ue910", (2.1, 2.5): "\ue911", (2.6, 3.0): "\ue912", (3.1, 3.5): "\ue913",
+                (3.6, 4.0): "\ue914", (4.1, 4.5): "\ue915", (4.6, 5.0): "\ue916", (5.1, 5.5): "\ue917",
+                (5.6, 6.0): "\ue918", (6.1, 6.5): "\ue919", (6.6, 7.0): "\ue91a", (7.1, 7.5): "\ue91b",
+                (7.6, 8.0): "\ue91c", (8.1, 8.5): "\ue91d", (8.6, 9.0): "\ue91d", (9.1, 9.5): "\ue91f",
+                (9.6, 10.0): "\ue920",
+            }
+            dial = ""
+            for rr, rt in rating_texts.items():
+                if rr[0] <= norm10 <= rr[1]:
+                    dial = rt
+                    break
+            self["rating_percent"].setText(dial)
+
+        desc_txt, _lbl = rm.get_description(rec, d_src, fallback=True)
+        if desc_txt:
+            self["x_description"].setText(desc_txt)
+            self["overview"].setText(_("Overview"))
+
+        summary = rm.format_compact_summary(rec)
+        if summary:
+            cur_facts = self["facts"].getText()
+            if cur_facts:
+                self["facts"].setText(cur_facts + " • " + summary)
+            else:
+                self["facts"].setText(summary)
+
+    def _applyRatingSortNow(self, activelist, descending=True, sortlist=None, advance_sort=True):
+        from .core.pvr_config import get_setting
+        from .core.ratings_manager import RatingsManager
+        rm = RatingsManager.get_instance()
+        r_src = str(get_setting("rating_source", "tmdb") or "tmdb")
+        rec_map = rm.get_records_for_uids(["vod:" + str(x[2]) for x in activelist])
+        activelist.sort(key=lambda x: rm.sort_key_for_score(rec_map.get("vod:" + str(x[2])), r_src, x[1], descending=descending))
+        self.list2 = activelist
+        if advance_sort and sortlist:
+            next_sort_type = next(islice(cycle(sortlist), self.sortindex + 1, None))
+            self.sortText = str(next_sort_type)
+        else:
+            self.sortText = _("Sort: Rating (Low-High)") if descending else _("Sort: A-Z")
+        self["key_yellow"].setText(self.sortText)
+        glob.nextlist[-1]["sort"] = self.sortText
+        if self["main_list"].getCurrent():
+            self["main_list"].setIndex(0)
+        self.buildLists()
+
+    def _handleRatingSort(self, activelist, descending=True, sortlist=None):
+        from .core.ratings_manager import RatingsManager
+        rm = RatingsManager.get_instance()
+        items = self._build_rating_items_vod(activelist)
+        missing = rm.get_missing_items(items)
+        if not missing:
+            self._applyRatingSortNow(activelist, descending=descending, sortlist=sortlist, advance_sort=True)
+            return
+
+        def _launch():
+            from .screens.ratings_downloader import RatingsDownloaderScreen
+            self.session.openWithCallback(
+                lambda res: self._afterRatingsDownload(res, activelist, descending, sortlist),
+                RatingsDownloaderScreen,
+                items,
+                media_type="movie",
+                category_name=self.group_title or "Movies",
+            )
+
+        if len(missing) > 250:
+            self.session.openWithCallback(
+                lambda ans: _launch() if ans else None,
+                MessageBox,
+                "Download multi-source ratings (TMDB, IMDb, Rotten Tomatoes, FilmAffinity) for {} movies?\n\n"
+                "Uses 0 IPTV connections. You can cancel anytime.".format(len(missing)),
+                MessageBox.TYPE_YESNO,
+                default=True,
+            )
+        else:
+            _launch()
+
+    def _afterRatingsDownload(self, res, activelist, descending, sortlist):
+        from .core.ratings_manager import RatingsManager
+        rm = RatingsManager.get_instance()
+        items = self._build_rating_items_vod(activelist)
+        cached_count = len(items) - len(rm.get_missing_items(items))
+        if cached_count <= 0:
+            self.session.open(MessageBox, "No ratings downloaded. Sorting cancelled.", MessageBox.TYPE_INFO, timeout=4)
+            return
+        from .screens.ratings_compare import RatingsCompareScreen
+        self.session.openWithCallback(
+            lambda cmp_res: self._afterCompareScreen(cmp_res, activelist, descending, sortlist),
+            RatingsCompareScreen,
+            items,
+            media_type="movie",
+            category_name=self.group_title or "Movies",
+        )
+
+    def _afterCompareScreen(self, cmp_res, activelist, descending, sortlist):
+        if cmp_res and cmp_res.get("applied"):
+            desc_dir = cmp_res.get("sort_dir", "desc") == "desc"
+            self._applyRatingSortNow(activelist, descending=desc_dir, sortlist=None, advance_sort=False)
+        else:
+            self._applyRatingSortNow(activelist, descending=descending, sortlist=sortlist, advance_sort=True)
+
+    def openRatingsCompare(self):
+        if self.level != 2 or not self.list2:
+            return
+        from .core.ratings_manager import RatingsManager
+        rm = RatingsManager.get_instance()
+        items = self._build_rating_items_vod(self.list2)
+        missing = rm.get_missing_items(items)
+        if not missing:
+            from .screens.ratings_compare import RatingsCompareScreen
+            self.session.openWithCallback(
+                lambda cmp_res: self._afterCompareScreen(cmp_res, self.list2, True, None) if (cmp_res and cmp_res.get("applied")) else self.buildLists(),
+                RatingsCompareScreen,
+                items,
+                media_type="movie",
+                category_name=self.group_title or "Movies",
+            )
+            return
+
+        def _launch():
+            from .screens.ratings_downloader import RatingsDownloaderScreen
+            self.session.openWithCallback(
+                lambda res: self._afterRatingsDownload(res, self.list2, True, None),
+                RatingsDownloaderScreen,
+                items,
+                media_type="movie",
+                category_name=self.group_title or "Movies",
+            )
+
+        self.session.openWithCallback(
+            lambda ans: _launch() if ans else None,
+            MessageBox,
+            "Download multi-source ratings for {} movies in '{}'?\n"
+            "(TMDB + IMDb + Rotten Tomatoes + FilmAffinity, 0 IPTV connections)".format(len(missing), self.group_title or "Movies"),
+            MessageBox.TYPE_YESNO,
+            default=True,
+        )
+
     def opendownloader(self, answer=None):
         if answer:
             from . import downloadmanager
@@ -2954,7 +3150,8 @@ class XStreamity_Vod_Categories(Screen):
             try:
                 from Plugins.Extensions.IMDb.plugin import IMDB
                 try:
-                    name = str(self["main_list"].getCurrent()[0])
+                    from .core.ratings_manager import strip_rating_prefix
+                    name = strip_rating_prefix(str(self["main_list"].getCurrent()[0]))
                     name = self.stripjunk(name)
                 except:
                     name = ""

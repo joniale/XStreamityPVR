@@ -8,6 +8,12 @@ from datetime import datetime
 
 import requests
 
+try:
+    import urllib3
+    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+except Exception:
+    pass
+
 from .connection_manager import (
     ConnectionManager,
     STATE_PVR_RECORDING,
@@ -382,6 +388,7 @@ class StreamRecorder:
                             headers=headers,
                             stream=True,
                             timeout=(10, 15),
+                            verify=False,
                         )
                         with self._lock:
                             self._active_resp = resp

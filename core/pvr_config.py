@@ -21,6 +21,17 @@ QUEUE_AUTOSTART_ASK = "ask"
 QUEUE_AUTOSTART_AUTO = "auto"
 QUEUE_AUTOSTART_MANUAL = "manual"
 
+RATING_SOURCE_TMDB = "tmdb"
+RATING_SOURCE_IMDB = "imdb"
+RATING_SOURCE_RT_CRITIC = "rt_critic"
+RATING_SOURCE_RT_AUDIENCE = "rt_audience"
+RATING_SOURCE_FA = "filmaffinity"
+
+DESC_SOURCE_TMDB = "tmdb"
+DESC_SOURCE_IMDB = "imdb"
+DESC_SOURCE_RT = "rt"
+DESC_SOURCE_FA = "filmaffinity"
+
 DEFAULT_PVR_SETTINGS = {
     "release_delay_sec": 1.5,
     "buffer_countdown_sec": 12,
@@ -37,6 +48,13 @@ DEFAULT_PVR_SETTINGS = {
     "intercept_openvix_iptv_rec": False,
     "live_record_compression": "copy",
     "meta_title_style": "epg_first",  # "epg_first" | "full_dated"
+    "rating_source": RATING_SOURCE_TMDB,
+    "desc_source": DESC_SOURCE_TMDB,
+    "ratings_sort_dir": "desc",
+    "ratings_language": "auto",  # "auto" | "es" | "en"
+    "ratings_fetch_imdb": True,
+    "ratings_fetch_rt": True,
+    "ratings_fetch_fa": True,
     "record_dir": PVR_ROOT_DIR,
     "download_dir": PVR_ROOT_DIR,
     "recordings_browser_dir": PVR_ROOT_DIR,

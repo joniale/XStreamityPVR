@@ -125,9 +125,9 @@ class XStreamity_Settings(ConfigListScreen, Screen):
         current_safe_mode = get_playlist_safe_mode(glob.active_playlist)
 
         safe_mode_choices = [
-            (SAFE_MODE_AUTO, "Auto (Servidor: max={}, activas={})".format(max_cons, active_cons)),
-            (SAFE_MODE_ALWAYS, "Siempre activo (Proteger 1 conexion)"),
-            (SAFE_MODE_DISABLED, "Desactivado (Multi-conexion libre)"),
+            (SAFE_MODE_AUTO, "Auto (Server: max={}, active={})".format(max_cons, active_cons)),
+            (SAFE_MODE_ALWAYS, "Always On (Protect 1 connection)"),
+            (SAFE_MODE_DISABLED, "Disabled (Free multi-connection)"),
         ]
 
         self.nameCfg = NoSave(ConfigText(default=self.name, fixed_size=False))
@@ -148,7 +148,7 @@ class XStreamity_Settings(ConfigListScreen, Screen):
     def createSetup(self):
         self.list = [
             getConfigListEntry(_("Short name or provider name:"), self.nameCfg),
-            getConfigListEntry(_("Modo Conexion Unica Segura:"), self.safeModeCfg),
+            getConfigListEntry(_("Safe Single-Connection Mode:"), self.safeModeCfg),
             getConfigListEntry(_("Show LIVE category:"), self.showliveCfg),
             getConfigListEntry(_("Show VOD category:"), self.showvodCfg),
             getConfigListEntry(_("Show SERIES category:"), self.showseriesCfg),
@@ -238,7 +238,7 @@ class XStreamity_Settings(ConfigListScreen, Screen):
 
         self.host = "{}{}:{}".format(self.protocol, self.domain, self.port) if self.port else "{}{}".format(self.protocol, self.domain)
 
-        # Guardar siempre el ajuste PVR por playlist
+        # Always save per-playlist PVR safe mode
         set_playlist_safe_mode(glob.active_playlist, self.safeModeCfg.value)
         player_info["pvr_safe_mode"] = self.safeModeCfg.value
 
