@@ -5,19 +5,19 @@ from enigma import eTimer
 
 
 class PVRHintBar(Screen):
-    # Positioned cleanly at x=855..1870, y=986..1012:
-    # - Right of vod_cover poster (x<=845) and pagination
+    # Positioned at x=560..1870, y=986..1012:
+    # - Right of main_list & pagination (x<=540)
     # - Below Director / Country values (y<=985)
     # - Directly above bottom color buttons (y>=1015)
     # Note: In Enigma2 ARGB hex, 00 = opaque, ff = transparent.
     skin = """
-    <screen name="XStreamityPVR_HintBar" position="855,986" size="1015,26" backgroundColor="#100b1324" flags="wfNoBorder" zPosition="10">
-        <widget name="bar_top_ok" position="0,0" size="1015,2" backgroundColor="#002ea043" zPosition="1" />
-        <widget name="bar_bot_ok" position="0,24" size="1015,2" backgroundColor="#002ea043" zPosition="1" />
-        <widget name="bar_top_flt" position="0,0" size="1015,2" backgroundColor="#00d29922" zPosition="1" />
-        <widget name="bar_bot_flt" position="0,24" size="1015,2" backgroundColor="#00d29922" zPosition="1" />
-        <widget name="hint_text" position="10,2" size="995,22" font="Regular;18" foregroundColor="#f0f6fc" backgroundColor="#100b1324" halign="center" valign="center" transparent="1" zPosition="2" />
-        <widget name="hint_text_flt" position="10,2" size="995,22" font="Regular;18" foregroundColor="#ffd33d" backgroundColor="#100b1324" halign="center" valign="center" transparent="1" zPosition="2" />
+    <screen name="XStreamityPVR_HintBar" position="560,986" size="1310,26" backgroundColor="#100b1324" flags="wfNoBorder" zPosition="10">
+        <widget name="bar_top_ok" position="0,0" size="1310,2" backgroundColor="#002ea043" zPosition="1" />
+        <widget name="bar_bot_ok" position="0,24" size="1310,2" backgroundColor="#002ea043" zPosition="1" />
+        <widget name="bar_top_flt" position="0,0" size="1310,2" backgroundColor="#00d29922" zPosition="1" />
+        <widget name="bar_bot_flt" position="0,24" size="1310,2" backgroundColor="#00d29922" zPosition="1" />
+        <widget name="hint_text" position="12,2" size="1286,22" font="Regular;19" foregroundColor="#f0f6fc" backgroundColor="#100b1324" halign="center" valign="center" transparent="1" zPosition="2" />
+        <widget name="hint_text_flt" position="12,2" size="1286,22" font="Regular;19" foregroundColor="#ffd33d" backgroundColor="#100b1324" halign="center" valign="center" transparent="1" zPosition="2" />
     </screen>
     """
 

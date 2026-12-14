@@ -247,18 +247,18 @@ def attach_vod_hint(screen):
     def _provider():
         lvl = getattr(screen, "level", 1)
         if lvl == 1:
-            return "VOD | [2] Ratings | [7] Multi-Folder Genre Filter | [9/SUB] TV Full"
+            return "VOD | [2] Ratings (Folders) | [7] Multi-Folder Genre Filter | [9/SUB] Fullscreen TV | REC/5: Queue | 6: Batch"
         active_genres = getattr(screen, "_active_genre_filters", None) or []
         if getattr(screen, "_multi_folder_mode", False):
             lbl = format_genre_filter_label(active_genres, getattr(screen, "_active_genre_mode", "any"))
             pcat = getattr(screen, "_current_item_parent_cat", "")
             if pcat:
-                return "FILTER ACTIVE: {} | Dir: {} | [2] Ratings | [8] Exit".format(lbl, pcat[:14])
-            return "FILTER ACTIVE: {} | [2] Ratings | [7] Edit | [8] Exit".format(lbl)
+                return "FILTER ACTIVE: {} | Folder: {} | [2] Ratings | [7] Edit | [8/RED] Exit".format(lbl, pcat[:26])
+            return "FILTER ACTIVE: {} | [2] Ratings | [7] Edit | [8/RED] Exit to Folders".format(lbl)
         if active_genres:
             lbl = format_genre_filter_label(active_genres, getattr(screen, "_active_genre_mode", "any"))
-            return "FILTER ACTIVE: {} | [2] Ratings | [7] Edit | [8] Clear".format(lbl)
-        return "VOD | [2] Ratings | [7] Genres | [9/SUB] TV Full | REC: Queue | 6: Batch"
+            return "FILTER ACTIVE: {} | [2] Ratings | [7] Edit | [8] Clear | [9/SUB] TV Full".format(lbl)
+        return "VOD | [2] Ratings | [7] Genres | [9/SUB] Fullscreen TV | REC/5: Queue | 6: Batch"
     screen._pvr_hint_watcher = ScreenHintWatcher(screen, _provider)
 
 
@@ -266,22 +266,22 @@ def attach_series_hint(screen):
     def _provider():
         lvl = getattr(screen, "level", 1)
         if lvl == 1:
-            return "Series | [2] Ratings | [7] Multi-Folder Genre Filter | [9/SUB] TV Full"
+            return "Series | [2] Ratings (Folders) | [7] Multi-Folder Genre Filter | [9/SUB] Fullscreen TV | REC/5: Queue"
         if lvl == 2:
             active_genres = getattr(screen, "_active_genre_filters", None) or []
             if getattr(screen, "_multi_folder_mode", False):
                 lbl = format_genre_filter_label(active_genres, getattr(screen, "_active_genre_mode", "any"))
                 pcat = getattr(screen, "_current_item_parent_cat", "")
                 if pcat:
-                    return "FILTER ACTIVE: {} | Dir: {} | [2] Ratings | [8] Exit".format(lbl, pcat[:14])
-                return "FILTER ACTIVE: {} | [2] Ratings | [7] Edit | [8] Exit".format(lbl)
+                    return "FILTER ACTIVE: {} | Folder: {} | [2] Ratings | [7] Edit | [8/RED] Exit".format(lbl, pcat[:26])
+                return "FILTER ACTIVE: {} | [2] Ratings | [7] Edit | [8/RED] Exit to Folders".format(lbl)
             if active_genres:
                 lbl = format_genre_filter_label(active_genres, getattr(screen, "_active_genre_mode", "any"))
-                return "FILTER ACTIVE: {} | [2] Ratings | [7] Edit | [8] Clear".format(lbl)
-            return "Series | [2] Ratings | [7] Genres | [9/SUB] TV Full | OK: Seasons"
+                return "FILTER ACTIVE: {} | [2] Ratings | [7] Edit | [8] Clear | [9/SUB] TV Full".format(lbl)
+            return "Series | [2] Ratings | [7] Genres | [9/SUB] Fullscreen TV | OK: Seasons | REC/5: Queue"
         if lvl == 3:
-            return "Seasons | [9/SUB] TV Full | OK: Open Season -> REC/5 or 6: Batch"
-        return "Episodes | [9/SUB] TV Full | REC/5: Queue | 6 / Long-Blue: Batch"
+            return "Seasons | [9/SUB] Fullscreen TV | OK: Open Season -> REC/5: Queue or 6: Batch"
+        return "Episodes | [9/SUB] Fullscreen TV | REC/5: Queue | 6 / Long-Blue: Batch Select"
     screen._pvr_hint_watcher = ScreenHintWatcher(screen, _provider)
 
 
@@ -289,13 +289,13 @@ def attach_catchup_hint(screen):
     def _provider():
         lvl = getattr(screen, "level", 1)
         if lvl == 1:
-            return "Catch-Up | [9/SUB] TV Full | Open Category -> Channel -> RIGHT -> REC/6"
+            return "Catch-Up | [9/SUB] Fullscreen TV | Open Category -> Channel -> RIGHT -> REC/5 or 6"
         try:
             if getattr(screen, "selectedlist", None) == screen["epg_short_list"]:
-                return "Catch-Up Programs | [9/SUB] TV Full | REC/5: Queue | 6: Batch"
+                return "Catch-Up Programs | [9/SUB] Fullscreen TV | REC/5: Queue | 6: Batch Select"
         except Exception:
             pass
-        return "Catch-Up | [9/SUB] TV Full | RIGHT: Programs | REC/5: Queue | 6: Batch"
+        return "Catch-Up | [9/SUB] Fullscreen TV | RIGHT: Programs List | REC/5: Queue | 6: Batch"
     screen._pvr_hint_watcher = ScreenHintWatcher(screen, _provider)
 
 
@@ -308,10 +308,10 @@ def attach_live_hint(screen):
         except Exception:
             pass
         if has_preview and playing_name:
-            return "[1/SUB] TV Full ({}) | [3] EPG Search | [4] Timers | REC: Rec".format(playing_name[:20])
+            return "[1/SUB] Fullscreen TV ({}) | [3] EPG Search | [4] Timers | REC/5: Record".format(playing_name[:26])
         if getattr(screen, "level", 1) == 1:
-            return "Live | [1/SUB] TV Full | [3] EPG Search | [4] Timers | OK: Open"
-        return "Live | [1/SUB] TV Full | [3] EPG Search | [4] Timers | REC: Record"
+            return "Live | [1/SUB] Fullscreen TV | [3] EPG Search | [4] Timers | OK: Category"
+        return "Live | [1/SUB] Fullscreen TV | [3] EPG Search | [4] Timers | REC/5: Record"
     screen._pvr_hint_watcher = ScreenHintWatcher(screen, _provider)
 
 

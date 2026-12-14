@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 from Components.ActionMap import ActionMap
 from Components.Label import Label
-from Components.MenuList import MenuList
+from Components.Sources.List import List
 from Screens.ChoiceBox import ChoiceBox
 from Screens.MessageBox import MessageBox
 from Screens.Screen import Screen
@@ -36,8 +36,28 @@ class RatingsCompareScreen(Screen):
         <widget name="title" position="90,62" size="1060,52" font="Regular;38" foregroundColor="#f0f6fc" backgroundColor="#00161b22" transparent="1" zPosition="2" />
         <widget name="active_badge" position="1160,62" size="670,52" font="Regular;24" foregroundColor="#3fb950" backgroundColor="#00161b22" halign="right" valign="center" transparent="1" zPosition="2" />
 
-        <widget name="col_header" position="90,122" size="1740,42" font="Regular;24" foregroundColor="#8b949e" backgroundColor="#0021262d" valign="center" zPosition="2" />
-        <widget name="compare_list" position="90,170" size="1740,460" font="Regular;25" itemHeight="46" foregroundColor="#00e6edf3" backgroundColor="#00161b22" zPosition="2" />
+        <eLabel position="90,122" size="1740,42" backgroundColor="#0021262d" zPosition="1" />
+        <widget name="hdr_title" position="102,122" size="948,42" font="Regular;24" foregroundColor="#8b949e" backgroundColor="#0021262d" halign="left" valign="center" transparent="1" zPosition="2" />
+        <widget name="hdr_imdb" position="1060,122" size="150,42" font="Regular;24" foregroundColor="#8b949e" backgroundColor="#0021262d" halign="center" valign="center" transparent="1" zPosition="2" />
+        <widget name="hdr_rtc" position="1214,122" size="150,42" font="Regular;24" foregroundColor="#8b949e" backgroundColor="#0021262d" halign="center" valign="center" transparent="1" zPosition="2" />
+        <widget name="hdr_rta" position="1368,122" size="150,42" font="Regular;24" foregroundColor="#8b949e" backgroundColor="#0021262d" halign="center" valign="center" transparent="1" zPosition="2" />
+        <widget name="hdr_fa" position="1522,122" size="150,42" font="Regular;24" foregroundColor="#8b949e" backgroundColor="#0021262d" halign="center" valign="center" transparent="1" zPosition="2" />
+        <widget name="hdr_tmdb" position="1676,122" size="150,42" font="Regular;24" foregroundColor="#8b949e" backgroundColor="#0021262d" halign="center" valign="center" transparent="1" zPosition="2" />
+
+        <widget source="compare_list" render="Listbox" position="90,170" size="1740,460" foregroundColor="#00e6edf3" backgroundColor="#00161b22" foregroundColorSelected="#00ffffff" backgroundColorSelected="#001f6feb" scrollbarMode="showOnDemand" enableWrapAround="1" transparent="0" zPosition="2">
+            <convert type="TemplatedMultiContent">{"template": [
+                MultiContentEntryText(pos=(12, 0), size=(948, 46), font=0, color=0x00e6edf3, color_sel=0x00ffffff, flags=RT_HALIGN_LEFT|RT_VALIGN_CENTER, text=0),
+                MultiContentEntryText(pos=(970, 0), size=(150, 46), font=0, color=0x00e6edf3, color_sel=0x00ffffff, flags=RT_HALIGN_CENTER|RT_VALIGN_CENTER, text=1),
+                MultiContentEntryText(pos=(1124, 0), size=(150, 46), font=0, color=0x00e6edf3, color_sel=0x00ffffff, flags=RT_HALIGN_CENTER|RT_VALIGN_CENTER, text=2),
+                MultiContentEntryText(pos=(1278, 0), size=(150, 46), font=0, color=0x00e6edf3, color_sel=0x00ffffff, flags=RT_HALIGN_CENTER|RT_VALIGN_CENTER, text=3),
+                MultiContentEntryText(pos=(1432, 0), size=(150, 46), font=0, color=0x00e6edf3, color_sel=0x00ffffff, flags=RT_HALIGN_CENTER|RT_VALIGN_CENTER, text=4),
+                MultiContentEntryText(pos=(1586, 0), size=(150, 46), font=0, color=0x00e6edf3, color_sel=0x00ffffff, flags=RT_HALIGN_CENTER|RT_VALIGN_CENTER, text=5),
+                ],
+                "fonts": [gFont("Regular", 24)],
+                "itemHeight": 46,
+                "scrollbarMode": "showOnDemand"
+                }</convert>
+        </widget>
 
         <eLabel position="90,645" size="1740,2" backgroundColor="#0030363d" zPosition="2" />
         <widget name="detail_title" position="90,658" size="1740,42" font="Regular;27" foregroundColor="#58a6ff" backgroundColor="#00161b22" transparent="1" zPosition="2" />
@@ -76,8 +96,16 @@ class RatingsCompareScreen(Screen):
 
         self["title"] = Label("Ratings Comparison: {}".format(self.category_name[:42]))
         self["active_badge"] = Label("")
-        self["col_header"] = Label("")
-        self["compare_list"] = MenuList([])
+
+        self["hdr_title"] = Label("Title (Year)")
+        self["hdr_imdb"] = Label("IMDb")
+        self["hdr_rtc"] = Label("RT-C")
+        self["hdr_rta"] = Label("RT-A")
+        self["hdr_fa"] = Label("FA")
+        self["hdr_tmdb"] = Label("TMDB")
+
+        self["compare_list"] = List([], enableWrapAround=True)
+        self["compare_list"].onSelectionChanged.append(self.onRowChanged)
 
         self["detail_title"] = Label("")
         self["detail_desc_hdr"] = Label("")
@@ -134,7 +162,7 @@ class RatingsCompareScreen(Screen):
     def _col_title(self, src, text):
         if self.sort_source == src:
             arrow = "v" if self.sort_desc else "^"
-            return "[{}{}]".format(text, arrow)
+            return "[{} {}]".format(text, arrow)
         return text
 
     def rebuildTable(self):
@@ -147,15 +175,12 @@ class RatingsCompareScreen(Screen):
         self["key_yellow"].setText("Source: {}".format(r_lbl))
         self["key_green"].setText("Apply {} + {} to Menu".format(r_lbl, d_lbl.split(" ")[0]))
 
-        hdr_txt = " {:<56} {:^10} {:^10} {:^10} {:^10} {:^10}".format(
-            "Title (Year) - {} items".format(len(self.media_items)),
-            self._col_title(RATING_SOURCE_IMDB, "IMDb"),
-            self._col_title(RATING_SOURCE_RT_CRITIC, "RT-C"),
-            self._col_title(RATING_SOURCE_RT_AUDIENCE, "RT-A"),
-            self._col_title(RATING_SOURCE_FA, "FA"),
-            self._col_title(RATING_SOURCE_TMDB, "TMDB"),
-        )
-        self["col_header"].setText(hdr_txt)
+        self["hdr_title"].setText("Title (Year) - {} items".format(len(self.media_items)))
+        self["hdr_imdb"].setText(self._col_title(RATING_SOURCE_IMDB, "IMDb"))
+        self["hdr_rtc"].setText(self._col_title(RATING_SOURCE_RT_CRITIC, "RT-C"))
+        self["hdr_rta"].setText(self._col_title(RATING_SOURCE_RT_AUDIENCE, "RT-A"))
+        self["hdr_fa"].setText(self._col_title(RATING_SOURCE_FA, "FA"))
+        self["hdr_tmdb"].setText(self._col_title(RATING_SOURCE_TMDB, "TMDB"))
 
         sorted_items = sorted(
             self.media_items,
@@ -177,8 +202,8 @@ class RatingsCompareScreen(Screen):
             disp = "#{:03d} {}".format(pos, clean_title)
             if yr and "({})".format(yr) not in disp:
                 disp = "{} ({})".format(disp, yr)
-            if len(disp) > 52:
-                disp = disp[:49] + "..."
+            if len(disp) > 58:
+                disp = disp[:55] + "..."
 
             s_imdb = self.mgr.format_score(rec, RATING_SOURCE_IMDB)
             s_rtc = self.mgr.format_score(rec, RATING_SOURCE_RT_CRITIC)
@@ -186,14 +211,11 @@ class RatingsCompareScreen(Screen):
             s_fa = self.mgr.format_score(rec, RATING_SOURCE_FA)
             s_tmdb = self.mgr.format_score(rec, RATING_SOURCE_TMDB)
 
-            line = "{:<54} {:^10} {:^10} {:^10} {:^10} {:^10}".format(
-                disp, s_imdb, s_rtc, s_rta, s_fa, s_tmdb
-            )
-            rows.append((line, uid))
+            rows.append((disp, s_imdb, s_rtc, s_rta, s_fa, s_tmdb, uid))
 
         self["compare_list"].setList(rows)
         if rows:
-            self["compare_list"].moveToIndex(0)
+            self["compare_list"].setIndex(0)
         self.onRowChanged()
 
     def onRowChanged(self):
@@ -204,7 +226,7 @@ class RatingsCompareScreen(Screen):
             self["detail_desc"].setText("No items in this list.")
             return
 
-        uid = sel[1]
+        uid = sel[6]
         rec = self._records.get(uid)
         item = next((x for x in self.media_items if x["uid"] == uid), None)
         title = strip_rating_prefix((item or {}).get("title", "") or sel[0])
@@ -221,9 +243,17 @@ class RatingsCompareScreen(Screen):
         self["detail_desc"].setText(desc_txt or "No description cached for this title.")
 
     def _move(self, direction):
-        ml = self["compare_list"]
-        if ml and ml.instance:
-            ml.instance.moveSelection(getattr(ml.instance, direction))
+        lst = self["compare_list"]
+        try:
+            instance = lst.master.master.instance
+            instance.moveSelection(getattr(instance, direction))
+        except Exception:
+            if not self._sorted_uids:
+                return
+            cur = lst.getIndex() or 0
+            delta = -1 if direction == "moveUp" else (1 if direction == "moveDown" else (-10 if direction == "pageUp" else 10))
+            nxt = max(0, min(len(self._sorted_uids) - 1, cur + delta))
+            lst.setIndex(nxt)
             self.onRowChanged()
 
     def goUp(self):
