@@ -54,7 +54,8 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         <widget name="HelpWindow" position="0,0" size="1,1" transparent="1" zPosition="3" />
 
         <eLabel position="160,895" size="1600,2" backgroundColor="#30363d" zPosition="2" />
-        <widget name="key_red" position="160,920" size="400,55" font="Regular;30" foregroundColor="#ff7b72" backgroundColor="#00161b22" valign="center" transparent="1" zPosition="2" />
+        <widget name="key_red" position="160,920" size="380,55" font="Regular;30" foregroundColor="#ff7b72" backgroundColor="#00161b22" valign="center" transparent="1" zPosition="2" />
+        <widget name="key_yellow" position="640,920" size="580,55" font="Regular;28" foregroundColor="#d29922" backgroundColor="#00161b22" halign="center" valign="center" transparent="1" zPosition="2" />
         <widget name="key_green" position="1360,920" size="400,55" font="Regular;30" foregroundColor="#3fb950" backgroundColor="#00161b22" halign="right" valign="center" transparent="1" zPosition="2" />
     </screen>
     """
@@ -65,10 +66,11 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         self.pvr_cfg = load_pvr_settings()
 
         self["title"] = Label("PVR & Download Settings")
-        self["hint"] = Label("Press OK on folder entries to browse HDD/USB directories. Press GREEN to save.")
+        self["hint"] = Label("OK on folders: browse HDD/USB. YELLOW: reset ratings cache. GREEN: save.")
         self["HelpWindow"] = Pixmap()
         self["HelpWindow"].hide()
         self["key_red"] = Label("Cancel")
+        self["key_yellow"] = Label("Reset Ratings Cache...")
         self["key_green"] = Label("Save")
 
         self.list = []
@@ -80,6 +82,7 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
                 "cancel": self.cancel,
                 "red": self.cancel,
                 "green": self.save,
+                "yellow": self.confirmClearCache,
                 "ok": self.handleOk,
             },
             -2,
@@ -243,6 +246,32 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
                 self["config"].invalidateCurrent()
             except Exception as e:
                 self.session.open(MessageBox, "Cannot use folder:\n{}".format(e), MessageBox.TYPE_ERROR, timeout=5)
+
+    def confirmClearCache(self):
+        from ..core.ratings_manager import RatingsManager
+        mgr = RatingsManager.get_instance()
+        stats = mgr.get_cache_stats()
+        msg = (
+            "Ratings Cache Information:\n\n"
+            "• Cached Titles: {}\n"
+            "• Playlist Links: {}\n"
+            "• Storage Size: {}\n"
+            "• File Location: {}\n\n"
+            "Are you sure you want to completely PURGE and RESET all stored ratings?"
+        ).format(stats["records_count"], stats["links_count"], stats["size_fmt"], stats["path"])
+        self.session.openWithCallback(
+            self._onClearConfirmed,
+            MessageBox,
+            msg,
+            MessageBox.TYPE_YESNO,
+            default=False,
+        )
+
+    def _onClearConfirmed(self, answer):
+        if answer:
+            from ..core.ratings_manager import RatingsManager
+            RatingsManager.get_instance().clear_cache()
+            self.session.open(MessageBox, "Ratings cache has been completely cleared.", MessageBox.TYPE_INFO, timeout=4)
 
     def save(self):
         self.pvr_cfg["rating_source"] = self.ratingSourceCfg.value

@@ -257,17 +257,39 @@ class RatingsCompareScreen(Screen):
         self.desc_source = ALL_DESC_SOURCES[(idx + 1) % len(ALL_DESC_SOURCES)]
         self.rebuildTable()
 
+    def confirmClearCache(self):
+        stats = self.mgr.get_cache_stats()
+        msg = (
+            "Ratings Cache Status:\n\n"
+            "• Total cached titles: {records}\n"
+            "• Storage file: {path} ({size})\n\n"
+            "Are you sure you want to completely PURGE all stored ratings?"
+        ).format(records=stats["records_count"], path=stats["path"], size=stats["size_fmt"])
+
+        def _onClearConfirm(ans):
+            if ans:
+                self.mgr.clear_cache()
+                self.reloadFromCache()
+                self.session.open(MessageBox, "Ratings cache completely erased.", MessageBox.TYPE_INFO, timeout=4)
+
+        self.session.openWithCallback(_onClearConfirm, MessageBox, msg, MessageBox.TYPE_YESNO, default=False)
+
     def openFetchMenu(self):
         choices = [
             ("Fetch missing ratings only (fast)", "missing"),
             ("Force re-fetch all ratings from scratch (in current language)", "refetch"),
+            ("Purge / Reset entire ratings cache (all titles)", "clear_cache"),
             ("Cancel", "cancel"),
         ]
 
         def _onChoice(ans):
             if not ans or ans[1] == "cancel":
                 return
-            refetch = ans[1] == "refetch"
+            act = ans[1]
+            if act == "clear_cache":
+                self.confirmClearCache()
+                return
+            refetch = (act == "refetch")
             self.session.openWithCallback(
                 self._onFetchDone,
                 RatingsDownloaderScreen,

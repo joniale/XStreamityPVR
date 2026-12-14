@@ -179,6 +179,8 @@ class XStreamity_Series_Categories(Screen):
         self.repeatcount = 0
 
         self.sortindex = 0
+        self._active_genre_filters = []
+        self._active_genre_mode = "any"
         self.sortText = _("Sort: A-Z")
 
         self.level = 1
@@ -365,7 +367,11 @@ class XStreamity_Series_Categories(Screen):
             "5": self.downloadVideo,
             "6": self.batchDownloadQueue,
             "bluelong": self.batchDownloadQueue,
+            "9": self.openFullscreenTV,
+            "greenlong": self.openFullscreenTV,
+            "subtitleSelection": self.openFullscreenTV,
             "menu": menu_handler,
+            "2": self.openRecursiveRatingsMenu,
         }, -2)
 
         self["channel_actions"] = ActionMap(["XStreamityActions"], {
@@ -389,6 +395,11 @@ class XStreamity_Series_Categories(Screen):
             "menu": menu_handler,
             "1": self.clearWatched,
             "2": self.openRatingsCompare,
+            "7": self.openGenreFilter,
+            "8": self.clearGenreFilter,
+            "9": self.openFullscreenTV,
+            "greenlong": self.openFullscreenTV,
+            "subtitleSelection": self.openFullscreenTV,
             "tv": self.favourite,
             "stop": self.favourite,
         }, -2)
@@ -828,7 +839,7 @@ class XStreamity_Series_Categories(Screen):
             activelist = self.list1
         elif self.level == 2:
             self.sortText = cfg.seriesorder.value
-            sortlist = [_("Sort: A-Z"), _("Sort: Z-A"), _("Sort: Added"), _("Sort: Year"), _("Sort: Original"), _("Sort: Rating (High-Low)"), _("Sort: Rating (Low-High)")]
+            sortlist = [_("Sort: A-Z"), _("Sort: Z-A"), _("Sort: Added"), _("Sort: Year"), _("Sort: Original"), _("Sort: Rating Hi"), _("Sort: Rating Lo")]
             activelist = self.list2
         else:
             return
@@ -862,13 +873,13 @@ class XStreamity_Series_Categories(Screen):
             activelist.sort(key=lambda x: x[1].lower(), reverse=False)
             activelist.sort(key=lambda x: (x[14] or ""), reverse=True)
 
-        elif current_sort in (_("Sort: Rating (High-Low)"), _("Sort: Rating (Low-High)")) and self.level == 2:
+        elif current_sort in (_("Sort: Rating Hi"), _("Sort: Rating Lo")) and self.level == 2:
             from .core.pvr_config import get_setting
             from .core.ratings_manager import RatingsManager
             rm = RatingsManager.get_instance()
             r_src = str(get_setting("rating_source", "tmdb") or "tmdb")
             rec_map = rm.get_records_for_uids(["series:" + str(x[2]) for x in activelist])
-            desc = (current_sort == _("Sort: Rating (High-Low)"))
+            desc = (current_sort == _("Sort: Rating Hi"))
             activelist.sort(key=lambda x: rm.sort_key_for_score(rec_map.get("series:" + str(x[2])), r_src, x[1], descending=desc))
 
         elif current_sort == _("Sort: Original"):
@@ -1516,7 +1527,11 @@ class XStreamity_Series_Categories(Screen):
                 parts.append(self.main_title)
 
             if self.group_title:
-                parts.append(self.group_title)
+                gt_lbl = self.group_title
+                if self.level == 2 and getattr(self, "_active_genre_filters", None):
+                    from .core.ratings_manager import format_genre_filter_label
+                    gt_lbl = "{} [{}]".format(gt_lbl, format_genre_filter_label(self._active_genre_filters, getattr(self, "_active_genre_mode", "any")))
+                parts.append(gt_lbl)
 
             if self.series_group_title:
                 parts.append(self.series_group_title)
@@ -2796,6 +2811,8 @@ class XStreamity_Series_Categories(Screen):
             elif self.level == 4:
                 activelist = glob.originalChannelList4[:]
             activelist = [channel for channel in activelist if str(self.filterresult).lower() in str(channel[1]).lower()]
+            if self.level == 2 and getattr(self, "_active_genre_filters", None):
+                activelist = self._filterListByGenres(activelist)
         else:
             if self.level == 1:
                 activelist = self.list1
@@ -2810,7 +2827,7 @@ class XStreamity_Series_Categories(Screen):
             sortlist = [_("Sort: A-Z"), _("Sort: Z-A"), _("Sort: Original")]
 
         elif self.level == 2:
-            sortlist = [_("Sort: A-Z"), _("Sort: Z-A"), _("Sort: Added"), _("Sort: Year"), _("Sort: Original"), _("Sort: Rating (High-Low)"), _("Sort: Rating (Low-High)")]
+            sortlist = [_("Sort: A-Z"), _("Sort: Z-A"), _("Sort: Added"), _("Sort: Year"), _("Sort: Original"), _("Sort: Rating Hi"), _("Sort: Rating Lo")]
         else:
             sortlist = [_("Sort: A-Z"), _("Sort: Z-A"), _("Sort: Added"), _("Sort: Original")]
 
@@ -2837,8 +2854,8 @@ class XStreamity_Series_Categories(Screen):
             activelist.sort(key=lambda x: x[1].lower(), reverse=False)
             activelist.sort(key=lambda x: (x[14] or ""), reverse=True)
 
-        elif current_sort in (_("Sort: Rating (High-Low)"), _("Sort: Rating (Low-High)")) and self.level == 2:
-            self._handleRatingSort(activelist, descending=(current_sort == _("Sort: Rating (High-Low)")), sortlist=sortlist)
+        elif current_sort in (_("Sort: Rating Hi"), _("Sort: Rating Lo")) and self.level == 2:
+            self._handleRatingSort(activelist, descending=(current_sort == _("Sort: Rating Hi")), sortlist=sortlist)
             return
 
         elif current_sort == _("Sort: Original"):
@@ -2940,7 +2957,7 @@ class XStreamity_Series_Categories(Screen):
         if self.level == 1:
             self.list1 = glob.originalChannelList1[:]
         elif self.level == 2:
-            self.list2 = glob.originalChannelList2[:]
+            self.list2 = self._filterListByGenres(glob.originalChannelList2[:])
         elif self.level == 3:
             self.list3 = glob.originalChannelList3[:]
         elif self.level == 4:
@@ -3161,6 +3178,8 @@ class XStreamity_Series_Categories(Screen):
 
         if self.level == 2:
             self.group_title = ""
+            self._active_genre_filters = []
+            self._active_genre_mode = "any"
 
         if self.level == 3:
             self.series_info = ""
@@ -3437,6 +3456,91 @@ class XStreamity_Series_Categories(Screen):
         open_batch_select(self.session, all_entries, glob.active_playlist, header_title="Batch Select: " + (sname or "Episodes"))
 
 
+    def openRecursiveRatingsMenu(self):
+        if self.level != 1 or not self["main_list"].getCurrent():
+            return
+        cur = self["main_list"].getCurrent()
+        cat_name = str(cur[0]).strip()
+        cat_id = str(cur[3]).strip()
+        from .core.ratings_manager import open_recursive_ratings_dialog
+        open_recursive_ratings_dialog(
+            self.session,
+            glob.active_playlist,
+            media_type="tv",
+            category_name=cat_name,
+            category_id=cat_id,
+            all_categories=self.list1,
+        )
+
+    def openFullscreenTV(self):
+        from .screens.fullscreen_tv import open_fullscreen_tv
+        open_fullscreen_tv(self.session)
+
+    def _filterListByGenres(self, source_list):
+        active = getattr(self, "_active_genre_filters", None) or []
+        if not active:
+            return list(source_list)
+        from .core.ratings_manager import RatingsManager, record_matches_genres
+        rm = RatingsManager.get_instance()
+        uids = ["series:" + str(x[2]) for x in source_list]
+        rec_map = rm.get_records_for_uids(uids)
+        mode = getattr(self, "_active_genre_mode", "any")
+        _fb = lambda x: str(x[7]) if len(x) > 7 else ""
+        out = []
+        for x in source_list:
+            uid = "series:" + str(x[2])
+            if record_matches_genres(rec_map.get(uid), active, match_mode=mode, fallback_text=_fb(x)):
+                out.append(x)
+        return out
+
+    def _onGenreFilterResult(self, res=None):
+        if not res or not res.get("applied"):
+            return
+        self._active_genre_filters = list(res.get("genres") or [])
+        self._active_genre_mode = res.get("mode", "any")
+        base = glob.originalChannelList2[:]
+        if glob.nextlist[-1].get("filter"):
+            base = [ch for ch in base if str(self.filterresult).lower() in str(ch[1]).lower()]
+        self.list2 = self._filterListByGenres(base)
+        glob.currentchannellistindex = 0
+        glob.nextlist[-1]["index"] = 0
+        if self["main_list"].getCurrent():
+            self["main_list"].setIndex(0)
+        self.buildLists()
+        if self._active_genre_filters and not self.list2:
+            self.session.open(MessageBox, "No titles matched the selected genre filter.\nPress [8] to clear the filter.", MessageBox.TYPE_INFO, timeout=4)
+
+    def openGenreFilter(self):
+        if self.level != 2:
+            return
+        base = glob.originalChannelList2[:]
+        if not base:
+            return
+        items = self._build_rating_items_series(base)
+        fb_map = {}
+        for x in base:
+            if len(x) > 7 and x[7]:
+                fb_map["series:" + str(x[2])] = str(x[7])
+        from .core.ratings_manager import open_genre_filter_workflow
+        open_genre_filter_workflow(
+            self.session,
+            items,
+            media_type="tv",
+            category_name=self.group_title or ("Movies" if "tv" == "movie" else "Series"),
+            active_genres=getattr(self, "_active_genre_filters", []),
+            active_mode=getattr(self, "_active_genre_mode", "any"),
+            on_result=self._onGenreFilterResult,
+            fallback_genres_map=fb_map,
+        )
+
+    def clearGenreFilter(self):
+        if self.level != 2:
+            return
+        if not getattr(self, "_active_genre_filters", None):
+            self.session.open(MessageBox, "No genre filter is currently active.\nPress [7] to filter by genre.", MessageBox.TYPE_INFO, timeout=3)
+            return
+        self._onGenreFilterResult({"applied": True, "genres": [], "mode": "any"})
+
     def _build_rating_items_series(self, source_list=None):
         src = source_list if source_list is not None else self.list2
         items = []
@@ -3508,7 +3612,7 @@ class XStreamity_Series_Categories(Screen):
             next_sort_type = next(islice(cycle(sortlist), self.sortindex + 1, None))
             self.sortText = str(next_sort_type)
         else:
-            self.sortText = _("Sort: Rating (Low-High)") if descending else _("Sort: A-Z")
+            self.sortText = _("Sort: Rating Lo") if descending else _("Sort: A-Z")
         self["key_yellow"].setText(self.sortText)
         glob.nextlist[-1]["sort"] = self.sortText
         if self["main_list"].getCurrent():
@@ -3547,6 +3651,9 @@ class XStreamity_Series_Categories(Screen):
             _launch()
 
     def _afterRatingsDownload(self, res, activelist, descending, sortlist):
+        if res and res.get("minimized"):
+            self.buildLists()
+            return
         from .core.ratings_manager import RatingsManager
         rm = RatingsManager.get_instance()
         items = self._build_rating_items_series(activelist)

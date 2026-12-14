@@ -215,6 +215,9 @@ class XStreamity_Catchup_Categories(Screen):
             "5": self.downloadVideo,
             "6": self.batchDownloadQueue,
             "bluelong": self.batchDownloadQueue,
+            "9": self.openFullscreenTV,
+            "greenlong": self.openFullscreenTV,
+            "subtitleSelection": self.openFullscreenTV,
             "menu": menu_handler,
         }, -2)
 
@@ -236,6 +239,9 @@ class XStreamity_Catchup_Categories(Screen):
             "6": self.batchDownloadQueue,
             "bluelong": self.batchDownloadQueue,
             "0": self.reset,
+            "9": self.openFullscreenTV,
+            "greenlong": self.openFullscreenTV,
+            "subtitleSelection": self.openFullscreenTV,
             "menu": menu_handler,
         }, -2)
 
@@ -1265,6 +1271,10 @@ class XStreamity_Catchup_Categories(Screen):
             self["x_title"].setText("{} {}".format(timeall, title))
             self["x_description"].setText(description)
             self.showEPG()
+
+    def openFullscreenTV(self):
+        from .screens.fullscreen_tv import open_fullscreen_tv
+        open_fullscreen_tv(self.session)
 
     def _catchup_focus_prompt(self):
         from .core.queue_ui_helpers import prompt_enter_selection

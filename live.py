@@ -1668,6 +1668,10 @@ class XStreamity_Live_Categories(Screen):
         playing = self.session.nav.getCurrentlyPlayingServiceReference()
         url = getattr(self, "_last_playing_url", "")
         stype = getattr(self, "_last_playing_streamtype", "4097")
+        if playing and not url:
+            from .screens.fullscreen_tv import FullscreenTVScreen
+            self.session.open(FullscreenTVScreen)
+            return
         if not playing or not url:
             self.session.open(
                 MessageBox,

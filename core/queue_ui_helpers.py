@@ -15,7 +15,7 @@ from .pvr_config import (
     get_setting,
     is_single_connection_enforced,
 )
-from .ratings_manager import strip_rating_prefix
+from .ratings_manager import format_genre_filter_label, strip_rating_prefix
 from ..screens.batch_select import BatchSelectQueueScreen
 from ..screens.download_queue_screen import DownloadQueueScreen
 from ..screens.pvr_hint_bar import ScreenHintWatcher
@@ -243,9 +243,14 @@ def prompt_enter_selection(session, message, on_enter_callback):
 
 def attach_vod_hint(screen):
     def _provider():
-        if getattr(screen, "level", 1) == 1:
-            return "VOD | Open category (OK) -> [2] Ratings  |  REC/5: Queue  |  6: Batch"
-        return "VOD | [2]: Ratings/Compare  |  REC/5: Queue  |  6 / Long-Blue: Batch"
+        lvl = getattr(screen, "level", 1)
+        if lvl == 1:
+            return "VOD | [2] Ratings (Folders) | [9/SUB] TV Full | REC/5: Queue | 6: Batch"
+        active_genres = getattr(screen, "_active_genre_filters", None) or []
+        if active_genres:
+            lbl = format_genre_filter_label(active_genres, getattr(screen, "_active_genre_mode", "any"))
+            return "FILTER ACTIVE: {} | [8] Clear | [7] Edit | [9/SUB] TV".format(lbl)
+        return "VOD | [2] Ratings | [7] Genres | [9/SUB] TV Full | REC: Queue | 6: Batch"
     screen._pvr_hint_watcher = ScreenHintWatcher(screen, _provider)
 
 
@@ -253,12 +258,16 @@ def attach_series_hint(screen):
     def _provider():
         lvl = getattr(screen, "level", 1)
         if lvl == 1:
-            return "Series | Open Category -> [2] Ratings/Compare or Series -> REC/5 or 6"
+            return "Series | [2] Ratings (Folders) | [9/SUB] TV Full | REC/5: Queue | 6: Batch"
         if lvl == 2:
-            return "Series | [2]: Ratings/Compare  |  OK: Seasons -> REC/5 or 6 (Batch)"
+            active_genres = getattr(screen, "_active_genre_filters", None) or []
+            if active_genres:
+                lbl = format_genre_filter_label(active_genres, getattr(screen, "_active_genre_mode", "any"))
+                return "FILTER ACTIVE: {} | [8] Clear | [7] Edit | [9/SUB] TV".format(lbl)
+            return "Series | [2] Ratings | [7] Genres | [9/SUB] TV Full | OK: Seasons"
         if lvl == 3:
-            return "Seasons | Open Season (OK) -> REC/5: Queue or 6: Batch"
-        return "Episodes | REC/5: Queue Episode  |  6 / Long-Blue: Batch Select"
+            return "Seasons | [9/SUB] TV Full | OK: Open Season -> REC/5 or 6: Batch"
+        return "Episodes | [9/SUB] TV Full | REC/5: Queue | 6 / Long-Blue: Batch"
     screen._pvr_hint_watcher = ScreenHintWatcher(screen, _provider)
 
 
@@ -266,13 +275,13 @@ def attach_catchup_hint(screen):
     def _provider():
         lvl = getattr(screen, "level", 1)
         if lvl == 1:
-            return "Catch-Up | Open Category -> Channel -> RIGHT -> REC/5 or 6"
+            return "Catch-Up | [9/SUB] TV Full | Open Category -> Channel -> RIGHT -> REC/6"
         try:
             if getattr(screen, "selectedlist", None) == screen["epg_short_list"]:
-                return "Catch-Up Programs | REC/5: Queue  |  6: Batch Multi-Select"
+                return "Catch-Up Programs | [9/SUB] TV Full | REC/5: Queue | 6: Batch"
         except Exception:
             pass
-        return "Catch-Up | RIGHT: Programs List  |  REC/5: Queue  |  6: Batch"
+        return "Catch-Up | [9/SUB] TV Full | RIGHT: Programs | REC/5: Queue | 6: Batch"
     screen._pvr_hint_watcher = ScreenHintWatcher(screen, _provider)
 
 
@@ -285,10 +294,10 @@ def attach_live_hint(screen):
         except Exception:
             pass
         if has_preview and playing_name:
-            return "[1] / [Long-GREEN]: Fullscreen ({})  |  REC/5: Record".format(playing_name[:26])
+            return "[1/SUB] TV Full ({}) | [3] EPG Search | [4] Timers | REC: Rec".format(playing_name[:20])
         if getattr(screen, "level", 1) == 1:
-            return "Live | [3] EPG Search  |  [4] Timers  |  OK: Category"
-        return "Live | OK: Play | [3] EPG Search | [4] Timers | REC: Record"
+            return "Live | [1/SUB] TV Full | [3] EPG Search | [4] Timers | OK: Open"
+        return "Live | [1/SUB] TV Full | [3] EPG Search | [4] Timers | REC: Record"
     screen._pvr_hint_watcher = ScreenHintWatcher(screen, _provider)
 
 

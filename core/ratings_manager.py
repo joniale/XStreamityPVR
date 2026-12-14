@@ -72,6 +72,206 @@ ALL_DESC_SOURCES = [
     DESC_SOURCE_FA,
 ]
 
+# Official TMDB Movie & TV Genre taxonomy (IDs are language-independent across all TMDB locales)
+STANDARD_GENRES = [
+    {
+        "key": "action",
+        "label": "Action & Adventure",
+        "movie_ids": {28, 12},
+        "tv_ids": {10759},
+        "keywords": ("action", "adventure", "accion", "acción", "aventura", "abenteuer"),
+    },
+    {
+        "key": "animation",
+        "label": "Animation / Cartoons",
+        "movie_ids": {16},
+        "tv_ids": {16},
+        "keywords": ("animation", "animated", "animacion", "animación", "cartoon", "anime", "dibujos", "zeichentrick"),
+    },
+    {
+        "key": "comedy",
+        "label": "Comedy",
+        "movie_ids": {35},
+        "tv_ids": {35},
+        "keywords": ("comedy", "comedia", "komödie", "komodie", "comédie"),
+    },
+    {
+        "key": "crime",
+        "label": "Crime",
+        "movie_ids": {80},
+        "tv_ids": {80},
+        "keywords": ("crime", "crimen", "krimi", "policiaco", "policíaco"),
+    },
+    {
+        "key": "documentary",
+        "label": "Documentary",
+        "movie_ids": {99},
+        "tv_ids": {99},
+        "keywords": ("documentary", "documental", "dokumentarfilm", "documentaire"),
+    },
+    {
+        "key": "drama",
+        "label": "Drama",
+        "movie_ids": {18},
+        "tv_ids": {18},
+        "keywords": ("drama", "drame"),
+    },
+    {
+        "key": "family",
+        "label": "Family & Kids",
+        "movie_ids": {10751},
+        "tv_ids": {10751, 10762},
+        "keywords": ("family", "kids", "familia", "familiar", "infantil", "niños", "children", "familie"),
+    },
+    {
+        "key": "fantasy",
+        "label": "Fantasy",
+        "movie_ids": {14},
+        "tv_ids": {10765},
+        "keywords": ("fantasy", "fantasia", "fantasía", "fantastique"),
+    },
+    {
+        "key": "history",
+        "label": "History",
+        "movie_ids": {36},
+        "tv_ids": {36},
+        "keywords": ("history", "historia", "historisch", "histoire"),
+    },
+    {
+        "key": "horror",
+        "label": "Horror",
+        "movie_ids": {27},
+        "tv_ids": {27},
+        "keywords": ("horror", "terror", "horreur"),
+    },
+    {
+        "key": "music",
+        "label": "Music / Musical",
+        "movie_ids": {10402},
+        "tv_ids": {10402},
+        "keywords": ("music", "musica", "música", "musical", "musik"),
+    },
+    {
+        "key": "mystery",
+        "label": "Mystery",
+        "movie_ids": {9648},
+        "tv_ids": {9648},
+        "keywords": ("mystery", "misterio", "mystère"),
+    },
+    {
+        "key": "romance",
+        "label": "Romance",
+        "movie_ids": {10749},
+        "tv_ids": {10749},
+        "keywords": ("romance", "romantic", "romantica", "romántica", "liebesfilm"),
+    },
+    {
+        "key": "scifi",
+        "label": "Science Fiction",
+        "movie_ids": {878},
+        "tv_ids": {10765},
+        "keywords": ("science fiction", "sci-fi", "scifi", "ciencia ficcion", "ciencia ficción"),
+    },
+    {
+        "key": "thriller",
+        "label": "Thriller / Suspense",
+        "movie_ids": {53},
+        "tv_ids": {53},
+        "keywords": ("thriller", "suspense", "intriga"),
+    },
+    {
+        "key": "war",
+        "label": "War & Politics",
+        "movie_ids": {10752},
+        "tv_ids": {10768},
+        "keywords": ("war", "guerra", "belico", "bélico", "kriegsfilm", "politics", "política"),
+    },
+    {
+        "key": "western",
+        "label": "Western",
+        "movie_ids": {37},
+        "tv_ids": {37},
+        "keywords": ("western", "oeste"),
+    },
+    {
+        "key": "reality",
+        "label": "Reality / Talk / Soap",
+        "movie_ids": set(),
+        "tv_ids": {10764, 10766, 10767},
+        "keywords": ("reality", "talk", "soap", "telenovela"),
+    },
+]
+
+_GENRE_MAP = {g["key"]: g for g in STANDARD_GENRES}
+
+
+def get_genres_for_media_type(media_type="movie"):
+    if media_type == "tv":
+        return [g for g in STANDARD_GENRES if g["tv_ids"]]
+    return [g for g in STANDARD_GENRES if g["movie_ids"]]
+
+
+def format_genre_filter_label(active_genres, match_mode="any"):
+    labels = [_GENRE_MAP[k]["label"].split(" / ")[0].split(" & ")[0] for k in (active_genres or []) if k in _GENRE_MAP]
+    if not labels:
+        return ""
+    sep = "+" if match_mode == "all" else ", "
+    joined = sep.join(labels[:2])
+    if len(labels) > 2:
+        joined += " +{}".format(len(labels) - 2)
+    return "GENRE: {}".format(joined)
+
+
+def _item_matches_single_genre(rec, genre_key, fallback_text=""):
+    gdef = _GENRE_MAP.get(genre_key)
+    if not gdef:
+        return False
+    all_ids = gdef["movie_ids"] | gdef["tv_ids"]
+    if rec and isinstance(rec.get("genre_ids"), list) and rec.get("genre_ids"):
+        rec_ids = set(int(x) for x in rec["genre_ids"] if str(x).isdigit())
+        if rec_ids & all_ids:
+            return True
+        return False
+
+    txt_parts = []
+    if rec and isinstance(rec.get("genres"), list):
+        txt_parts.extend(str(x).lower() for x in rec["genres"])
+    if fallback_text:
+        txt_parts.append(str(fallback_text).lower())
+    haystack = " ".join(txt_parts)
+    if not haystack:
+        return False
+    return any(kw in haystack for kw in gdef["keywords"])
+
+
+def record_matches_genres(rec, selected_keys, match_mode="any", fallback_text=""):
+    if not selected_keys:
+        return True
+    if match_mode == "all":
+        return all(_item_matches_single_genre(rec, k, fallback_text=fallback_text) for k in selected_keys)
+    return any(_item_matches_single_genre(rec, k, fallback_text=fallback_text) for k in selected_keys)
+
+
+def count_items_per_genre(items, fallback_genres_map=None):
+    mgr = RatingsManager.get_instance()
+    uids = [it["uid"] for it in (items or [])]
+    rec_map = mgr.get_records_for_uids(uids)
+    fb_map = fallback_genres_map or {}
+
+    counts = {g["key"]: 0 for g in STANDARD_GENRES}
+    cached_with_genres = 0
+    for it in (items or []):
+        uid = it["uid"]
+        rec = rec_map.get(uid)
+        fb = fb_map.get(uid, "")
+        if rec and "genre_ids" in rec:
+            cached_with_genres += 1
+        for g in STANDARD_GENRES:
+            if _item_matches_single_genre(rec, g["key"], fallback_text=fb):
+                counts[g["key"]] += 1
+    return counts, cached_with_genres
+
+
 _BAD_SUBSTRINGS = [
     "ae|", "al|", "ar|", "at|", "ba|", "be|", "bg|", "br|", "cg|", "ch|", "cz|", "da|", "de|", "dk|",
     "ee|", "en|", "es|", "eu|", "ex-yu|", "fi|", "fr|", "gr|", "hr|", "hu|", "in|", "ir|", "it|", "lt|",
@@ -164,7 +364,12 @@ def _strip_html(text):
 
 
 def get_current_xstreamity_language_param():
-    """Directly use the active language configured in XStreamity settings."""
+    """Use PVR ratings_language override if set, otherwise follow active XStreamity TMDB language."""
+    pref = str(get_setting("ratings_language", "auto") or "auto").strip().lower()
+    if pref == "es":
+        return "es-ES"
+    if pref == "en":
+        return "en-US"
     try:
         from ..plugin import cfg
         lang = str(cfg.TMDBLanguage2.value or "").strip()
@@ -176,7 +381,10 @@ def get_current_xstreamity_language_param():
 
 
 def get_current_xstreamity_language_code():
-    """2-letter code from XStreamity settings for FilmAffinity and headers."""
+    """2-letter code for FilmAffinity and HTTP Accept-Language headers."""
+    pref = str(get_setting("ratings_language", "auto") or "auto").strip().lower()
+    if pref in ("es", "en"):
+        return pref
     try:
         from ..plugin import cfg
         lang = str(cfg.TMDBLanguage2.value or "").strip().lower()
@@ -226,12 +434,13 @@ class _HostThrottler:
 
 
 class RatingsBatchJob:
-    def __init__(self, manager, items, media_type, category_name="", force_refetch=False):
+    def __init__(self, manager, items, media_type, category_name="", force_refetch=False, require_genres=False):
         self.manager = manager
         self.items = list(items or [])
         self.media_type = media_type  # "movie" or "tv"
         self.category_name = str(category_name or "").strip()
         self.force_refetch = bool(force_refetch)
+        self.require_genres = bool(require_genres)
         self.total = len(self.items)
         self.done = 0
         self.cached_hits = 0
@@ -297,15 +506,19 @@ class RatingsBatchJob:
 
             for it in self.items:
                 rec = existing.get(it["uid"])
-                if rec and self.manager.is_record_sufficient(rec) and not self.force_refetch:
+                sufficient = self.manager.is_record_sufficient(rec)
+                if sufficient and self.require_genres and not self.manager.is_record_genres_sufficient(rec):
+                    sufficient = False
+                if sufficient and not self.force_refetch:
                     with self._lock:
                         self.done += 1
                         self.cached_hits += 1
                 else:
-                    to_fetch.append(it)
+                    to_fetch.append((it, bool(rec and not self.force_refetch)))
 
             if to_fetch and not self.cancel_event.is_set():
-                def _worker(item):
+                def _worker(pair):
+                    item, only_genres = pair
                     if self.cancel_event.is_set():
                         return
                     with self._lock:
@@ -316,6 +529,7 @@ class RatingsBatchJob:
                             self.media_type,
                             cancel_event=self.cancel_event,
                             force=self.force_refetch,
+                            update_genres_only=only_genres,
                         )
                         if self.cancel_event.is_set():
                             return
@@ -334,7 +548,7 @@ class RatingsBatchJob:
                             self.errors += 1
 
                 with ThreadPoolExecutor(max_workers=4) as pool:
-                    futures = [pool.submit(_worker, item) for item in to_fetch]
+                    futures = [pool.submit(_worker, pair) for pair in to_fetch]
                     for fut in futures:
                         if self.cancel_event.is_set():
                             break
@@ -402,6 +616,39 @@ class RatingsManager:
                 self._records = {}
                 self._links = {}
 
+    def get_cache_stats(self):
+        with self._db_lock:
+            rec_cnt = len(self._records)
+            link_cnt = len(self._links)
+            sz = os.path.getsize(self._cache_path) if os.path.isfile(self._cache_path) else 0
+        if sz >= 1024 * 1024:
+            sz_fmt = "{:.2f} MB".format(sz / (1024.0 * 1024.0))
+        elif sz >= 1024:
+            sz_fmt = "{:.1f} KB".format(sz / 1024.0)
+        else:
+            sz_fmt = "{} B".format(sz)
+        return {
+            "records_count": rec_cnt,
+            "links_count": link_cnt,
+            "size_bytes": sz,
+            "size_fmt": sz_fmt,
+            "path": self._cache_path,
+        }
+
+    def clear_cache(self):
+        if self.active_job and self.active_job.is_active():
+            self.cancel_active_job()
+        with self._db_lock:
+            self._records.clear()
+            self._links.clear()
+            self._dirty_count = 0
+            for p in (self._cache_path, self._cache_path + ".tmp"):
+                if os.path.isfile(p):
+                    try:
+                        os.remove(p)
+                    except Exception as e:
+                        print("[XStreamityPVR][Ratings] Clear cache error:", e)
+
     def flush_cache(self, force=False):
         with self._db_lock:
             if not force and self._dirty_count <= 0:
@@ -446,12 +693,25 @@ class RatingsManager:
             return False
         return True
 
+    def is_record_genres_sufficient(self, rec):
+        if not rec:
+            return False
+        return "genre_ids" in rec
+
     def get_missing_items(self, items):
         uids = [it["uid"] for it in (items or [])]
         cached = self.get_records_for_uids(uids)
         return [it for it in (items or []) if not self.is_record_sufficient(cached.get(it["uid"]))]
 
-    def start_batch_job(self, items, media_type, category_name="", force_refetch=False):
+    def get_missing_genre_items(self, items):
+        uids = [it["uid"] for it in (items or [])]
+        cached = self.get_records_for_uids(uids)
+        return [
+            it for it in (items or [])
+            if not (self.is_record_sufficient(cached.get(it["uid"])) and self.is_record_genres_sufficient(cached.get(it["uid"])))
+        ]
+
+    def start_batch_job(self, items, media_type, category_name="", force_refetch=False, require_genres=False):
         if self.active_job and self.active_job.is_active():
             self.active_job.cancel()
         job = RatingsBatchJob(
@@ -460,6 +720,7 @@ class RatingsManager:
             media_type,
             category_name=category_name,
             force_refetch=force_refetch,
+            require_genres=require_genres,
         )
         self.active_job = job
         job.start()
@@ -644,7 +905,7 @@ class RatingsManager:
             "Accept-Language": al,
         }
 
-    def fetch_and_cache_item(self, item, media_type, cancel_event=None, force=False):
+    def fetch_and_cache_item(self, item, media_type, cancel_event=None, force=False, update_genres_only=False):
         uid = str(item.get("uid", "")).strip()
         raw_title = strip_rating_prefix(item.get("title", ""))
         year = str(item.get("year", "") or "").strip()
@@ -659,7 +920,21 @@ class RatingsManager:
         if cancel_event and cancel_event.is_set():
             return None
 
-        # Fetch TMDB using current XStreamity language setting
+        if update_genres_only and not force:
+            existing_uid_rec = self.get_record(uid)
+            if existing_uid_rec and self.is_record_sufficient(existing_uid_rec):
+                tmdb_hint = str(existing_uid_rec.get("tmdb_id") or hint_tmdb).strip()
+                tmdb_info = self._fetch_tmdb(clean_title, year, tmdb_hint, media_type)
+                existing_uid_rec["genre_ids"] = list(tmdb_info.get("genre_ids", []))
+                existing_uid_rec["genres"] = list(tmdb_info.get("genres", []))
+                if not existing_uid_rec.get("tmdb_score") and tmdb_info.get("tmdb_score"):
+                    existing_uid_rec["tmdb_score"] = tmdb_info["tmdb_score"]
+                if not existing_uid_rec.get("tmdb_desc") and tmdb_info.get("tmdb_desc"):
+                    existing_uid_rec["tmdb_desc"] = tmdb_info["tmdb_desc"]
+                existing_uid_rec["updated_at"] = time.time()
+                self._save_record(existing_uid_rec, uid)
+                return existing_uid_rec
+
         tmdb_info = self._fetch_tmdb(clean_title, year, hint_tmdb, media_type)
 
         resolved_tmdb_id = tmdb_info.get("tmdb_id", "")
@@ -676,7 +951,12 @@ class RatingsManager:
         if not force:
             existing_shared = self._get_by_cache_key(cache_key)
             if existing_shared and self.is_record_sufficient(existing_shared):
-                self._link_uid(uid, cache_key)
+                if "genre_ids" not in existing_shared:
+                    existing_shared["genre_ids"] = list(tmdb_info.get("genre_ids", []))
+                    existing_shared["genres"] = list(tmdb_info.get("genres", []))
+                    self._save_record(existing_shared, uid)
+                else:
+                    self._link_uid(uid, cache_key)
                 return existing_shared
 
         rec = {
@@ -687,6 +967,8 @@ class RatingsManager:
             "title": canon_title,
             "orig_title": orig_title,
             "year": canon_year,
+            "genre_ids": list(tmdb_info.get("genre_ids", [])),
+            "genres": list(tmdb_info.get("genres", [])),
             "tmdb_score": tmdb_info.get("tmdb_score"),
             "tmdb_desc": tmdb_info.get("tmdb_desc", ""),
             "imdb_score": None,
@@ -846,6 +1128,10 @@ class RatingsManager:
             overview = str(d.get("overview") or "").strip()
             imdb_id = str((d.get("external_ids") or {}).get("imdb_id") or d.get("imdb_id") or "").strip()
 
+            raw_genres = d.get("genres") or []
+            genre_ids = [int(g["id"]) for g in raw_genres if isinstance(g, dict) and g.get("id") is not None]
+            genres = [str(g["name"]).strip() for g in raw_genres if isinstance(g, dict) and g.get("name")]
+
             if not overview and not lang_param.startswith("en"):
                 try:
                     u2 = "https://api.themoviedb.org/3/{}/{}?api_key={}&language=en-US".format(
@@ -864,6 +1150,8 @@ class RatingsManager:
                 "title": title,
                 "orig_title": orig_title,
                 "year": rel_year,
+                "genre_ids": genre_ids,
+                "genres": genres,
                 "tmdb_score": tmdb_score,
                 "tmdb_desc": overview,
             }
@@ -1151,3 +1439,287 @@ class RatingsManager:
             "fa_desc": fa_desc,
             "fa_url": film_url,
         }
+
+
+def _open_cache_mgmt_dialog(session, mgr):
+    from Screens.MessageBox import MessageBox
+    stats = mgr.get_cache_stats()
+    msg = (
+        "Ratings & Genres Cache Storage Status:\n\n"
+        "• Total cached titles: {records}\n"
+        "• Playlist links: {links}\n"
+        "• Disk space occupied: {size}\n"
+        "• Cache file location:\n  {path}\n\n"
+        "Multi-source ratings + genres use only ~1 KB per title on USB.\n\n"
+        "Are you sure you want to completely PURGE / RESET the entire cache?"
+    ).format(
+        records=stats["records_count"],
+        links=stats["links_count"],
+        size=stats["size_fmt"],
+        path=stats["path"],
+    )
+
+    def _on_confirm(yes):
+        if yes:
+            mgr.clear_cache()
+            session.open(
+                MessageBox,
+                "Ratings & genres cache has been completely purged and reset.",
+                MessageBox.TYPE_INFO,
+                timeout=4,
+            )
+
+    session.openWithCallback(_on_confirm, MessageBox, msg, MessageBox.TYPE_YESNO, default=False)
+
+
+def _prompt_after_crawl(session, playlist, media_type, scope_name, items):
+    from Screens.ChoiceBox import ChoiceBox
+    from Screens.MessageBox import MessageBox
+    from ..screens.ratings_compare import RatingsCompareScreen
+    from ..screens.ratings_downloader import RatingsDownloaderScreen
+
+    mgr = RatingsManager.get_instance()
+    missing = mgr.get_missing_genre_items(items)
+    cached_count = len(items) - len(missing)
+    missing_count = len(missing)
+
+    if missing_count == 0:
+        choices = [
+            ("Open Ratings Comparison Table ({} titles)".format(len(items)), "compare"),
+            ("Force re-fetch all ratings & genres from scratch", "force_all"),
+            ("Cancel", "cancel"),
+        ]
+
+        def _on_full_choice(ans):
+            if not ans or ans[1] == "cancel":
+                return
+            if ans[1] == "compare":
+                session.open(RatingsCompareScreen, items, media_type=media_type, category_name=scope_name)
+            elif ans[1] == "force_all":
+                session.open(RatingsDownloaderScreen, items, media_type=media_type, category_name=scope_name, force_refetch=True, require_genres=True)
+
+        session.openWithCallback(
+            _on_full_choice,
+            ChoiceBox,
+            title="All {} titles in '{}' are already cached!".format(len(items), scope_name[:36]),
+            list=choices,
+        )
+        return
+
+    title_str = "{} ({} total | {} cached | {} missing) - 0 IPTV conn".format(
+        scope_name[:28], len(items), cached_count, missing_count
+    )
+    choices = [
+        ("Download {} missing in BACKGROUND (HUD overlay)".format(missing_count), "bg"),
+        ("Download {} missing MAXIMIZED (View live progress)".format(missing_count), "fg"),
+        ("Force re-fetch ALL {} ratings & genres from scratch".format(len(items)), "fg_all"),
+        ("Cancel", "cancel"),
+    ]
+
+    def _on_start_choice(ans):
+        if not ans or ans[1] == "cancel":
+            return
+        act = ans[1]
+        if act == "bg":
+            mgr.start_batch_job(items, media_type, category_name=scope_name, force_refetch=False, require_genres=True)
+            mgr.start_background_hud(session)
+            session.open(
+                MessageBox,
+                "Background ratings & genres download started for {missing} titles in '{scope}'.\n\n"
+                "You can keep watching TV. Track progress via the top HUD or press 2 at any time.".format(
+                    missing=missing_count, scope=scope_name
+                ),
+                MessageBox.TYPE_INFO,
+                timeout=5,
+            )
+        elif act == "fg":
+            session.open(RatingsDownloaderScreen, items, media_type=media_type, category_name=scope_name, force_refetch=False, require_genres=True)
+        elif act == "fg_all":
+            session.open(RatingsDownloaderScreen, items, media_type=media_type, category_name=scope_name, force_refetch=True, require_genres=True)
+
+    session.openWithCallback(_on_start_choice, ChoiceBox, title=title_str, list=choices)
+
+
+def open_recursive_ratings_dialog(session, playlist, media_type, category_name, category_id, all_categories=None, on_done=None):
+    from Screens.ChoiceBox import ChoiceBox
+    from Screens.MessageBox import MessageBox
+    from ..screens.ratings_downloader import (
+        RatingsCategorySelectScreen,
+        RatingsCrawlerScreen,
+        RatingsDownloaderScreen,
+    )
+
+    mgr = RatingsManager.get_instance()
+    if mgr.active_job and mgr.active_job.is_active():
+        snap = mgr.active_job.get_snapshot()
+        pct = int((snap.get("done", 0) * 100.0) / float(max(1, snap.get("total", 1))))
+        choices = [
+            ("View live progress ({} / {} - {}%)".format(snap.get("done", 0), snap.get("total", 0), pct), "view"),
+            ("Cancel / Stop current download", "cancel_job"),
+            ("Close (keep running in background)", "close"),
+        ]
+
+        def _on_active_choice(ans):
+            if not ans or ans[1] == "close":
+                return
+            if ans[1] == "view":
+                session.open(
+                    RatingsDownloaderScreen,
+                    mgr.active_job.items,
+                    media_type=mgr.active_job.media_type,
+                    category_name=mgr.active_job.category_name,
+                )
+            elif ans[1] == "cancel_job":
+                mgr.cancel_active_job()
+                session.open(MessageBox, "Ratings download cancelled.", MessageBox.TYPE_INFO, timeout=3)
+
+        session.openWithCallback(
+            _on_active_choice,
+            ChoiceBox,
+            title="Ratings Job Running: {}".format(snap.get("category_name", "Ratings")[:36]),
+            list=choices,
+        )
+        return
+
+    type_lbl = "Movies" if media_type == "movie" else "Series"
+    stats = mgr.get_cache_stats()
+
+    visible_cats = []
+    for c in (all_categories or []):
+        try:
+            if len(c) >= 4 and not c[3]:
+                visible_cats.append((str(c[2]), str(c[1])))
+        except Exception:
+            pass
+
+    choices = [
+        ("Download ratings & genres for folder: '{}'".format(category_name[:36]), "folder"),
+    ]
+    if visible_cats:
+        choices.append(("Select multiple folders ({} categories)...".format(len(visible_cats)), "multi"))
+    choices.extend([
+        ("Download ratings & genres for ALL visible folders", "all"),
+        ("Ratings Cache Management ({} cached - {})".format(stats["records_count"], stats["size_fmt"]), "cache_mgmt"),
+        ("Cancel", "cancel"),
+    ])
+
+    def _on_crawl_done(res=None):
+        if not res:
+            return
+        if res.get("error"):
+            session.open(MessageBox, "Error scanning categories:\n{}".format(res["error"]), MessageBox.TYPE_ERROR, timeout=5)
+            return
+        items = res.get("items") or []
+        if not items:
+            session.open(MessageBox, "No visible titles found in '{}'.".format(res.get("scope_name", "")), MessageBox.TYPE_INFO, timeout=4)
+            return
+        _prompt_after_crawl(session, playlist, media_type, res.get("scope_name", type_lbl), items)
+
+    def _start_crawl(cat_ids, scope_name):
+        session.openWithCallback(
+            _on_crawl_done,
+            RatingsCrawlerScreen,
+            playlist,
+            media_type,
+            scope_name,
+            cat_ids,
+        )
+
+    def _on_multi_chosen(selected=None):
+        if not selected:
+            return
+        cat_ids = [cid for cid, _cname in selected]
+        if len(selected) == 1:
+            scope = selected[0][1]
+        else:
+            scope = "{} Selected {} Folders".format(len(selected), type_lbl)
+        _start_crawl(cat_ids, scope)
+
+    def _on_scope_choice(ans):
+        if not ans or ans[1] == "cancel":
+            return
+        act = ans[1]
+        if act == "cache_mgmt":
+            _open_cache_mgmt_dialog(session, mgr)
+        elif act == "multi":
+            session.openWithCallback(_on_multi_chosen, RatingsCategorySelectScreen, visible_cats, media_type=media_type)
+        elif act == "all" or str(category_id) == "0":
+            _start_crawl(["0"], "All Visible {}".format(type_lbl))
+        else:
+            _start_crawl([str(category_id)], category_name)
+
+    session.openWithCallback(
+        _on_scope_choice,
+        ChoiceBox,
+        title="Download Ratings & Genres ({} Categories)".format(type_lbl),
+        list=choices,
+    )
+
+
+def open_genre_filter_workflow(
+    session,
+    items,
+    media_type,
+    category_name,
+    active_genres,
+    active_mode,
+    on_result,
+    fallback_genres_map=None,
+):
+    from Screens.ChoiceBox import ChoiceBox
+    from ..screens.genre_filter import GenreFilterScreen
+    from ..screens.ratings_downloader import RatingsDownloaderScreen
+
+    mgr = RatingsManager.get_instance()
+
+    def _open_picker():
+        session.openWithCallback(
+            on_result,
+            GenreFilterScreen,
+            items,
+            media_type=media_type,
+            category_name=category_name,
+            active_genres=active_genres,
+            match_mode=active_mode,
+            fallback_genres_map=fallback_genres_map,
+        )
+
+    missing = mgr.get_missing_genre_items(items)
+    if not missing:
+        _open_picker()
+        return
+
+    choices = [
+        ("Download {} missing Ratings+Genres (Foreground) -> Filter".format(len(missing)), "fg"),
+        ("Download {} missing in Background (HUD) -> Filter now".format(len(missing)), "bg"),
+        ("Open Genre Filter with cached data only ({}/{} ready)".format(len(items) - len(missing), len(items)), "cached"),
+        ("Cancel", "cancel"),
+    ]
+
+    def _on_choice(ans):
+        if not ans or ans[1] == "cancel":
+            return
+        act = ans[1]
+        if act == "cached":
+            _open_picker()
+        elif act == "bg":
+            mgr.start_batch_job(items, media_type, category_name=category_name, force_refetch=False, require_genres=True)
+            mgr.start_background_hud(session)
+            _open_picker()
+        elif act == "fg":
+            session.openWithCallback(
+                lambda *a: _open_picker(),
+                RatingsDownloaderScreen,
+                items,
+                media_type=media_type,
+                category_name=category_name,
+                force_refetch=False,
+                require_genres=True,
+            )
+
+    session.openWithCallback(
+        _on_choice,
+        ChoiceBox,
+        title="Genre Metadata Needed ({}/{} missing) - 0 IPTV conn".format(len(missing), len(items)),
+        list=choices,
+    )

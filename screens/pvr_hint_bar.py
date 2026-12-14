@@ -5,22 +5,62 @@ from enigma import eTimer
 
 
 class PVRHintBar(Screen):
-    # Note: In Enigma2 ARGB hex, 00 = opaque, ff = transparent
+    # Positioned cleanly at x=855..1870, y=986..1012:
+    # - Right of vod_cover poster (x<=845) and pagination
+    # - Below Director / Country values (y<=985)
+    # - Directly above bottom color buttons (y>=1015)
+    # Note: In Enigma2 ARGB hex, 00 = opaque, ff = transparent.
     skin = """
-    <screen name="XStreamityPVR_HintBar" position="560,12" size="930,44" backgroundColor="#100b1324" flags="wfNoBorder" zPosition="10">
-        <eLabel position="0,0" size="930,2" backgroundColor="#2ea043" zPosition="1" />
-        <eLabel position="0,42" size="930,2" backgroundColor="#2ea043" zPosition="1" />
-        <widget name="hint_text" position="12,4" size="906,36" font="Regular;21" foregroundColor="#f0f6fc" backgroundColor="#100b1324" halign="center" valign="center" transparent="1" zPosition="2" />
+    <screen name="XStreamityPVR_HintBar" position="855,986" size="1015,26" backgroundColor="#100b1324" flags="wfNoBorder" zPosition="10">
+        <widget name="bar_top_ok" position="0,0" size="1015,2" backgroundColor="#002ea043" zPosition="1" />
+        <widget name="bar_bot_ok" position="0,24" size="1015,2" backgroundColor="#002ea043" zPosition="1" />
+        <widget name="bar_top_flt" position="0,0" size="1015,2" backgroundColor="#00d29922" zPosition="1" />
+        <widget name="bar_bot_flt" position="0,24" size="1015,2" backgroundColor="#00d29922" zPosition="1" />
+        <widget name="hint_text" position="10,2" size="995,22" font="Regular;18" foregroundColor="#f0f6fc" backgroundColor="#100b1324" halign="center" valign="center" transparent="1" zPosition="2" />
+        <widget name="hint_text_flt" position="10,2" size="995,22" font="Regular;18" foregroundColor="#ffd33d" backgroundColor="#100b1324" halign="center" valign="center" transparent="1" zPosition="2" />
     </screen>
     """
 
     def __init__(self, session):
         Screen.__init__(self, session)
+        self["bar_top_ok"] = Label("")
+        self["bar_bot_ok"] = Label("")
+        self["bar_top_flt"] = Label("")
+        self["bar_bot_flt"] = Label("")
         self["hint_text"] = Label("")
+        self["hint_text_flt"] = Label("")
+        self._is_filter = False
+        self.onLayoutFinish.append(self._onReady)
+
+    def _onReady(self):
+        self._applyStyle()
+
+    def _applyStyle(self):
+        try:
+            if self._is_filter:
+                self["bar_top_ok"].hide()
+                self["bar_bot_ok"].hide()
+                self["hint_text"].hide()
+                self["bar_top_flt"].show()
+                self["bar_bot_flt"].show()
+                self["hint_text_flt"].show()
+            else:
+                self["bar_top_flt"].hide()
+                self["bar_bot_flt"].hide()
+                self["hint_text_flt"].hide()
+                self["bar_top_ok"].show()
+                self["bar_bot_ok"].show()
+                self["hint_text"].show()
+        except Exception:
+            pass
 
     def setHint(self, text):
+        txt = str(text or "")
+        self._is_filter = txt.startswith("FILTER ACTIVE:")
         try:
-            self["hint_text"].setText(str(text or ""))
+            self["hint_text"].setText(txt)
+            self["hint_text_flt"].setText(txt)
+            self._applyStyle()
         except Exception:
             pass
 

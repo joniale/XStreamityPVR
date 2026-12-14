@@ -1,7 +1,13 @@
 # -*- coding: utf-8 -*-
+import re
+import threading
+
+import requests
 from Components.ActionMap import ActionMap
 from Components.Label import Label
+from Components.MenuList import MenuList
 from Components.ProgressBar import ProgressBar
+from Screens.MessageBox import MessageBox
 from Screens.Screen import Screen
 from enigma import eTimer
 
@@ -20,12 +26,12 @@ def _fmt_eta(sec):
 
 
 class RatingsHUDOverlay(Screen):
-    # Enigma2 ARGB hex: 00 = opaque, ff = transparent
+    # Placed cleanly between main_title (<=1120) and RecIndicatorOverlay (1510..1880)
     skin = """
-    <screen name="XStreamityPVR_RatingsHUD" position="1180,12" size="410,46" backgroundColor="#000d1117" flags="wfNoBorder" zPosition="25">
-        <eLabel position="0,0" size="410,2" backgroundColor="#1f6feb" zPosition="1" />
-        <eLabel position="0,44" size="410,2" backgroundColor="#1f6feb" zPosition="1" />
-        <widget name="hud_text" position="8,4" size="394,38" font="Regular;21" foregroundColor="#58a6ff" backgroundColor="#000d1117" halign="center" valign="center" transparent="1" zPosition="2" />
+    <screen name="XStreamityPVR_RatingsHUD" position="1130,12" size="370,46" backgroundColor="#000d1117" flags="wfNoBorder" zPosition="25">
+        <eLabel position="0,0" size="370,2" backgroundColor="#1f6feb" zPosition="1" />
+        <eLabel position="0,44" size="370,2" backgroundColor="#1f6feb" zPosition="1" />
+        <widget name="hud_text" position="8,4" size="354,38" font="Regular;20" foregroundColor="#58a6ff" backgroundColor="#000d1117" halign="center" valign="center" transparent="1" zPosition="2" />
     </screen>
     """
 
@@ -65,18 +71,19 @@ class RatingsDownloaderScreen(Screen):
     </screen>
     """
 
-    def __init__(self, session, items, media_type="movie", category_name="", force_refetch=False):
+    def __init__(self, session, items, media_type="movie", category_name="", force_refetch=False, require_genres=False):
         Screen.__init__(self, session)
         self.session = session
         self.media_items = list(items or [])
         self.media_type = media_type
         self.category_name = str(category_name or "Category").strip()
         self.force_refetch = bool(force_refetch)
+        self.require_genres = bool(require_genres)
         self.mgr = RatingsManager.get_instance()
         self._closing = False
         self._minimized = False
 
-        self["header"] = Label("Downloading Multi-Source Ratings & Descriptions")
+        self["header"] = Label("Downloading Multi-Source Ratings, Genres & Descriptions")
         self["category_label"] = Label(
             "{}  |  {} items  (0 IPTV connections used)".format(self.category_name, len(self.media_items))
         )
@@ -84,7 +91,7 @@ class RatingsDownloaderScreen(Screen):
         self["progress"] = ProgressBar()
         self["progress"].setValue(0)
         self["current_label"] = Label("Initializing USB cache & sources...")
-        self["latest_label"] = Label("Sources: TMDB + IMDb + Rotten Tomatoes + FilmAffinity")
+        self["latest_label"] = Label("Sources: TMDB (Genres + Score) + IMDb + Rotten Tomatoes + FilmAffinity")
         self["sources_label"] = Label("ETA: --:--")
         self["bg_hint"] = Label("Press BLUE to minimize to background HUD and continue watching TV / navigating")
 
@@ -106,7 +113,7 @@ class RatingsDownloaderScreen(Screen):
         self.onLayoutFinish.append(self._onReady)
 
     def _onReady(self):
-        self.setTitle("Downloading Ratings")
+        self.setTitle("Downloading Ratings & Genres")
         job = self.mgr.active_job
         if job is None or not job.is_active() or job.items != self.media_items:
             job = self.mgr.start_batch_job(
@@ -114,6 +121,7 @@ class RatingsDownloaderScreen(Screen):
                 self.media_type,
                 category_name=self.category_name,
                 force_refetch=self.force_refetch,
+                require_genres=self.require_genres,
             )
         self._poll_timer.start(350, False)
 
@@ -189,3 +197,313 @@ class RatingsDownloaderScreen(Screen):
         if not self._closing:
             self._closing = True
             self.close(payload)
+
+
+class RatingsCategorySelectScreen(Screen):
+    skin = """
+    <screen name="XStreamityPVR_RatingsCategorySelect" position="0,0" size="1920,1080" backgroundColor="#000d1117" flags="wfNoBorder">
+        <eLabel position="70,50" size="1780,980" backgroundColor="#00161b22" zPosition="0" />
+        <eLabel position="70,50" size="1780,6" backgroundColor="#1f6feb" zPosition="1" />
+
+        <widget name="title" position="110,75" size="1150,60" font="Regular;40" foregroundColor="#f0f6fc" backgroundColor="#00161b22" transparent="1" zPosition="2" />
+        <widget name="counter" position="1270,75" size="540,60" font="Regular;30" foregroundColor="#3fb950" backgroundColor="#00161b22" halign="right" valign="center" transparent="1" zPosition="2" />
+
+        <widget name="subtitle" position="110,145" size="1700,45" font="Regular;26" foregroundColor="#8b949e" backgroundColor="#00161b22" transparent="1" zPosition="2" />
+        <eLabel position="110,200" size="1700,2" backgroundColor="#0030363d" zPosition="2" />
+
+        <widget name="cat_list" position="110,220" size="1700,665" font="Regular;28" itemHeight="48" foregroundColor="#e6edf3" backgroundColor="#00161b22" zPosition="2" />
+
+        <eLabel position="110,905" size="1700,2" backgroundColor="#0030363d" zPosition="2" />
+        <widget name="key_red" position="110,930" size="340,55" font="Regular;28" foregroundColor="#ff7b72" backgroundColor="#00161b22" valign="center" transparent="1" zPosition="2" />
+        <widget name="key_green" position="470,930" size="440,55" font="Regular;28" foregroundColor="#3fb950" backgroundColor="#00161b22" valign="center" transparent="1" zPosition="2" />
+        <widget name="key_yellow" position="930,930" size="440,55" font="Regular;28" foregroundColor="#d29922" backgroundColor="#00161b22" valign="center" transparent="1" zPosition="2" />
+        <widget name="key_blue" position="1390,930" size="420,55" font="Regular;28" foregroundColor="#58a6ff" backgroundColor="#00161b22" halign="right" valign="center" transparent="1" zPosition="2" />
+    </screen>
+    """
+
+    def __init__(self, session, categories, media_type="movie"):
+        Screen.__init__(self, session)
+        self.session = session
+        self.categories = list(categories or [])
+        self.media_type = media_type
+        self.selected = set()
+
+        lbl = "VOD Categories" if media_type == "movie" else "Series Categories"
+        self["title"] = Label("Select {} for Ratings Crawl".format(lbl))
+        self["counter"] = Label("0 selected")
+        self["subtitle"] = Label("Press OK to mark/unmark folders, then GREEN to scan & download ratings + genres")
+        self["cat_list"] = MenuList([])
+
+        self["key_red"] = Label("Cancel")
+        self["key_green"] = Label("Scan Selected Folders")
+        self["key_yellow"] = Label("Select / Clear All")
+        self["key_blue"] = Label("Invert Selection")
+
+        self["actions"] = ActionMap(
+            ["OkCancelActions", "ColorActions", "DirectionActions", "ChannelSelectBaseActions"],
+            {
+                "cancel": self.cancel,
+                "red": self.cancel,
+                "ok": self.toggleCurrent,
+                "yellow": self.toggleAll,
+                "blue": self.invertSelection,
+                "green": self.confirmSelection,
+                "up": lambda: self._move("moveUp"),
+                "down": lambda: self._move("moveDown"),
+                "left": lambda: self._move("pageUp"),
+                "right": lambda: self._move("pageDown"),
+                "channelUp": lambda: self._move("pageUp"),
+                "channelDown": lambda: self._move("pageDown"),
+            },
+            -2,
+        )
+
+        self.onLayoutFinish.append(self._onReady)
+
+    def _onReady(self):
+        self.setTitle("Select Categories")
+        self.refreshList()
+
+    def _move(self, direction):
+        ml = self["cat_list"]
+        if ml and ml.instance:
+            ml.instance.moveSelection(getattr(ml.instance, direction))
+
+    def refreshList(self):
+        cur = self["cat_list"].getSelectedIndex()
+        rows = []
+        for idx, (cid, cname) in enumerate(self.categories):
+            mark = "[X]" if idx in self.selected else "[ ]"
+            rows.append(("{} {}".format(mark, cname), idx))
+        self["cat_list"].setList(rows)
+        if rows and 0 <= cur < len(rows):
+            self["cat_list"].moveToIndex(cur)
+        self["counter"].setText("{} / {} selected".format(len(self.selected), len(self.categories)))
+
+    def toggleCurrent(self):
+        sel = self["cat_list"].getCurrent()
+        if not sel:
+            return
+        idx = sel[1]
+        if idx in self.selected:
+            self.selected.remove(idx)
+        else:
+            self.selected.add(idx)
+        self.refreshList()
+        if idx + 1 < len(self.categories):
+            self["cat_list"].moveToIndex(idx + 1)
+
+    def toggleAll(self):
+        if len(self.selected) == len(self.categories):
+            self.selected.clear()
+        else:
+            self.selected = set(range(len(self.categories)))
+        self.refreshList()
+
+    def invertSelection(self):
+        self.selected = set(range(len(self.categories))) - self.selected
+        self.refreshList()
+
+    def confirmSelection(self):
+        if not self.selected:
+            self.session.open(MessageBox, "No folders selected.", MessageBox.TYPE_INFO, timeout=4)
+            return
+        chosen = [self.categories[i] for i in sorted(self.selected)]
+        self.close(chosen)
+
+    def cancel(self):
+        self.close(None)
+
+
+class RatingsCrawlerScreen(Screen):
+    skin = """
+    <screen name="XStreamityPVR_RatingsCrawler" position="410,360" size="1100,320" backgroundColor="#000d1117" flags="wfNoBorder" zPosition="22">
+        <eLabel position="0,0" size="1100,6" backgroundColor="#1f6feb" zPosition="1" />
+        <eLabel position="0,314" size="1100,6" backgroundColor="#1f6feb" zPosition="1" />
+
+        <widget name="header" position="40,30" size="1020,52" font="Regular;34" foregroundColor="#f0f6fc" backgroundColor="#000d1117" halign="center" valign="center" transparent="1" zPosition="2" />
+        <widget name="scope_label" position="40,95" size="1020,45" font="Regular;26" foregroundColor="#58a6ff" backgroundColor="#000d1117" halign="center" valign="center" transparent="1" zPosition="2" />
+        <widget name="status_label" position="40,160" size="1020,60" font="Regular;25" foregroundColor="#e6edf3" backgroundColor="#000d1117" halign="center" valign="center" transparent="1" zPosition="2" />
+        <widget name="key_red" position="40,245" size="1020,45" font="Regular;24" foregroundColor="#ff7b72" backgroundColor="#000d1117" halign="center" valign="center" transparent="1" zPosition="2" />
+    </screen>
+    """
+
+    def __init__(self, session, playlist, media_type, scope_name, category_ids):
+        Screen.__init__(self, session)
+        self.session = session
+        self.playlist = playlist or {}
+        self.media_type = media_type
+        self.scope_name = str(scope_name or "Catalog")
+        self.category_ids = [str(c) for c in (category_ids or ["0"])]
+
+        self._cancel_event = threading.Event()
+        self._state = {"done": False, "status": "Connecting to IPTV server...", "items": [], "error": None}
+        self._lock = threading.Lock()
+        self._closing = False
+
+        self["header"] = Label("Scanning Folders & Sub-Categories...")
+        self["scope_label"] = Label(self.scope_name)
+        self["status_label"] = Label("Connecting to IPTV server (0 extra playback connections)...")
+        self["key_red"] = Label("Press EXIT / RED to cancel")
+
+        self["actions"] = ActionMap(
+            ["OkCancelActions", "ColorActions"],
+            {
+                "cancel": self.cancelScan,
+                "red": self.cancelScan,
+            },
+            -2,
+        )
+
+        self._poll_timer = eTimer()
+        self._poll_timer.callback.append(self._poll)
+        self.onLayoutFinish.append(self._onReady)
+        self.onClose.append(self._cleanup)
+
+    def _cleanup(self):
+        try:
+            self._poll_timer.stop()
+        except Exception:
+            pass
+
+    def _onReady(self):
+        self.setTitle("Scanning Categories")
+        t = threading.Thread(target=self._worker, daemon=True)
+        t.start()
+        self._poll_timer.start(200, False)
+
+    def _set_status(self, txt):
+        with self._lock:
+            self._state["status"] = txt
+
+    def _worker(self):
+        try:
+            pi = self.playlist.get("playlist_info", {}) or {}
+            player_api = str(pi.get("player_api", "")).strip()
+            player_info = self.playlist.get("player_info", {}) or {}
+
+            hidden_cats = set(str(x) for x in (player_info.get("vodhidden" if self.media_type == "movie" else "serieshidden", []) or []))
+            hidden_streams = set(str(x) for x in (player_info.get("vodstreamshidden" if self.media_type == "movie" else "seriestitleshidden", []) or []))
+
+            raw_rows = []
+            if len(self.category_ids) == 1 and self.category_ids[0] == "-1":
+                self._set_status("Reading Favourites list...")
+                fav_key = "vodfavourites" if self.media_type == "movie" else "seriesfavourites"
+                raw_rows = list(player_info.get(fav_key, []) or [])
+            elif len(self.category_ids) == 1 and self.category_ids[0] == "-2" and self.media_type == "movie":
+                self._set_status("Reading Recently Watched list...")
+                raw_rows = list(player_info.get("vodrecents", []) or [])
+            else:
+                if not player_api:
+                    raise ValueError("Missing player_api URL in active playlist.")
+                from ..plugin import hdr
+
+                action = "get_vod_streams" if self.media_type == "movie" else "get_series"
+                use_all_endpoint = ("0" in self.category_ids) or (len(self.category_ids) > 4)
+
+                if use_all_endpoint:
+                    self._set_status("Downloading catalog index from server...")
+                    url = "{}&action={}".format(player_api, action)
+                    r = requests.get(url, headers=hdr, timeout=(12, 45), verify=False)
+                    r.raise_for_status()
+                    data = r.json() or []
+                    r.close()
+                    if "0" in self.category_ids:
+                        raw_rows = [
+                            ch for ch in data
+                            if isinstance(ch, dict) and str(ch.get("category_id", "")) not in hidden_cats
+                        ]
+                    else:
+                        target_set = set(self.category_ids)
+                        raw_rows = [
+                            ch for ch in data
+                            if isinstance(ch, dict) and str(ch.get("category_id", "")) in target_set
+                        ]
+                else:
+                    total_cats = len(self.category_ids)
+                    for idx, cid in enumerate(self.category_ids, start=1):
+                        if self._cancel_event.is_set():
+                            return
+                        self._set_status("Fetching category {} of {}...".format(idx, total_cats))
+                        url = "{}&action={}&category_id={}".format(player_api, action, cid)
+                        r = requests.get(url, headers=hdr, timeout=(10, 30), verify=False)
+                        r.raise_for_status()
+                        part = r.json() or []
+                        r.close()
+                        if isinstance(part, list):
+                            raw_rows.extend(part)
+
+            if self._cancel_event.is_set():
+                return
+
+            self._set_status("Indexing {} items...".format(len(raw_rows)))
+            items = []
+            seen_uids = set()
+            id_field = "stream_id" if self.media_type == "movie" else "series_id"
+            uid_prefix = "vod:" if self.media_type == "movie" else "series:"
+
+            for ch in raw_rows:
+                if not isinstance(ch, dict):
+                    continue
+                sid = str(ch.get(id_field, "")).strip()
+                name = str(ch.get("name", "")).strip()
+                if not sid or not name or name == "None" or sid in hidden_streams:
+                    continue
+                if "stream_type" in ch and ch["stream_type"] and ch["stream_type"] not in ("movie", "series"):
+                    continue
+                uid = uid_prefix + sid
+                if uid in seen_uids:
+                    continue
+                seen_uids.add(uid)
+
+                yr = str(ch.get("year", "")).strip()
+                if not yr and self.media_type == "tv":
+                    rd = str(ch.get("releaseDate") or ch.get("release_date") or "")
+                    if len(rd) >= 4 and rd[:4].isdigit():
+                        yr = rd[:4]
+                if not yr:
+                    m = re.findall(r"\b(19\d{2}|20\d{2})\b", name)
+                    if m:
+                        yr = m[-1]
+
+                items.append({
+                    "uid": uid,
+                    "title": name,
+                    "year": yr,
+                    "tmdb_id": str(ch.get("tmdb", "") or "").strip(),
+                })
+
+            with self._lock:
+                self._state["items"] = items
+                self._state["done"] = True
+
+        except Exception as e:
+            with self._lock:
+                self._state["error"] = str(e)
+                self._state["done"] = True
+
+    def _poll(self):
+        if self._closing:
+            return
+        with self._lock:
+            done = self._state["done"]
+            status = self._state["status"]
+            items = self._state["items"]
+            error = self._state["error"]
+
+        self["status_label"].setText(status)
+        if done:
+            self._cleanup()
+            if not self._closing:
+                self._closing = True
+                if self._cancel_event.is_set():
+                    self.close(None)
+                else:
+                    self.close({"items": items, "scope_name": self.scope_name, "error": error})
+
+    def cancelScan(self):
+        self._cancel_event.set()
+        self._cleanup()
+        if not self._closing:
+            self._closing = True
+            self.close(None)
