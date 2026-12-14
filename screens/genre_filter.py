@@ -44,6 +44,7 @@ class GenreFilterScreen(Screen):
         active_genres=None,
         match_mode="any",
         fallback_genres_map=None,
+        require_selection=False,
     ):
         Screen.__init__(self, session)
         self.session = session
@@ -53,6 +54,7 @@ class GenreFilterScreen(Screen):
         self.selected_keys = set(active_genres or [])
         self.match_mode = "all" if match_mode == "all" else "any"
         self.fallback_genres_map = fallback_genres_map or {}
+        self.require_selection = bool(require_selection)
         self.mgr = RatingsManager.get_instance()
         self.genres = get_genres_for_media_type(self.media_type)
         self._counts = {}
@@ -63,8 +65,8 @@ class GenreFilterScreen(Screen):
         self["genre_list"] = MenuList([])
 
         self["key_red"] = Label("Cancel")
-        self["key_green"] = Label("Apply Filter")
-        self["key_yellow"] = Label("Clear Filter (Show All)")
+        self["key_green"] = Label("Show Filtered List" if self.require_selection else "Apply Filter")
+        self["key_yellow"] = Label("Clear Checks" if self.require_selection else "Clear Filter (Show All)")
         self["key_blue"] = Label("Match: ANY (OR)")
 
         self["actions"] = ActionMap(
@@ -145,7 +147,7 @@ class GenreFilterScreen(Screen):
         if not missing:
             self.session.open(
                 MessageBox,
-                "All {} titles in this category already have Genres & Ratings cached!".format(len(self.media_items)),
+                "All {} titles in this selection already have Genres & Ratings cached!".format(len(self.media_items)),
                 MessageBox.TYPE_INFO,
                 timeout=4,
             )
@@ -158,16 +160,29 @@ class GenreFilterScreen(Screen):
             category_name=self.category_name,
             force_refetch=False,
             require_genres=True,
+            include_scrapers=False,
         )
 
     def _onDownloadFinished(self, res=None):
         self.refreshList()
 
     def clearFilter(self):
+        if self.require_selection:
+            self.selected_keys.clear()
+            self.refreshList()
+            return
         self.close({"applied": True, "genres": [], "mode": self.match_mode})
 
     def applyFilter(self):
         if not self.selected_keys:
+            if self.require_selection:
+                self.session.open(
+                    MessageBox,
+                    "Select at least one genre with OK first, or press RED to cancel.",
+                    MessageBox.TYPE_INFO,
+                    timeout=4,
+                )
+                return
             self.clearFilter()
             return
         ordered = [g["key"] for g in self.genres if g["key"] in self.selected_keys]

@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote, quote_plus
 
 import requests
+from requests.adapters import HTTPAdapter
 
 try:
     import urllib3
@@ -395,52 +396,121 @@ def get_current_xstreamity_language_code():
     return "en"
 
 
-class _HostThrottler:
-    """Rate limiter and circuit breaker per scraped host to prevent 403/429 bans."""
+class _AdaptiveHostController:
+    """
+    Adaptive parallel batching + 1-by-1 automatic fallback for scraped HTML hosts.
+    - Starts in fast parallel batch mode (e.g., 3-4 concurrent slots).
+    - On HTTP 403/429 block, immediately drops to 1-by-1 serial mode with cooldown backoff
+      and lets the caller retry that request once in 1-by-1 mode.
+    """
 
-    def __init__(self, min_interval_sec=0.30, max_consecutive_blocks=4):
+    def __init__(self, name, initial_concurrency=4, fast_interval=0.08, serial_interval=1.2, cooldown_sec=3.0, max_serial_blocks=4):
+        self.name = name
         self._lock = threading.Lock()
-        self._min_interval = float(min_interval_sec)
+        self._cond = threading.Condition(self._lock)
+        self._max_conc = int(initial_concurrency)
+        self._cur_conc = int(initial_concurrency)
+        self._active_slots = 0
+        self._fast_interval = float(fast_interval)
+        self._serial_interval = float(serial_interval)
+        self._cooldown_sec = float(cooldown_sec)
         self._last_ts = 0.0
-        self._consec_blocks = 0
-        self._max_blocks = int(max_consecutive_blocks)
+        self._cooldown_until = 0.0
+        self.serial_mode = False
+        self._serial_blocks = 0
+        self._max_serial_blocks = int(max_serial_blocks)
         self.blocked = False
 
     def reset_breaker(self):
-        with self._lock:
-            self._consec_blocks = 0
+        with self._cond:
+            self._cur_conc = self._max_conc
+            self._active_slots = 0
+            self._last_ts = 0.0
+            self._cooldown_until = 0.0
+            self.serial_mode = False
+            self._serial_blocks = 0
             self.blocked = False
+            self._cond.notify_all()
 
-    def wait_slot(self):
+    def get_mode_label(self):
         with self._lock:
             if self.blocked:
-                return False
-            now = time.monotonic()
-            wait = self._min_interval - (now - self._last_ts)
-            if wait > 0:
-                time.sleep(wait)
-            self._last_ts = time.monotonic()
+                return "BLOCKED"
+            if self.serial_mode:
+                return "1-by-1"
+            return "Parallel"
+
+    def acquire_slot(self, cancel_event=None):
+        while True:
+            wait_time = 0.0
+            with self._cond:
+                if self.blocked or (cancel_event and cancel_event.is_set()):
+                    return False
+                while self._active_slots >= self._cur_conc:
+                    if self.blocked or (cancel_event and cancel_event.is_set()):
+                        return False
+                    self._cond.wait(timeout=0.25)
+                if self.blocked or (cancel_event and cancel_event.is_set()):
+                    return False
+                interval = self._serial_interval if self.serial_mode else self._fast_interval
+                now = time.monotonic()
+                target = max(self._cooldown_until, self._last_ts + interval)
+                if target > now:
+                    wait_time = target - now
+                    self._last_ts = target
+                else:
+                    self._last_ts = now
+                self._active_slots += 1
+            if wait_time > 0.0:
+                if cancel_event:
+                    if cancel_event.wait(wait_time):
+                        self.release_slot()
+                        return False
+                else:
+                    time.sleep(wait_time)
             return True
 
+    def release_slot(self):
+        with self._cond:
+            self._active_slots = max(0, self._active_slots - 1)
+            self._cond.notify_all()
+
     def report_ok(self):
-        with self._lock:
-            self._consec_blocks = 0
+        with self._cond:
+            self._serial_blocks = 0
 
     def report_block(self):
-        with self._lock:
-            self._consec_blocks += 1
-            if self._consec_blocks >= self._max_blocks:
+        with self._cond:
+            if not self.serial_mode:
+                self.serial_mode = True
+                self._cur_conc = 1
+                self._serial_blocks = 0
+                self._cooldown_until = max(self._cooldown_until, time.monotonic() + self._cooldown_sec)
+                self._cond.notify_all()
+                print("[XStreamityPVR][{}] Rate limit hit -> dropping to 1-by-1 mode ({:.1f}s cooldown)".format(
+                    self.name, self._cooldown_sec
+                ))
+                return "retry_serial"
+            self._serial_blocks += 1
+            if self._serial_blocks >= self._max_serial_blocks:
                 self.blocked = True
+                self._cond.notify_all()
+                print("[XStreamityPVR][{}] Still blocked in 1-by-1 mode -> pausing host".format(self.name))
+                return "aborted"
+            self._cooldown_until = max(self._cooldown_until, time.monotonic() + (self._cooldown_sec * 1.5))
+            return "retry_serial"
 
 
 class RatingsBatchJob:
-    def __init__(self, manager, items, media_type, category_name="", force_refetch=False, require_genres=False):
+    def __init__(self, manager, items, media_type, category_name="", force_refetch=False, require_genres=False, include_scrapers=True):
         self.manager = manager
         self.items = list(items or [])
         self.media_type = media_type  # "movie" or "tv"
         self.category_name = str(category_name or "").strip()
         self.force_refetch = bool(force_refetch)
         self.require_genres = bool(require_genres)
+        self.include_scrapers = bool(include_scrapers)
+        self.workers = max(1, min(24, int(get_setting("ratings_workers", 20) or 20)))
         self.total = len(self.items)
         self.done = 0
         self.cached_hits = 0
@@ -462,6 +532,8 @@ class RatingsBatchJob:
     def cancel(self):
         self.cancelled = True
         self.cancel_event.set()
+        self.manager._rt_ctrl.reset_breaker()
+        self.manager._fa_ctrl.reset_breaker()
         self.manager.flush_cache(force=True)
 
     def is_active(self):
@@ -490,15 +562,17 @@ class RatingsBatchJob:
                 "cancelled": self.cancelled,
                 "category_name": self.category_name,
                 "media_type": self.media_type,
+                "include_scrapers": self.include_scrapers,
+                "workers": self.workers,
                 "eta_sec": eta,
-                "rt_blocked": self.manager._rt_throttle.blocked,
-                "fa_blocked": self.manager._fa_throttle.blocked,
+                "rt_mode": "Skipped" if not self.include_scrapers else self.manager._rt_ctrl.get_mode_label(),
+                "fa_mode": "Skipped" if not self.include_scrapers else self.manager._fa_ctrl.get_mode_label(),
             }
 
     def _run(self):
         try:
-            self.manager._rt_throttle.reset_breaker()
-            self.manager._fa_throttle.reset_breaker()
+            self.manager._rt_ctrl.reset_breaker()
+            self.manager._fa_ctrl.reset_breaker()
 
             uids = [it["uid"] for it in self.items]
             existing = self.manager.get_records_for_uids(uids) if not self.force_refetch else {}
@@ -509,12 +583,20 @@ class RatingsBatchJob:
                 sufficient = self.manager.is_record_sufficient(rec)
                 if sufficient and self.require_genres and not self.manager.is_record_genres_sufficient(rec):
                     sufficient = False
+                if sufficient and self.include_scrapers and rec.get("fast_only"):
+                    sufficient = False
                 if sufficient and not self.force_refetch:
                     with self._lock:
                         self.done += 1
                         self.cached_hits += 1
                 else:
-                    to_fetch.append((it, bool(rec and not self.force_refetch)))
+                    only_genres = bool(
+                        rec
+                        and not self.force_refetch
+                        and not self.include_scrapers
+                        and not self.manager.is_record_genres_sufficient(rec)
+                    )
+                    to_fetch.append((it, only_genres))
 
             if to_fetch and not self.cancel_event.is_set():
                 def _worker(pair):
@@ -530,6 +612,7 @@ class RatingsBatchJob:
                             cancel_event=self.cancel_event,
                             force=self.force_refetch,
                             update_genres_only=only_genres,
+                            include_scrapers=self.include_scrapers,
                         )
                         if self.cancel_event.is_set():
                             return
@@ -547,7 +630,7 @@ class RatingsBatchJob:
                             self.done += 1
                             self.errors += 1
 
-                with ThreadPoolExecutor(max_workers=4) as pool:
+                with ThreadPoolExecutor(max_workers=self.workers) as pool:
                     futures = [pool.submit(_worker, pair) for pair in to_fetch]
                     for fut in futures:
                         if self.cancel_event.is_set():
@@ -575,17 +658,36 @@ class RatingsManager:
 
     def __init__(self):
         self._db_lock = threading.RLock()
+        self._io_lock = threading.Lock()
+        self._tmdb_429_lock = threading.Lock()
+        self._tmdb_cooldown_until = 0.0
+        self._thread_local = threading.local()
         self._tmdb_key = _decode_tmdb_key()
-        self._rt_throttle = _HostThrottler(min_interval_sec=0.28, max_consecutive_blocks=4)
-        self._fa_throttle = _HostThrottler(min_interval_sec=0.40, max_consecutive_blocks=4)
+        self._rt_ctrl = _AdaptiveHostController(
+            "RT", initial_concurrency=4, fast_interval=0.08, serial_interval=1.2, cooldown_sec=3.0, max_serial_blocks=4
+        )
+        self._fa_ctrl = _AdaptiveHostController(
+            "FilmAffinity", initial_concurrency=3, fast_interval=0.12, serial_interval=1.5, cooldown_sec=4.0, max_serial_blocks=4
+        )
         self._cache_path = self._resolve_cache_path()
         self._records = {}
         self._links = {}
         self._dirty_count = 0
+        self._last_flush_ts = time.monotonic()
         self.active_job = None
         self._hud_overlay = None
         self._hud_timer = None
         self._load_cache()
+
+    def _get_http_session(self):
+        sess = getattr(self._thread_local, "http_session", None)
+        if sess is None:
+            sess = requests.Session()
+            adapter = HTTPAdapter(pool_connections=8, pool_maxsize=8)
+            sess.mount("http://", adapter)
+            sess.mount("https://", adapter)
+            self._thread_local.http_session = sess
+        return sess
 
     def _resolve_cache_path(self):
         if os.path.isdir("/media/usb"):
@@ -638,16 +740,17 @@ class RatingsManager:
     def clear_cache(self):
         if self.active_job and self.active_job.is_active():
             self.cancel_active_job()
-        with self._db_lock:
-            self._records.clear()
-            self._links.clear()
-            self._dirty_count = 0
-            for p in (self._cache_path, self._cache_path + ".tmp"):
-                if os.path.isfile(p):
-                    try:
-                        os.remove(p)
-                    except Exception as e:
-                        print("[XStreamityPVR][Ratings] Clear cache error:", e)
+        with self._io_lock:
+            with self._db_lock:
+                self._records.clear()
+                self._links.clear()
+                self._dirty_count = 0
+                for p in (self._cache_path, self._cache_path + ".tmp"):
+                    if os.path.isfile(p):
+                        try:
+                            os.remove(p)
+                        except Exception as e:
+                            print("[XStreamityPVR][Ratings] Clear cache error:", e)
 
     def flush_cache(self, force=False):
         with self._db_lock:
@@ -655,17 +758,22 @@ class RatingsManager:
                 return
             if self._dirty_count <= 0 and os.path.isfile(self._cache_path):
                 return
+            snap_records = dict(self._records)
+            snap_links = dict(self._links)
+            self._dirty_count = 0
+            self._last_flush_ts = time.monotonic()
+
+        with self._io_lock:
             try:
                 os.makedirs(os.path.dirname(self._cache_path), exist_ok=True)
                 tmp_path = self._cache_path + ".tmp"
                 payload = {
-                    "records": self._records,
-                    "links": self._links,
+                    "records": snap_records,
+                    "links": snap_links,
                 }
                 with open(tmp_path, "w", encoding="utf-8") as f:
                     json.dump(payload, f, ensure_ascii=False)
                 os.replace(tmp_path, self._cache_path)
-                self._dirty_count = 0
             except Exception as e:
                 print("[XStreamityPVR][Ratings] Cache save error:", e)
 
@@ -711,7 +819,7 @@ class RatingsManager:
             if not (self.is_record_sufficient(cached.get(it["uid"])) and self.is_record_genres_sufficient(cached.get(it["uid"])))
         ]
 
-    def start_batch_job(self, items, media_type, category_name="", force_refetch=False, require_genres=False):
+    def start_batch_job(self, items, media_type, category_name="", force_refetch=False, require_genres=False, include_scrapers=True):
         if self.active_job and self.active_job.is_active():
             self.active_job.cancel()
         job = RatingsBatchJob(
@@ -721,6 +829,7 @@ class RatingsManager:
             category_name=category_name,
             force_refetch=force_refetch,
             require_genres=require_genres,
+            include_scrapers=include_scrapers,
         )
         self.active_job = job
         job.start()
@@ -796,7 +905,7 @@ class RatingsManager:
 
             snap = job.get_snapshot()
             pct = int((snap["done"] * 100.0) / float(max(1, snap["total"])))
-            hud_text = "★ Ratings: {}/{} ({}%) [Key 2]".format(snap["done"], snap["total"], pct)
+            hud_text = "★ Ratings: {}/{} ({}%) [2: Open]".format(snap["done"], snap["total"], pct)
             self.show_hud(session, hud_text)
 
         try:
@@ -905,7 +1014,7 @@ class RatingsManager:
             "Accept-Language": al,
         }
 
-    def fetch_and_cache_item(self, item, media_type, cancel_event=None, force=False, update_genres_only=False):
+    def fetch_and_cache_item(self, item, media_type, cancel_event=None, force=False, update_genres_only=False, include_scrapers=True):
         uid = str(item.get("uid", "")).strip()
         raw_title = strip_rating_prefix(item.get("title", ""))
         year = str(item.get("year", "") or "").strip()
@@ -924,7 +1033,7 @@ class RatingsManager:
             existing_uid_rec = self.get_record(uid)
             if existing_uid_rec and self.is_record_sufficient(existing_uid_rec):
                 tmdb_hint = str(existing_uid_rec.get("tmdb_id") or hint_tmdb).strip()
-                tmdb_info = self._fetch_tmdb(clean_title, year, tmdb_hint, media_type)
+                tmdb_info = self._fetch_tmdb(clean_title, year, tmdb_hint, media_type, cancel_event=cancel_event)
                 existing_uid_rec["genre_ids"] = list(tmdb_info.get("genre_ids", []))
                 existing_uid_rec["genres"] = list(tmdb_info.get("genres", []))
                 if not existing_uid_rec.get("tmdb_score") and tmdb_info.get("tmdb_score"):
@@ -935,7 +1044,7 @@ class RatingsManager:
                 self._save_record(existing_uid_rec, uid)
                 return existing_uid_rec
 
-        tmdb_info = self._fetch_tmdb(clean_title, year, hint_tmdb, media_type)
+        tmdb_info = self._fetch_tmdb(clean_title, year, hint_tmdb, media_type, cancel_event=cancel_event)
 
         resolved_tmdb_id = tmdb_info.get("tmdb_id", "")
         resolved_imdb_id = tmdb_info.get("imdb_id", "")
@@ -948,9 +1057,9 @@ class RatingsManager:
         else:
             cache_key = "{}:name:{}:{}".format(media_type, normalize_compare(clean_title), canon_year)
 
-        if not force:
-            existing_shared = self._get_by_cache_key(cache_key)
-            if existing_shared and self.is_record_sufficient(existing_shared):
+        existing_shared = self._get_by_cache_key(cache_key) if not force else None
+        if existing_shared and self.is_record_sufficient(existing_shared):
+            if not include_scrapers or not existing_shared.get("fast_only"):
                 if "genre_ids" not in existing_shared:
                     existing_shared["genre_ids"] = list(tmdb_info.get("genre_ids", []))
                     existing_shared["genres"] = list(tmdb_info.get("genres", []))
@@ -959,41 +1068,50 @@ class RatingsManager:
                     self._link_uid(uid, cache_key)
                 return existing_shared
 
-        rec = {
-            "cache_key": cache_key,
-            "media_type": media_type,
-            "tmdb_id": resolved_tmdb_id,
-            "imdb_id": resolved_imdb_id,
-            "title": canon_title,
-            "orig_title": orig_title,
-            "year": canon_year,
-            "genre_ids": list(tmdb_info.get("genre_ids", [])),
-            "genres": list(tmdb_info.get("genres", [])),
-            "tmdb_score": tmdb_info.get("tmdb_score"),
-            "tmdb_desc": tmdb_info.get("tmdb_desc", ""),
-            "imdb_score": None,
-            "imdb_votes": 0,
-            "imdb_desc": "",
-            "rt_critic": None,
-            "rt_audience": None,
-            "rt_desc": "",
-            "rt_url": "",
-            "fa_score": None,
-            "fa_desc": "",
-            "fa_url": "",
-            "updated_at": time.time(),
-        }
+        if existing_shared and include_scrapers and existing_shared.get("fast_only"):
+            rec = dict(existing_shared)
+            rec["fast_only"] = False
+            rec["updated_at"] = time.time()
+            if "genre_ids" not in rec:
+                rec["genre_ids"] = list(tmdb_info.get("genre_ids", []))
+                rec["genres"] = list(tmdb_info.get("genres", []))
+        else:
+            rec = {
+                "cache_key": cache_key,
+                "media_type": media_type,
+                "tmdb_id": resolved_tmdb_id,
+                "imdb_id": resolved_imdb_id,
+                "title": canon_title,
+                "orig_title": orig_title,
+                "year": canon_year,
+                "genre_ids": list(tmdb_info.get("genre_ids", [])),
+                "genres": list(tmdb_info.get("genres", [])),
+                "tmdb_score": tmdb_info.get("tmdb_score"),
+                "tmdb_desc": tmdb_info.get("tmdb_desc", ""),
+                "imdb_score": None,
+                "imdb_votes": 0,
+                "imdb_desc": "",
+                "rt_critic": None,
+                "rt_audience": None,
+                "rt_desc": "",
+                "rt_url": "",
+                "fa_score": None,
+                "fa_desc": "",
+                "fa_url": "",
+                "fast_only": not include_scrapers,
+                "updated_at": time.time(),
+            }
 
         if cancel_event and cancel_event.is_set():
             return None
 
         fetch_imdb = bool(get_setting("ratings_fetch_imdb", True))
-        fetch_rt = bool(get_setting("ratings_fetch_rt", True))
-        fetch_fa = bool(get_setting("ratings_fetch_fa", True))
+        fetch_rt = bool(include_scrapers and get_setting("ratings_fetch_rt", True))
+        fetch_fa = bool(include_scrapers and get_setting("ratings_fetch_fa", True))
 
-        if fetch_imdb:
+        if fetch_imdb and rec.get("imdb_score") is None:
             imdb_res = self._fetch_imdb_cinemeta(
-                resolved_imdb_id, orig_title or canon_title, canon_year, media_type
+                resolved_imdb_id, orig_title or canon_title, canon_year, media_type, cancel_event=cancel_event
             )
             if imdb_res:
                 if imdb_res.get("imdb_id") and not rec["imdb_id"]:
@@ -1004,9 +1122,9 @@ class RatingsManager:
         if cancel_event and cancel_event.is_set():
             return None
 
-        if fetch_rt and not self._rt_throttle.blocked:
+        if fetch_rt and not self._rt_ctrl.blocked:
             rt_query = orig_title if re.match(r"^[\x00-\x7F]+$", orig_title or "") else canon_title
-            rt_res = self._fetch_rotten_tomatoes(rt_query, canon_title, canon_year, media_type)
+            rt_res = self._fetch_rotten_tomatoes(rt_query, canon_title, canon_year, media_type, cancel_event=cancel_event)
             if rt_res:
                 rec["rt_critic"] = rt_res.get("rt_critic")
                 rec["rt_audience"] = rt_res.get("rt_audience")
@@ -1016,10 +1134,10 @@ class RatingsManager:
         if cancel_event and cancel_event.is_set():
             return None
 
-        if fetch_fa and not self._fa_throttle.blocked:
+        if fetch_fa and not self._fa_ctrl.blocked:
             fa_lang = get_current_xstreamity_language_code()
             fa_query = canon_title if fa_lang == "es" else (orig_title or canon_title)
-            fa_res = self._fetch_filmaffinity(fa_query, orig_title, canon_year, media_type, fa_lang=fa_lang)
+            fa_res = self._fetch_filmaffinity(fa_query, orig_title, canon_year, media_type, fa_lang=fa_lang, cancel_event=cancel_event)
             if fa_res:
                 rec["fa_score"] = fa_res.get("fa_score")
                 rec["fa_desc"] = fa_res.get("fa_desc", "")
@@ -1036,23 +1154,66 @@ class RatingsManager:
     def _link_uid(self, uid, cache_key):
         if not uid or not cache_key:
             return
+        should_flush = False
         with self._db_lock:
             self._links[str(uid)] = str(cache_key)
             self._dirty_count += 1
-        if self._dirty_count >= 10:
+            if self._dirty_count >= 50 or (time.monotonic() - self._last_flush_ts) >= 15.0:
+                should_flush = True
+        if should_flush:
             self.flush_cache(force=True)
 
     def _save_record(self, rec, uid):
+        should_flush = False
         with self._db_lock:
             self._records[rec["cache_key"]] = dict(rec)
             if uid:
                 self._links[str(uid)] = rec["cache_key"]
             self._dirty_count += 1
-            should_flush = self._dirty_count >= 10
+            if self._dirty_count >= 50 or (time.monotonic() - self._last_flush_ts) >= 15.0:
+                should_flush = True
         if should_flush:
             self.flush_cache(force=True)
 
-    def _fetch_tmdb(self, clean_title, year, hint_tmdb, media_type):
+    def _tmdb_get_json(self, url, hdr, timeout=(5, 8), cancel_event=None):
+        sess = self._get_http_session()
+        for attempt in range(3):
+            if cancel_event and cancel_event.is_set():
+                return None
+            with self._tmdb_429_lock:
+                cd = self._tmdb_cooldown_until - time.monotonic()
+            if cd > 0.0:
+                wait_cd = min(3.5, cd)
+                if cancel_event:
+                    if cancel_event.wait(wait_cd):
+                        return None
+                else:
+                    time.sleep(wait_cd)
+            try:
+                r = sess.get(url, headers=hdr, timeout=timeout, verify=False)
+                code = r.status_code
+                if code == 200:
+                    data = r.json()
+                    r.close()
+                    return data
+                if code == 429:
+                    ra = r.headers.get("Retry-After", "")
+                    r.close()
+                    try:
+                        wait_s = min(4.0, max(0.8, float(ra)))
+                    except Exception:
+                        wait_s = 1.0 + (0.8 * attempt)
+                    with self._tmdb_429_lock:
+                        self._tmdb_cooldown_until = max(self._tmdb_cooldown_until, time.monotonic() + wait_s)
+                    continue
+                r.close()
+                return None
+            except Exception:
+                if attempt >= 1:
+                    return None
+        return None
+
+    def _fetch_tmdb(self, clean_title, year, hint_tmdb, media_type, cancel_event=None):
         ep = "tv" if media_type == "tv" else "movie"
         lang_param = get_current_xstreamity_language_param()
         hdr = self._headers(get_current_xstreamity_language_code())
@@ -1067,96 +1228,75 @@ class RatingsManager:
                 resolved_id = hint_tmdb
 
         if is_imdb_hint and not resolved_id:
-            try:
-                u = "https://api.themoviedb.org/3/find/{}?api_key={}&external_source=imdb_id".format(
-                    quote(hint_tmdb), self._tmdb_key
-                )
-                r = requests.get(u, headers=hdr, timeout=(6, 10), verify=False)
-                if r.status_code == 200:
-                    data = r.json()
-                    res_list = data.get("tv_results" if ep == "tv" else "movie_results") or []
-                    if res_list:
-                        resolved_id = str(res_list[0].get("id", ""))
-                r.close()
-            except Exception:
-                pass
+            u = "https://api.themoviedb.org/3/find/{}?api_key={}&external_source=imdb_id".format(
+                quote(hint_tmdb), self._tmdb_key
+            )
+            data = self._tmdb_get_json(u, hdr, timeout=(5, 8), cancel_event=cancel_event)
+            if data:
+                res_list = data.get("tv_results" if ep == "tv" else "movie_results") or []
+                if res_list:
+                    resolved_id = str(res_list[0].get("id", ""))
 
         if not resolved_id and clean_title:
             for try_year in ([year, ""] if year else [""]):
-                try:
-                    yr_q = ""
-                    if try_year:
-                        yr_key = "first_air_date_year" if ep == "tv" else "primary_release_year"
-                        yr_q = "&{}={}".format(yr_key, quote(str(try_year)))
-                    u = "https://api.themoviedb.org/3/search/{}?api_key={}&query={}{}&language={}".format(
-                        ep, self._tmdb_key, quote(clean_title), yr_q, quote(lang_param)
-                    )
-                    r = requests.get(u, headers=hdr, timeout=(6, 10), verify=False)
-                    if r.status_code == 200:
-                        results = r.json().get("results") or []
-                        r.close()
-                        if results:
-                            best = self._pick_tmdb_candidate(results, clean_title, year, ep)
-                            if best:
-                                resolved_id = str(best.get("id", ""))
-                                break
-                    else:
-                        r.close()
-                except Exception:
-                    pass
+                yr_q = ""
+                if try_year:
+                    yr_key = "first_air_date_year" if ep == "tv" else "primary_release_year"
+                    yr_q = "&{}={}".format(yr_key, quote(str(try_year)))
+                u = "https://api.themoviedb.org/3/search/{}?api_key={}&query={}{}&language={}".format(
+                    ep, self._tmdb_key, quote(clean_title), yr_q, quote(lang_param)
+                )
+                sdata = self._tmdb_get_json(u, hdr, timeout=(5, 8), cancel_event=cancel_event)
+                if sdata:
+                    results = sdata.get("results") or []
+                    if results:
+                        best = self._pick_tmdb_candidate(results, clean_title, year, ep)
+                        if best:
+                            resolved_id = str(best.get("id", ""))
+                            break
 
         if not resolved_id:
             return {}
 
-        try:
-            u = "https://api.themoviedb.org/3/{}/{}?api_key={}&append_to_response=external_ids&language={}".format(
-                ep, resolved_id, self._tmdb_key, quote(lang_param)
-            )
-            r = requests.get(u, headers=hdr, timeout=(6, 10), verify=False)
-            if r.status_code != 200:
-                r.close()
-                return {}
-            d = r.json()
-            r.close()
-
-            title = str(d.get("name" if ep == "tv" else "title") or "").strip()
-            orig_title = str(d.get("original_name" if ep == "tv" else "original_title") or title).strip()
-            rel = str(d.get("first_air_date" if ep == "tv" else "release_date") or "").strip()
-            rel_year = rel[:4] if len(rel) >= 4 and rel[:4].isdigit() else year
-            vote = d.get("vote_average")
-            tmdb_score = round(float(vote), 1) if vote not in (None, 0, 0.0, "0", "0.0") else None
-            overview = str(d.get("overview") or "").strip()
-            imdb_id = str((d.get("external_ids") or {}).get("imdb_id") or d.get("imdb_id") or "").strip()
-
-            raw_genres = d.get("genres") or []
-            genre_ids = [int(g["id"]) for g in raw_genres if isinstance(g, dict) and g.get("id") is not None]
-            genres = [str(g["name"]).strip() for g in raw_genres if isinstance(g, dict) and g.get("name")]
-
-            if not overview and not lang_param.startswith("en"):
-                try:
-                    u2 = "https://api.themoviedb.org/3/{}/{}?api_key={}&language=en-US".format(
-                        ep, resolved_id, self._tmdb_key
-                    )
-                    r2 = requests.get(u2, headers=hdr, timeout=(5, 8), verify=False)
-                    if r2.status_code == 200:
-                        overview = str(r2.json().get("overview") or "").strip()
-                    r2.close()
-                except Exception:
-                    pass
-
-            return {
-                "tmdb_id": resolved_id,
-                "imdb_id": imdb_id,
-                "title": title,
-                "orig_title": orig_title,
-                "year": rel_year,
-                "genre_ids": genre_ids,
-                "genres": genres,
-                "tmdb_score": tmdb_score,
-                "tmdb_desc": overview,
-            }
-        except Exception:
+        u = "https://api.themoviedb.org/3/{}/{}?api_key={}&append_to_response=external_ids&language={}".format(
+            ep, resolved_id, self._tmdb_key, quote(lang_param)
+        )
+        d = self._tmdb_get_json(u, hdr, timeout=(5, 8), cancel_event=cancel_event)
+        if not d:
             return {}
+
+        title = str(d.get("name" if ep == "tv" else "title") or "").strip()
+        orig_title = str(d.get("original_name" if ep == "tv" else "original_title") or title).strip()
+        rel = str(d.get("first_air_date" if ep == "tv" else "release_date") or "").strip()
+        rel_year = rel[:4] if len(rel) >= 4 and rel[:4].isdigit() else year
+        vote = d.get("vote_average")
+        tmdb_score = round(float(vote), 1) if vote not in (None, 0, 0.0, "0", "0.0") else None
+        overview = str(d.get("overview") or "").strip()
+        imdb_id = str((d.get("external_ids") or {}).get("imdb_id") or d.get("imdb_id") or "").strip()
+
+        raw_genres = d.get("genres") or []
+        genre_ids = [int(g["id"]) for g in raw_genres if isinstance(g, dict) and g.get("id") is not None]
+        genres = [str(g["name"]).strip() for g in raw_genres if isinstance(g, dict) and g.get("name")]
+
+        if not overview and not lang_param.startswith("en"):
+            u2 = "https://api.themoviedb.org/3/{}/{}?api_key={}&language=en-US".format(
+                ep, resolved_id, self._tmdb_key
+            )
+            d2 = self._tmdb_get_json(u2, hdr, timeout=(4, 7), cancel_event=cancel_event)
+            if d2:
+                overview = str(d2.get("overview") or "").strip()
+
+        return {
+            "tmdb_id": resolved_id,
+            "imdb_id": imdb_id,
+            "title": title,
+            "orig_title": orig_title,
+            "year": rel_year,
+            "genre_ids": genre_ids,
+            "genres": genres,
+            "tmdb_score": tmdb_score,
+            "tmdb_desc": overview,
+        }
 
     def _pick_tmdb_candidate(self, results, title, year, ep):
         best_item = results[0]
@@ -1173,15 +1313,16 @@ class RatingsManager:
                 best_item = item
         return best_item
 
-    def _fetch_imdb_cinemeta(self, imdb_id, clean_title, year, media_type):
+    def _fetch_imdb_cinemeta(self, imdb_id, clean_title, year, media_type, cancel_event=None):
         ep = "series" if media_type == "tv" else "movie"
         hdr = self._headers("en")
+        sess = self._get_http_session()
 
         if not imdb_id and clean_title:
             try:
                 q_first = re.sub(r"[^a-z0-9]", "", clean_title.lower()[:1]) or "x"
                 su = "https://v3.sg.media-imdb.com/suggestion/{}/{}.json".format(q_first, quote(clean_title))
-                rs = requests.get(su, headers=hdr, timeout=(6, 8), verify=False)
+                rs = sess.get(su, headers=hdr, timeout=(5, 7), verify=False)
                 if rs.status_code == 200:
                     rows = rs.json().get("d") or []
                     best_id = ""
@@ -1208,56 +1349,81 @@ class RatingsManager:
         if not imdb_id or not imdb_id.startswith("tt"):
             return None
 
-        try:
-            u = "https://v3-cinemeta.strem.io/meta/{}/{}.json".format(ep, imdb_id)
-            r = requests.get(u, headers=hdr, timeout=(6, 10), verify=False)
-            if r.status_code != 200:
-                r.close()
+        u = "https://v3-cinemeta.strem.io/meta/{}/{}.json".format(ep, imdb_id)
+        for attempt in range(2):
+            if cancel_event and cancel_event.is_set():
                 return None
-            meta = r.json().get("meta") or {}
-            r.close()
-            raw_rat = meta.get("imdbRating")
-            imdb_score = None
-            if raw_rat not in (None, "", "N/A"):
-                try:
-                    val = float(raw_rat)
-                    if val > 0.0:
-                        imdb_score = round(val, 1)
-                except Exception:
-                    pass
-            desc = str(meta.get("description") or "").strip()
-            return {
-                "imdb_id": imdb_id,
-                "imdb_score": imdb_score,
-                "imdb_desc": desc,
-            }
-        except Exception:
-            return None
+            try:
+                r = sess.get(u, headers=hdr, timeout=(5, 8), verify=False)
+                if r.status_code == 200:
+                    meta = r.json().get("meta") or {}
+                    r.close()
+                    raw_rat = meta.get("imdbRating")
+                    imdb_score = None
+                    if raw_rat not in (None, "", "N/A"):
+                        try:
+                            val = float(raw_rat)
+                            if val > 0.0:
+                                imdb_score = round(val, 1)
+                        except Exception:
+                            pass
+                    desc = str(meta.get("description") or "").strip()
+                    return {
+                        "imdb_id": imdb_id,
+                        "imdb_score": imdb_score,
+                        "imdb_desc": desc,
+                    }
+                code = r.status_code
+                r.close()
+                if code in (429, 503) and attempt == 0:
+                    if cancel_event:
+                        cancel_event.wait(0.8)
+                    else:
+                        time.sleep(0.8)
+                    continue
+                return None
+            except Exception:
+                if attempt == 0:
+                    continue
+                return None
+        return None
 
-    def _fetch_rotten_tomatoes(self, query_title, alt_title, year, media_type):
+    def _fetch_rotten_tomatoes(self, query_title, alt_title, year, media_type, cancel_event=None):
         if not query_title:
             return None
-        if not self._rt_throttle.wait_slot():
-            return None
+        for _attempt in range(2):
+            if self._rt_ctrl.blocked or (cancel_event and cancel_event.is_set()):
+                return None
+            res, status = self._fetch_rt_once(query_title, alt_title, year, media_type, cancel_event=cancel_event)
+            if status == "ok":
+                return res
+            if status == "miss":
+                return None
+        return None
 
+    def _fetch_rt_once(self, query_title, alt_title, year, media_type, cancel_event=None):
         hdr = self._headers("en")
+        sess = self._get_http_session()
         target_prefix = "/tv/" if media_type == "tv" else "/m/"
 
+        if not self._rt_ctrl.acquire_slot(cancel_event=cancel_event):
+            return None, "miss"
         try:
             su = "https://www.rottentomatoes.com/search?search={}".format(quote(query_title))
-            rs = requests.get(su, headers=hdr, timeout=(7, 10), verify=False)
-            if rs.status_code in (403, 429):
-                rs.close()
-                self._rt_throttle.report_block()
-                return None
-            if rs.status_code != 200:
-                rs.close()
-                return None
-            search_html = rs.text
+            rs = sess.get(su, headers=hdr, timeout=(6, 9), verify=False)
+            code = rs.status_code
+            search_html = rs.text if code == 200 else ""
             rs.close()
-            self._rt_throttle.report_ok()
+            if code in (403, 429):
+                act = self._rt_ctrl.report_block()
+                return None, "blocked" if act == "retry_serial" else "miss"
+            if code != 200:
+                return None, "miss"
+            self._rt_ctrl.report_ok()
         except Exception:
-            return None
+            return None, "miss"
+        finally:
+            self._rt_ctrl.release_slot()
 
         rows = re.findall(r"<search-page-media-row([^>]*)>(.*?)</search-page-media-row>", search_html, re.S)
         best_url = ""
@@ -1285,25 +1451,25 @@ class RatingsManager:
                 best_url = href
 
         if not best_url:
-            return None
+            return None, "miss"
 
-        if not self._rt_throttle.wait_slot():
-            return None
-
+        if not self._rt_ctrl.acquire_slot(cancel_event=cancel_event):
+            return None, "miss"
         try:
-            rf = requests.get(best_url, headers=hdr, timeout=(7, 10), verify=False)
-            if rf.status_code in (403, 429):
-                rf.close()
-                self._rt_throttle.report_block()
-                return None
-            if rf.status_code != 200:
-                rf.close()
-                return None
-            fhtml = rf.text
+            rf = sess.get(best_url, headers=hdr, timeout=(6, 9), verify=False)
+            code = rf.status_code
+            fhtml = rf.text if code == 200 else ""
             rf.close()
-            self._rt_throttle.report_ok()
+            if code in (403, 429):
+                act = self._rt_ctrl.report_block()
+                return None, "blocked" if act == "retry_serial" else "miss"
+            if code != 200:
+                return None, "miss"
+            self._rt_ctrl.report_ok()
         except Exception:
-            return None
+            return None, "miss"
+        finally:
+            self._rt_ctrl.release_slot()
 
         rt_critic = None
         rt_audience = None
@@ -1332,33 +1498,45 @@ class RatingsManager:
             "rt_audience": rt_audience,
             "rt_desc": rt_desc,
             "rt_url": best_url,
-        }
+        }, "ok"
 
-    def _fetch_filmaffinity(self, query_title, alt_title, year, media_type, fa_lang="es"):
+    def _fetch_filmaffinity(self, query_title, alt_title, year, media_type, fa_lang="es", cancel_event=None):
         if not query_title:
             return None
-        if not self._fa_throttle.wait_slot():
-            return None
+        for _attempt in range(2):
+            if self._fa_ctrl.blocked or (cancel_event and cancel_event.is_set()):
+                return None
+            res, status = self._fetch_fa_once(query_title, alt_title, year, media_type, fa_lang=fa_lang, cancel_event=cancel_event)
+            if status == "ok":
+                return res
+            if status == "miss":
+                return None
+        return None
 
+    def _fetch_fa_once(self, query_title, alt_title, year, media_type, fa_lang="es", cancel_event=None):
         hdr = self._headers(fa_lang)
+        sess = self._get_http_session()
         base_dom = "https://www.filmaffinity.com/{}".format(fa_lang)
 
+        if not self._fa_ctrl.acquire_slot(cancel_event=cancel_event):
+            return None, "miss"
         try:
             su = "{}/search.php?stext={}".format(base_dom, quote_plus(query_title))
-            rs = requests.get(su, headers=hdr, timeout=(8, 12), verify=False)
-            if rs.status_code in (403, 429):
-                rs.close()
-                self._fa_throttle.report_block()
-                return None
-            if rs.status_code != 200:
-                rs.close()
-                return None
+            rs = sess.get(su, headers=hdr, timeout=(7, 10), verify=False)
+            code = rs.status_code
             final_url = rs.url
-            search_html = rs.text
+            search_html = rs.text if code == 200 else ""
             rs.close()
-            self._fa_throttle.report_ok()
+            if code in (403, 429):
+                act = self._fa_ctrl.report_block()
+                return None, "blocked" if act == "retry_serial" else "miss"
+            if code != 200:
+                return None, "miss"
+            self._fa_ctrl.report_ok()
         except Exception:
-            return None
+            return None, "miss"
+        finally:
+            self._fa_ctrl.release_slot()
 
         film_html = ""
         film_url = ""
@@ -1394,25 +1572,26 @@ class RatingsManager:
                     film_url = cand_url
 
         if not film_url:
-            return None
+            return None, "miss"
 
         if not film_html:
-            if not self._fa_throttle.wait_slot():
-                return None
+            if not self._fa_ctrl.acquire_slot(cancel_event=cancel_event):
+                return None, "miss"
             try:
-                rf = requests.get(film_url, headers=hdr, timeout=(8, 12), verify=False)
-                if rf.status_code in (403, 429):
-                    rf.close()
-                    self._fa_throttle.report_block()
-                    return None
-                if rf.status_code != 200:
-                    rf.close()
-                    return None
-                film_html = rf.text
+                rf = sess.get(film_url, headers=hdr, timeout=(7, 10), verify=False)
+                code = rf.status_code
+                film_html = rf.text if code == 200 else ""
                 rf.close()
-                self._fa_throttle.report_ok()
+                if code in (403, 429):
+                    act = self._fa_ctrl.report_block()
+                    return None, "blocked" if act == "retry_serial" else "miss"
+                if code != 200:
+                    return None, "miss"
+                self._fa_ctrl.report_ok()
             except Exception:
-                return None
+                return None, "miss"
+            finally:
+                self._fa_ctrl.release_slot()
 
         fa_score = None
         mr = re.search(r'id="movie-rat-avg"[^>]*>\s*([0-9]+[.,][0-9]+)', film_html)
@@ -1438,7 +1617,35 @@ class RatingsManager:
             "fa_score": fa_score,
             "fa_desc": fa_desc,
             "fa_url": film_url,
-        }
+        }, "ok"
+
+
+def restore_active_ratings_screen(session, on_closed=None):
+    mgr = RatingsManager.get_instance()
+    job = mgr.active_job
+    if job is None or not job.is_active():
+        return False
+    from ..screens.ratings_downloader import RatingsDownloaderScreen
+    if on_closed:
+        session.openWithCallback(
+            on_closed,
+            RatingsDownloaderScreen,
+            job.items,
+            media_type=job.media_type,
+            category_name=job.category_name,
+            require_genres=job.require_genres,
+            include_scrapers=job.include_scrapers,
+        )
+    else:
+        session.open(
+            RatingsDownloaderScreen,
+            job.items,
+            media_type=job.media_type,
+            category_name=job.category_name,
+            require_genres=job.require_genres,
+            include_scrapers=job.include_scrapers,
+        )
+    return True
 
 
 def _open_cache_mgmt_dialog(session, mgr):
@@ -1486,7 +1693,8 @@ def _prompt_after_crawl(session, playlist, media_type, scope_name, items):
     if missing_count == 0:
         choices = [
             ("Open Ratings Comparison Table ({} titles)".format(len(items)), "compare"),
-            ("Force re-fetch all ratings & genres from scratch", "force_all"),
+            ("Force re-fetch ALL (Full 4 Sources)", "force_full"),
+            ("Force re-fetch ALL (Fast 20x: TMDB + IMDb + Genres)", "force_fast"),
             ("Cancel", "cancel"),
         ]
 
@@ -1495,8 +1703,10 @@ def _prompt_after_crawl(session, playlist, media_type, scope_name, items):
                 return
             if ans[1] == "compare":
                 session.open(RatingsCompareScreen, items, media_type=media_type, category_name=scope_name)
-            elif ans[1] == "force_all":
-                session.open(RatingsDownloaderScreen, items, media_type=media_type, category_name=scope_name, force_refetch=True, require_genres=True)
+            elif ans[1] == "force_full":
+                session.open(RatingsDownloaderScreen, items, media_type=media_type, category_name=scope_name, force_refetch=True, require_genres=True, include_scrapers=True)
+            elif ans[1] == "force_fast":
+                session.open(RatingsDownloaderScreen, items, media_type=media_type, category_name=scope_name, force_refetch=True, require_genres=True, include_scrapers=False)
 
         session.openWithCallback(
             _on_full_choice,
@@ -1506,13 +1716,15 @@ def _prompt_after_crawl(session, playlist, media_type, scope_name, items):
         )
         return
 
-    title_str = "{} ({} total | {} cached | {} missing) - 0 IPTV conn".format(
+    title_str = "{} ({} total | {} cached | {} missing)".format(
         scope_name[:28], len(items), cached_count, missing_count
     )
     choices = [
-        ("Download {} missing in BACKGROUND (HUD overlay)".format(missing_count), "bg"),
-        ("Download {} missing MAXIMIZED (View live progress)".format(missing_count), "fg"),
-        ("Force re-fetch ALL {} ratings & genres from scratch".format(len(items)), "fg_all"),
+        ("FAST (20x Parallel): TMDB + Genres + IMDb [Background]", "fast_bg"),
+        ("FAST (20x Parallel): TMDB + Genres + IMDb [Maximized]", "fast_fg"),
+        ("FULL (Adaptive 4 Sources + RT/FA): [Background]", "full_bg"),
+        ("FULL (Adaptive 4 Sources + RT/FA): [Maximized]", "full_fg"),
+        ("Force re-fetch ALL {} (Full 4 Sources)".format(len(items)), "fg_all"),
         ("Cancel", "cancel"),
     ]
 
@@ -1520,22 +1732,26 @@ def _prompt_after_crawl(session, playlist, media_type, scope_name, items):
         if not ans or ans[1] == "cancel":
             return
         act = ans[1]
-        if act == "bg":
-            mgr.start_batch_job(items, media_type, category_name=scope_name, force_refetch=False, require_genres=True)
+        if act in ("fast_bg", "full_bg"):
+            inc_scr = (act == "full_bg")
+            mgr.start_batch_job(
+                items, media_type, category_name=scope_name, force_refetch=False, require_genres=True, include_scrapers=inc_scr
+            )
             mgr.start_background_hud(session)
+            mode_txt = "FULL (Adaptive 4 Sources)" if inc_scr else "FAST (20x Parallel TMDB+IMDb+Genres)"
             session.open(
                 MessageBox,
-                "Background ratings & genres download started for {missing} titles in '{scope}'.\n\n"
-                "You can keep watching TV. Track progress via the top HUD or press 2 at any time.".format(
-                    missing=missing_count, scope=scope_name
-                ),
+                "Background download started ({}) for {} titles in '{}'.\n\n"
+                "Press key [2] anytime to restore progress view.".format(mode_txt, missing_count, scope_name),
                 MessageBox.TYPE_INFO,
                 timeout=5,
             )
-        elif act == "fg":
-            session.open(RatingsDownloaderScreen, items, media_type=media_type, category_name=scope_name, force_refetch=False, require_genres=True)
+        elif act == "fast_fg":
+            session.open(RatingsDownloaderScreen, items, media_type=media_type, category_name=scope_name, force_refetch=False, require_genres=True, include_scrapers=False)
+        elif act == "full_fg":
+            session.open(RatingsDownloaderScreen, items, media_type=media_type, category_name=scope_name, force_refetch=False, require_genres=True, include_scrapers=True)
         elif act == "fg_all":
-            session.open(RatingsDownloaderScreen, items, media_type=media_type, category_name=scope_name, force_refetch=True, require_genres=True)
+            session.open(RatingsDownloaderScreen, items, media_type=media_type, category_name=scope_name, force_refetch=True, require_genres=True, include_scrapers=True)
 
     session.openWithCallback(_on_start_choice, ChoiceBox, title=title_str, list=choices)
 
@@ -1546,39 +1762,11 @@ def open_recursive_ratings_dialog(session, playlist, media_type, category_name, 
     from ..screens.ratings_downloader import (
         RatingsCategorySelectScreen,
         RatingsCrawlerScreen,
-        RatingsDownloaderScreen,
     )
 
     mgr = RatingsManager.get_instance()
     if mgr.active_job and mgr.active_job.is_active():
-        snap = mgr.active_job.get_snapshot()
-        pct = int((snap.get("done", 0) * 100.0) / float(max(1, snap.get("total", 1))))
-        choices = [
-            ("View live progress ({} / {} - {}%)".format(snap.get("done", 0), snap.get("total", 0), pct), "view"),
-            ("Cancel / Stop current download", "cancel_job"),
-            ("Close (keep running in background)", "close"),
-        ]
-
-        def _on_active_choice(ans):
-            if not ans or ans[1] == "close":
-                return
-            if ans[1] == "view":
-                session.open(
-                    RatingsDownloaderScreen,
-                    mgr.active_job.items,
-                    media_type=mgr.active_job.media_type,
-                    category_name=mgr.active_job.category_name,
-                )
-            elif ans[1] == "cancel_job":
-                mgr.cancel_active_job()
-                session.open(MessageBox, "Ratings download cancelled.", MessageBox.TYPE_INFO, timeout=3)
-
-        session.openWithCallback(
-            _on_active_choice,
-            ChoiceBox,
-            title="Ratings Job Running: {}".format(snap.get("category_name", "Ratings")[:36]),
-            list=choices,
-        )
+        restore_active_ratings_screen(session)
         return
 
     type_lbl = "Movies" if media_type == "movie" else "Series"
@@ -1665,6 +1853,7 @@ def open_genre_filter_workflow(
     active_mode,
     on_result,
     fallback_genres_map=None,
+    require_selection=False,
 ):
     from Screens.ChoiceBox import ChoiceBox
     from ..screens.genre_filter import GenreFilterScreen
@@ -1682,6 +1871,7 @@ def open_genre_filter_workflow(
             active_genres=active_genres,
             match_mode=active_mode,
             fallback_genres_map=fallback_genres_map,
+            require_selection=require_selection,
         )
 
     missing = mgr.get_missing_genre_items(items)
@@ -1690,8 +1880,9 @@ def open_genre_filter_workflow(
         return
 
     choices = [
-        ("Download {} missing Ratings+Genres (Foreground) -> Filter".format(len(missing)), "fg"),
-        ("Download {} missing in Background (HUD) -> Filter now".format(len(missing)), "bg"),
+        ("FAST (20x Parallel): TMDB + Genres + IMDb ({} missing)".format(len(missing)), "fast_fg"),
+        ("FAST (20x Parallel) in Background -> Filter now", "fast_bg"),
+        ("FULL (Adaptive 4 Sources + RT/FA) -> Filter", "full_fg"),
         ("Open Genre Filter with cached data only ({}/{} ready)".format(len(items) - len(missing), len(items)), "cached"),
         ("Cancel", "cancel"),
     ]
@@ -1702,11 +1893,13 @@ def open_genre_filter_workflow(
         act = ans[1]
         if act == "cached":
             _open_picker()
-        elif act == "bg":
-            mgr.start_batch_job(items, media_type, category_name=category_name, force_refetch=False, require_genres=True)
+        elif act == "fast_bg":
+            mgr.start_batch_job(
+                items, media_type, category_name=category_name, force_refetch=False, require_genres=True, include_scrapers=False
+            )
             mgr.start_background_hud(session)
             _open_picker()
-        elif act == "fg":
+        elif act == "fast_fg":
             session.openWithCallback(
                 lambda *a: _open_picker(),
                 RatingsDownloaderScreen,
@@ -1715,6 +1908,18 @@ def open_genre_filter_workflow(
                 category_name=category_name,
                 force_refetch=False,
                 require_genres=True,
+                include_scrapers=False,
+            )
+        elif act == "full_fg":
+            session.openWithCallback(
+                lambda *a: _open_picker(),
+                RatingsDownloaderScreen,
+                items,
+                media_type=media_type,
+                category_name=category_name,
+                force_refetch=False,
+                require_genres=True,
+                include_scrapers=True,
             )
 
     session.openWithCallback(
@@ -1722,4 +1927,103 @@ def open_genre_filter_workflow(
         ChoiceBox,
         title="Genre Metadata Needed ({}/{} missing) - 0 IPTV conn".format(len(missing), len(items)),
         list=choices,
+    )
+
+
+def open_multi_folder_genre_workflow(session, playlist, media_type, all_categories, on_ready_list):
+    from Screens.MessageBox import MessageBox
+    from ..screens.ratings_downloader import (
+        RatingsCategorySelectScreen,
+        RatingsCrawlerScreen,
+    )
+
+    visible_cats = []
+    cat_name_map = {}
+    for c in (all_categories or []):
+        try:
+            if len(c) >= 4 and not c[3]:
+                cid = str(c[2])
+                cname = str(c[1])
+                visible_cats.append((cid, cname))
+                cat_name_map[cid] = cname
+        except Exception:
+            pass
+
+    if not visible_cats:
+        session.open(MessageBox, "No visible categories available to filter.", MessageBox.TYPE_INFO, timeout=4)
+        return
+
+    type_lbl = "VOD" if media_type == "movie" else "Series"
+
+    def _on_folders_chosen(selected=None):
+        if not selected:
+            return
+        cat_ids = [cid for cid, _cname in selected]
+        if len(selected) == 1:
+            scope_name = selected[0][1]
+        elif len(selected) == len(visible_cats):
+            scope_name = "All {} Folders".format(len(selected))
+        else:
+            scope_name = "{} {} Folders".format(len(selected), type_lbl)
+
+        def _on_crawled(res=None):
+            if not res:
+                return
+            if res.get("error"):
+                session.open(MessageBox, "Error loading folders:\n{}".format(res["error"]), MessageBox.TYPE_ERROR, timeout=5)
+                return
+            items = res.get("items") or []
+            raw_rows = res.get("raw_rows") or []
+            if not items or not raw_rows:
+                session.open(MessageBox, "No titles found in selected folders.", MessageBox.TYPE_INFO, timeout=4)
+                return
+
+            fb_map = {}
+            if media_type == "tv":
+                for row in raw_rows:
+                    if isinstance(row, dict) and row.get("series_id") and row.get("genre"):
+                        fb_map["series:" + str(row["series_id"])] = str(row["genre"])
+
+            def _on_genres_chosen(gres=None):
+                if not gres or not gres.get("applied") or not gres.get("genres"):
+                    return
+                on_ready_list(
+                    raw_rows,
+                    cat_name_map,
+                    list(gres["genres"]),
+                    gres.get("mode", "any"),
+                    scope_name,
+                )
+
+            open_genre_filter_workflow(
+                session,
+                items,
+                media_type,
+                scope_name,
+                [],
+                "any",
+                _on_genres_chosen,
+                fallback_genres_map=fb_map,
+                require_selection=True,
+            )
+
+        session.openWithCallback(
+            _on_crawled,
+            RatingsCrawlerScreen,
+            playlist,
+            media_type,
+            scope_name,
+            cat_ids,
+            cat_name_map=cat_name_map,
+            return_raw=True,
+        )
+
+    session.openWithCallback(
+        _on_folders_chosen,
+        RatingsCategorySelectScreen,
+        visible_cats,
+        media_type=media_type,
+        title_text="Select {} Folders for Genre Filter".format(type_lbl),
+        subtitle_text="OK: Mark folders (YELLOW: Select All), then GREEN to choose Genres",
+        green_label="Next: Choose Genres",
     )

@@ -176,6 +176,10 @@ class XStreamity_Vod_Categories(Screen):
         self.sortindex = 0
         self._active_genre_filters = []
         self._active_genre_mode = "any"
+        self._multi_folder_mode = False
+        self._multi_folder_raw = []
+        self._item_category_map = {}
+        self._current_item_parent_cat = ""
         self.sortText = ""
 
         self.level = 1
@@ -343,7 +347,7 @@ class XStreamity_Vod_Categories(Screen):
         if cfg.interface.value == "xklass":
             menu_handler = self.showPopupMenu
 
-        self["category_actions"] = ActionMap(["XStreamityActions"], {
+        self["category_actions"] = ActionMap(["XStreamityActions", "NumberActions"], {
             "cancel": self.back,
             "red": self.back,
             "ok": self.parentalCheck,
@@ -366,9 +370,10 @@ class XStreamity_Vod_Categories(Screen):
             "subtitleSelection": self.openFullscreenTV,
             "menu": menu_handler,
             "2": self.openRecursiveRatingsMenu,
+            "7": self.openMultiFolderGenreFilter,
         }, -2)
 
-        self["channel_actions"] = ActionMap(["XStreamityActions"], {
+        self["channel_actions"] = ActionMap(["XStreamityActions", "NumberActions"], {
             "cancel": self.back,
             "red": self.back,
             "OK": self.parentalCheck,
@@ -940,6 +945,10 @@ class XStreamity_Vod_Categories(Screen):
             response = glob.active_playlist["player_info"].get("vodfavourites", [])
         elif self.chosen_category == "recents":
             response = glob.active_playlist["player_info"].get("vodrecents", [])
+        elif glob.nextlist[-1]["next_url"] == "__multi_folder__":
+            response = list(getattr(self, "_multi_folder_raw", []) or [])
+            if pythonVer == 3 and response:
+                response = clean_names(response)
         else:
             response = self.downloadApiData(glob.nextlist[-1]["next_url"])
 
@@ -1035,6 +1044,8 @@ class XStreamity_Vod_Categories(Screen):
 
                 self.list2.append([index, str(name), str(stream_id), str(cover), str(added), str(rating), str(next_url), favourite, container_extension, year, hidden, tmdb, str(trailer), service_ref])
         glob.originalChannelList2 = self.list2[:]
+        if getattr(self, "_active_genre_filters", None):
+            self.list2 = self._filterListByGenres(self.list2)
 
     def downloadApiData(self, url):
         if debugs:
@@ -1125,6 +1136,8 @@ class XStreamity_Vod_Categories(Screen):
 
         self._cleanup_vod_assets()
         self.clearVod()
+        if self.level == 2 and getattr(self, "_multi_folder_mode", False) and getattr(self, "_current_item_parent_cat", ""):
+            self["facts"].setText("Folder: {}".format(self._current_item_parent_cat))
 
         if self["main_list"].getCurrent():
             stream_id = self["main_list"].getCurrent()[4]
@@ -1242,8 +1255,13 @@ class XStreamity_Vod_Categories(Screen):
             if self.main_title:
                 parts.append(self.main_title)
 
+            if self.level == 2 and getattr(self, "_multi_folder_mode", False) and len(current_item) > 4:
+                self._current_item_parent_cat = getattr(self, "_item_category_map", {}).get(str(current_item[4]), "")
+            else:
+                self._current_item_parent_cat = ""
+
             if self.group_title:
-                gt_lbl = self.group_title
+                gt_lbl = self._current_item_parent_cat if (self.level == 2 and getattr(self, "_multi_folder_mode", False) and self._current_item_parent_cat) else self.group_title
                 if self.level == 2 and getattr(self, "_active_genre_filters", None):
                     from .core.ratings_manager import format_genre_filter_label
                     gt_lbl = "{} [{}]".format(gt_lbl, format_genre_filter_label(self._active_genre_filters, getattr(self, "_active_genre_mode", "any")))
@@ -1255,6 +1273,8 @@ class XStreamity_Vod_Categories(Screen):
             self["main_title"].setText(": ".join(parts))
 
             if self.level == 2:
+                if getattr(self, "_multi_folder_mode", False) and getattr(self, "_current_item_parent_cat", ""):
+                    self["facts"].setText("Folder: {}".format(self._current_item_parent_cat))
                 self._stopTimerVod()
                 self.timerVOD.start(300, True)
         else:
@@ -1826,6 +1846,12 @@ class XStreamity_Vod_Categories(Screen):
                     self.downloadLogo()
 
             self._applyMultiSourceRatingsOverlay(current_item)
+            if getattr(self, "_multi_folder_mode", False) and len(current_item) > 4:
+                pcat = getattr(self, "_item_category_map", {}).get(str(current_item[4]), "")
+                if pcat:
+                    cur_f = self["facts"].getText()
+                    if not cur_f.startswith("Folder:"):
+                        self["facts"].setText(("Folder: {} • ".format(pcat) + cur_f) if cur_f else "Folder: {}".format(pcat))
 
     def resetButtons(self):
         if debugs:
@@ -2727,6 +2753,10 @@ class XStreamity_Vod_Categories(Screen):
             self.group_title = ""
             self._active_genre_filters = []
             self._active_genre_mode = "any"
+            self._multi_folder_mode = False
+            self._multi_folder_raw = []
+            self._item_category_map = {}
+            self._current_item_parent_cat = ""
             self._stopTimerVod()
             self._cleanup_vod_assets()
 
@@ -2932,7 +2962,7 @@ class XStreamity_Vod_Categories(Screen):
             "title": title,
             "url": str(cur[3]).strip() if len(cur) > 3 else "",
             "channel": "VOD",
-            "category_name": getattr(self, "_pvr_category_name", getattr(self, "group_title", "")),
+            "category_name": (self._item_category_map.get(str(cur[4]), "") if getattr(self, "_multi_folder_mode", False) and len(cur) > 4 else "") or getattr(self, "_pvr_category_name", getattr(self, "group_title", "")),
             "year": extract_year(rel, title),
             "resolution": res,
             "estimated_bytes": est,
@@ -2953,7 +2983,7 @@ class XStreamity_Vod_Categories(Screen):
             )
             return
         single = self._build_single_vod_entry()
-        all_entries = extract_vod_entries(self["main_list"].list, category_name=getattr(self, "_pvr_category_name", getattr(self, "group_title", "")))
+        all_entries = extract_vod_entries(self["main_list"].list, category_name=getattr(self, "_pvr_category_name", getattr(self, "group_title", "")), category_map=(self._item_category_map if getattr(self, "_multi_folder_mode", False) else None))
         handle_download_action(self.session, single, all_entries, glob.active_playlist, header_title="Batch Select VOD Movies")
 
     def batchDownloadQueue(self):
@@ -2967,9 +2997,50 @@ class XStreamity_Vod_Categories(Screen):
                 self.parentalCheck,
             )
             return
-        all_entries = extract_vod_entries(self["main_list"].list, category_name=getattr(self, "_pvr_category_name", getattr(self, "group_title", "")))
+        all_entries = extract_vod_entries(self["main_list"].list, category_name=getattr(self, "_pvr_category_name", getattr(self, "group_title", "")), category_map=(self._item_category_map if getattr(self, "_multi_folder_mode", False) else None))
         open_batch_select(self.session, all_entries, glob.active_playlist, header_title="Batch Select VOD Movies")
 
+
+    def openMultiFolderGenreFilter(self):
+        if self.level != 1 or not self.list1:
+            return
+        from .core.ratings_manager import open_multi_folder_genre_workflow
+        open_multi_folder_genre_workflow(
+            self.session,
+            glob.active_playlist,
+            media_type="movie",
+            all_categories=self.list1,
+            on_ready_list=self._enterMultiFolderFilteredList,
+        )
+
+    def _enterMultiFolderFilteredList(self, raw_rows, cat_name_map, genres, match_mode, scope_name):
+        id_key = "stream_id" if "movie" == "movie" else "series_id"
+        self._multi_folder_raw = list(raw_rows or [])
+        self._item_category_map = {}
+        for row in self._multi_folder_raw:
+            if isinstance(row, dict) and row.get(id_key) is not None:
+                cid = str(row.get("category_id", ""))
+                self._item_category_map[str(row[id_key])] = cat_name_map.get(cid, "")
+        self._multi_folder_mode = True
+        self.chosen_category = ""
+        self.group_title = scope_name
+        self._pvr_category_name = scope_name
+        self._active_genre_filters = list(genres or [])
+        self._active_genre_mode = match_mode or "any"
+        self._current_item_parent_cat = ""
+        if self["main_list"].getCurrent():
+            glob.nextlist[-1]["index"] = self["main_list"].getIndex()
+        self.level = 2
+        glob.current_level = 2
+        self["main_list"].setIndex(0)
+        glob.currentchannellistindex = 0
+        self["category_actions"].setEnabled(False)
+        self["channel_actions"].setEnabled(True)
+        self["menu_actions"].setEnabled(False)
+        glob.nextlist.append({"next_url": "__multi_folder__", "index": 0, "level": 2, "sort": cfg.vodstreamorder.value, "filter": ""})
+        self.createSetup()
+        if not self.list2:
+            self.session.open(MessageBox, "No titles matched the selected genres in these folders.\nPress [8] or EXIT to return to folders.", MessageBox.TYPE_INFO, timeout=5)
 
     def openRecursiveRatingsMenu(self):
         if self.level != 1 or not self["main_list"].getCurrent():
@@ -3011,7 +3082,11 @@ class XStreamity_Vod_Categories(Screen):
     def _onGenreFilterResult(self, res=None):
         if not res or not res.get("applied"):
             return
-        self._active_genre_filters = list(res.get("genres") or [])
+        new_genres = list(res.get("genres") or [])
+        if getattr(self, "_multi_folder_mode", False) and not new_genres:
+            self.back()
+            return
+        self._active_genre_filters = new_genres
         self._active_genre_mode = res.get("mode", "any")
         base = glob.originalChannelList2[:]
         if glob.nextlist[-1].get("filter"):
@@ -3047,6 +3122,9 @@ class XStreamity_Vod_Categories(Screen):
 
     def clearGenreFilter(self):
         if self.level != 2:
+            return
+        if getattr(self, "_multi_folder_mode", False):
+            self.back()
             return
         if not getattr(self, "_active_genre_filters", None):
             self.session.open(MessageBox, "No genre filter is currently active.\nPress [7] to filter by genre.", MessageBox.TYPE_INFO, timeout=3)
@@ -3190,6 +3268,10 @@ class XStreamity_Vod_Categories(Screen):
             self._applyRatingSortNow(activelist, descending=descending, sortlist=sortlist, advance_sort=True)
 
     def openRatingsCompare(self):
+        from .core.ratings_manager import RatingsManager, restore_active_ratings_screen
+        if RatingsManager.get_instance().active_job and RatingsManager.get_instance().active_job.is_active():
+            restore_active_ratings_screen(self.session)
+            return
         if self.level != 2 or not self.list2:
             return
         from .core.ratings_manager import RatingsManager

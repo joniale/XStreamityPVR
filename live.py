@@ -263,7 +263,7 @@ class XStreamity_Live_Categories(Screen):
         if cfg.interface.value == "xklass":
             menu_handler = self.showPopupMenu
 
-        self["category_actions"] = ActionMap(["XStreamityActions"], {
+        self["category_actions"] = ActionMap(["XStreamityActions", "NumberActions"], {
             "cancel": self.back,
             "red": self.back,
             "ok": self.parentalCheck,
@@ -278,6 +278,7 @@ class XStreamity_Live_Categories(Screen):
             "channelDown": self.pageDown,
             "0": self.reset,
             "1": self.returnToPlayingFullscreen,
+            "2": self.restoreActiveRatings,
             "3": self.openEPGSearch,
             "4": self.openTimersScreen,
             "greenlong": self.returnToPlayingFullscreen,
@@ -286,7 +287,7 @@ class XStreamity_Live_Categories(Screen):
             "menu": menu_handler,
         }, -2)
 
-        self["channel_actions"] = ActionMap(["XStreamityActions"], {
+        self["channel_actions"] = ActionMap(["XStreamityActions", "NumberActions"], {
             "cancel": self.back,
             "red": self.back,
             "ok": self.parentalCheck,
@@ -312,6 +313,7 @@ class XStreamity_Live_Categories(Screen):
             "0": self.reset,
             "menu": menu_handler,
             "1": self.returnToPlayingFullscreen,
+            "2": self.restoreActiveRatings,
             "3": self.openEPGSearch,
             "4": self.openTimersScreen,
             "greenlong": self.returnToPlayingFullscreen,
@@ -2204,6 +2206,10 @@ class XStreamity_Live_Categories(Screen):
             on_legacy_timer=self._openPVRTimerFromCurrent,
             on_done=self.reload,
         )
+
+    def restoreActiveRatings(self):
+        from .core.ratings_manager import restore_active_ratings_screen
+        restore_active_ratings_screen(self.session)
 
     def openEPGSearch(self):
         from .screens.epg_search import EPGSearchScreen

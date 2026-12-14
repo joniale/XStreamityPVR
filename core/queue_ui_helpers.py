@@ -94,7 +94,7 @@ def extract_resolution_and_estimate(info_dict, duration_min=0):
     return res, est_bytes
 
 
-def extract_vod_entries(main_list, category_name=""):
+def extract_vod_entries(main_list, category_name="", category_map=None):
     entries = []
     for row in (main_list or []):
         try:
@@ -102,6 +102,8 @@ def extract_vod_entries(main_list, category_name=""):
             url = str(row[3]).strip() if len(row) > 3 else ""
             if not url or url == "None":
                 continue
+            sid = str(row[4]).strip() if len(row) > 4 else ""
+            cat_n = (category_map.get(sid) if category_map else None) or category_name
             added = str(row[6]).strip() if len(row) > 6 else ""
             cont_ext = str(row[8]).strip() if len(row) > 8 else ""
             yr = extract_year(added if not added.isdigit() else "", title)
@@ -110,7 +112,7 @@ def extract_vod_entries(main_list, category_name=""):
                 "title": title,
                 "url": url,
                 "channel": "VOD",
-                "category_name": str(category_name or "").strip(),
+                "category_name": str(cat_n or "").strip(),
                 "year": yr,
                 "container_ext": cont_ext,
                 "resolution": "",
@@ -245,11 +247,17 @@ def attach_vod_hint(screen):
     def _provider():
         lvl = getattr(screen, "level", 1)
         if lvl == 1:
-            return "VOD | [2] Ratings (Folders) | [9/SUB] TV Full | REC/5: Queue | 6: Batch"
+            return "VOD | [2] Ratings | [7] Multi-Folder Genre Filter | [9/SUB] TV Full"
         active_genres = getattr(screen, "_active_genre_filters", None) or []
+        if getattr(screen, "_multi_folder_mode", False):
+            lbl = format_genre_filter_label(active_genres, getattr(screen, "_active_genre_mode", "any"))
+            pcat = getattr(screen, "_current_item_parent_cat", "")
+            if pcat:
+                return "FILTER ACTIVE: {} | Dir: {} | [2] Ratings | [8] Exit".format(lbl, pcat[:14])
+            return "FILTER ACTIVE: {} | [2] Ratings | [7] Edit | [8] Exit".format(lbl)
         if active_genres:
             lbl = format_genre_filter_label(active_genres, getattr(screen, "_active_genre_mode", "any"))
-            return "FILTER ACTIVE: {} | [8] Clear | [7] Edit | [9/SUB] TV".format(lbl)
+            return "FILTER ACTIVE: {} | [2] Ratings | [7] Edit | [8] Clear".format(lbl)
         return "VOD | [2] Ratings | [7] Genres | [9/SUB] TV Full | REC: Queue | 6: Batch"
     screen._pvr_hint_watcher = ScreenHintWatcher(screen, _provider)
 
@@ -258,12 +266,18 @@ def attach_series_hint(screen):
     def _provider():
         lvl = getattr(screen, "level", 1)
         if lvl == 1:
-            return "Series | [2] Ratings (Folders) | [9/SUB] TV Full | REC/5: Queue | 6: Batch"
+            return "Series | [2] Ratings | [7] Multi-Folder Genre Filter | [9/SUB] TV Full"
         if lvl == 2:
             active_genres = getattr(screen, "_active_genre_filters", None) or []
+            if getattr(screen, "_multi_folder_mode", False):
+                lbl = format_genre_filter_label(active_genres, getattr(screen, "_active_genre_mode", "any"))
+                pcat = getattr(screen, "_current_item_parent_cat", "")
+                if pcat:
+                    return "FILTER ACTIVE: {} | Dir: {} | [2] Ratings | [8] Exit".format(lbl, pcat[:14])
+                return "FILTER ACTIVE: {} | [2] Ratings | [7] Edit | [8] Exit".format(lbl)
             if active_genres:
                 lbl = format_genre_filter_label(active_genres, getattr(screen, "_active_genre_mode", "any"))
-                return "FILTER ACTIVE: {} | [8] Clear | [7] Edit | [9/SUB] TV".format(lbl)
+                return "FILTER ACTIVE: {} | [2] Ratings | [7] Edit | [8] Clear".format(lbl)
             return "Series | [2] Ratings | [7] Genres | [9/SUB] TV Full | OK: Seasons"
         if lvl == 3:
             return "Seasons | [9/SUB] TV Full | OK: Open Season -> REC/5 or 6: Batch"

@@ -67,11 +67,11 @@ class RatingsDownloaderScreen(Screen):
 
         <eLabel position="45,498" size="1310,2" backgroundColor="#0030363d" zPosition="2" />
         <widget name="key_red" position="60,530" size="400,60" font="Regular;26" foregroundColor="#ff7b72" backgroundColor="#000d1117" valign="center" transparent="1" zPosition="2" />
-        <widget name="key_blue" position="940,530" size="400,60" font="Regular;26" foregroundColor="#58a6ff" backgroundColor="#000d1117" halign="right" valign="center" transparent="1" zPosition="2" />
+        <widget name="key_blue" position="820,530" size="520,60" font="Regular;26" foregroundColor="#58a6ff" backgroundColor="#000d1117" halign="right" valign="center" transparent="1" zPosition="2" />
     </screen>
     """
 
-    def __init__(self, session, items, media_type="movie", category_name="", force_refetch=False, require_genres=False):
+    def __init__(self, session, items, media_type="movie", category_name="", force_refetch=False, require_genres=False, include_scrapers=True):
         Screen.__init__(self, session)
         self.session = session
         self.media_items = list(items or [])
@@ -79,31 +79,34 @@ class RatingsDownloaderScreen(Screen):
         self.category_name = str(category_name or "Category").strip()
         self.force_refetch = bool(force_refetch)
         self.require_genres = bool(require_genres)
+        self.include_scrapers = bool(include_scrapers)
         self.mgr = RatingsManager.get_instance()
         self._closing = False
         self._minimized = False
 
-        self["header"] = Label("Downloading Multi-Source Ratings, Genres & Descriptions")
+        mode_str = "FULL 4-Source Adaptive" if self.include_scrapers else "FAST 20x Parallel (TMDB + Genres + IMDb)"
+        self["header"] = Label("Downloading Ratings & Genres ({})".format(mode_str))
         self["category_label"] = Label(
             "{}  |  {} items  (0 IPTV connections used)".format(self.category_name, len(self.media_items))
         )
         self["counter_label"] = Label("0 / {} (0%)".format(len(self.media_items)))
         self["progress"] = ProgressBar()
         self["progress"].setValue(0)
-        self["current_label"] = Label("Initializing USB cache & sources...")
-        self["latest_label"] = Label("Sources: TMDB (Genres + Score) + IMDb + Rotten Tomatoes + FilmAffinity")
+        self["current_label"] = Label("Initializing USB cache & parallel workers...")
+        self["latest_label"] = Label("Sources: TMDB (Genres + Score) + IMDb" + (" + RT + FilmAffinity" if self.include_scrapers else ""))
         self["sources_label"] = Label("ETA: --:--")
-        self["bg_hint"] = Label("Press BLUE to minimize to background HUD and continue watching TV / navigating")
+        self["bg_hint"] = Label("Press BLUE or [2] to minimize to background HUD (press [2] again anytime to restore)")
 
         self["key_red"] = Label("Cancel & Stop")
-        self["key_blue"] = Label("Minimize to Background")
+        self["key_blue"] = Label("Minimize [BLUE / 2]")
 
         self["actions"] = ActionMap(
-            ["OkCancelActions", "ColorActions"],
+            ["XStreamityActions", "NumberActions", "OkCancelActions", "ColorActions"],
             {
                 "cancel": self.cancelJob,
                 "red": self.cancelJob,
                 "blue": self.minimizeJob,
+                "2": self.minimizeJob,
             },
             -2,
         )
@@ -122,7 +125,10 @@ class RatingsDownloaderScreen(Screen):
                 category_name=self.category_name,
                 force_refetch=self.force_refetch,
                 require_genres=self.require_genres,
+                include_scrapers=self.include_scrapers,
             )
+        else:
+            self.mgr.hide_hud()
         self._poll_timer.start(350, False)
 
     def _cleanupTimer(self):
@@ -158,11 +164,10 @@ class RatingsDownloaderScreen(Screen):
         if snap["last_preview"]:
             self["latest_label"].setText(snap["last_preview"])
 
-        rt_st = "RATE-LIMITED" if snap["rt_blocked"] else "OK"
-        fa_st = "RATE-LIMITED" if snap["fa_blocked"] else "OK"
+        w_cnt = snap.get("workers", 20)
         self["sources_label"].setText(
-            "ETA: {}  |  TMDB: OK  |  IMDb: OK  |  RT: {}  |  FilmAffinity: {}  |  Miss: {}".format(
-                _fmt_eta(snap["eta_sec"]), rt_st, fa_st, snap["errors"]
+            "ETA: {}  |  TMDB/IMDb: {}x  |  RT: {}  |  FilmAffinity: {}  |  Miss: {}".format(
+                _fmt_eta(snap["eta_sec"]), w_cnt, snap["rt_mode"], snap["fa_mode"], snap["errors"]
             )
         )
 
@@ -221,7 +226,7 @@ class RatingsCategorySelectScreen(Screen):
     </screen>
     """
 
-    def __init__(self, session, categories, media_type="movie"):
+    def __init__(self, session, categories, media_type="movie", title_text="", subtitle_text="", green_label=""):
         Screen.__init__(self, session)
         self.session = session
         self.categories = list(categories or [])
@@ -229,13 +234,13 @@ class RatingsCategorySelectScreen(Screen):
         self.selected = set()
 
         lbl = "VOD Categories" if media_type == "movie" else "Series Categories"
-        self["title"] = Label("Select {} for Ratings Crawl".format(lbl))
+        self["title"] = Label(title_text or "Select {} for Ratings Crawl".format(lbl))
         self["counter"] = Label("0 selected")
-        self["subtitle"] = Label("Press OK to mark/unmark folders, then GREEN to scan & download ratings + genres")
+        self["subtitle"] = Label(subtitle_text or "Press OK to mark/unmark folders, then GREEN to scan & download ratings + genres")
         self["cat_list"] = MenuList([])
 
         self["key_red"] = Label("Cancel")
-        self["key_green"] = Label("Scan Selected Folders")
+        self["key_green"] = Label(green_label or "Scan Selected Folders")
         self["key_yellow"] = Label("Select / Clear All")
         self["key_blue"] = Label("Invert Selection")
 
@@ -328,16 +333,18 @@ class RatingsCrawlerScreen(Screen):
     </screen>
     """
 
-    def __init__(self, session, playlist, media_type, scope_name, category_ids):
+    def __init__(self, session, playlist, media_type, scope_name, category_ids, cat_name_map=None, return_raw=False):
         Screen.__init__(self, session)
         self.session = session
         self.playlist = playlist or {}
         self.media_type = media_type
         self.scope_name = str(scope_name or "Catalog")
         self.category_ids = [str(c) for c in (category_ids or ["0"])]
+        self.cat_name_map = dict(cat_name_map or {})
+        self.return_raw = bool(return_raw)
 
         self._cancel_event = threading.Event()
-        self._state = {"done": False, "status": "Connecting to IPTV server...", "items": [], "error": None}
+        self._state = {"done": False, "status": "Connecting to IPTV server...", "items": [], "raw_rows": [], "error": None}
         self._lock = threading.Lock()
         self._closing = False
 
@@ -424,13 +431,16 @@ class RatingsCrawlerScreen(Screen):
                     for idx, cid in enumerate(self.category_ids, start=1):
                         if self._cancel_event.is_set():
                             return
-                        self._set_status("Fetching category {} of {}...".format(idx, total_cats))
+                        self._set_status("Fetching folder {} of {}...".format(idx, total_cats))
                         url = "{}&action={}&category_id={}".format(player_api, action, cid)
                         r = requests.get(url, headers=hdr, timeout=(10, 30), verify=False)
                         r.raise_for_status()
                         part = r.json() or []
                         r.close()
                         if isinstance(part, list):
+                            for ch in part:
+                                if isinstance(ch, dict) and not ch.get("category_id"):
+                                    ch["category_id"] = cid
                             raw_rows.extend(part)
 
             if self._cancel_event.is_set():
@@ -438,6 +448,7 @@ class RatingsCrawlerScreen(Screen):
 
             self._set_status("Indexing {} items...".format(len(raw_rows)))
             items = []
+            kept_raw = []
             seen_uids = set()
             id_field = "stream_id" if self.media_type == "movie" else "series_id"
             uid_prefix = "vod:" if self.media_type == "movie" else "series:"
@@ -472,9 +483,12 @@ class RatingsCrawlerScreen(Screen):
                     "year": yr,
                     "tmdb_id": str(ch.get("tmdb", "") or "").strip(),
                 })
+                if self.return_raw:
+                    kept_raw.append(ch)
 
             with self._lock:
                 self._state["items"] = items
+                self._state["raw_rows"] = kept_raw
                 self._state["done"] = True
 
         except Exception as e:
@@ -489,6 +503,7 @@ class RatingsCrawlerScreen(Screen):
             done = self._state["done"]
             status = self._state["status"]
             items = self._state["items"]
+            raw_rows = self._state["raw_rows"]
             error = self._state["error"]
 
         self["status_label"].setText(status)
@@ -499,7 +514,11 @@ class RatingsCrawlerScreen(Screen):
                 if self._cancel_event.is_set():
                     self.close(None)
                 else:
-                    self.close({"items": items, "scope_name": self.scope_name, "error": error})
+                    payload = {"items": items, "scope_name": self.scope_name, "error": error}
+                    if self.return_raw:
+                        payload["raw_rows"] = raw_rows
+                        payload["cat_name_map"] = self.cat_name_map
+                    self.close(payload)
 
     def cancelScan(self):
         self._cancel_event.set()

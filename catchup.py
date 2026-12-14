@@ -197,7 +197,7 @@ class XStreamity_Catchup_Categories(Screen):
         if cfg.interface.value == "xklass":
             menu_handler = self.showPopupMenu
 
-        self["category_actions"] = ActionMap(["XStreamityActions"], {
+        self["category_actions"] = ActionMap(["XStreamityActions", "NumberActions"], {
             "cancel": self.back,
             "red": self.back,
             "ok": self.parentalCheck,
@@ -212,6 +212,7 @@ class XStreamity_Catchup_Categories(Screen):
             "channelDown": self.pageDown,
             "0": self.reset,
             "rec": self.downloadVideo,
+            "2": self.restoreActiveRatings,
             "5": self.downloadVideo,
             "6": self.batchDownloadQueue,
             "bluelong": self.batchDownloadQueue,
@@ -221,7 +222,7 @@ class XStreamity_Catchup_Categories(Screen):
             "menu": menu_handler,
         }, -2)
 
-        self["channel_actions"] = ActionMap(["XStreamityActions"], {
+        self["channel_actions"] = ActionMap(["XStreamityActions", "NumberActions"], {
             "cancel": self.back,
             "red": self.back,
             "ok": self.parentalCheck,
@@ -235,6 +236,7 @@ class XStreamity_Catchup_Categories(Screen):
             "channelUp": self.pageUp,
             "channelDown": self.pageDown,
             "rec": self.downloadVideo,
+            "2": self.restoreActiveRatings,
             "5": self.downloadVideo,
             "6": self.batchDownloadQueue,
             "bluelong": self.batchDownloadQueue,
@@ -1271,6 +1273,10 @@ class XStreamity_Catchup_Categories(Screen):
             self["x_title"].setText("{} {}".format(timeall, title))
             self["x_description"].setText(description)
             self.showEPG()
+
+    def restoreActiveRatings(self):
+        from .core.ratings_manager import restore_active_ratings_screen
+        restore_active_ratings_screen(self.session)
 
     def openFullscreenTV(self):
         from .screens.fullscreen_tv import open_fullscreen_tv
