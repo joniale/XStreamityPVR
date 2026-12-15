@@ -1,10 +1,13 @@
 # -*- coding: utf-8 -*-
+from concurrent.futures import ThreadPoolExecutor
+import io
 import os
 import socket
 import tempfile
 import threading
 import time
 from datetime import datetime
+from urllib.parse import quote, urlparse
 
 import requests
 from PIL import Image, ImageEnhance, ImageFilter
@@ -43,9 +46,14 @@ except Exception:
     pass
 
 _UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
+_WIKI_UA = "XStreamityPVR/1.0 (https://github.com/joniale/XStreamityPVR; Enigma2 OpenViX)"
 
 # Visible lines fit inside the description box area
 VISIBLE_LINES = 9
+
+# Hosts that timed out directly (e.g. VPN blocking non-Cloudflare IPs) are proxied via wsrv.nl immediately
+_DIRECT_TIMEOUT_HOSTS = set()
+_HOST_LOCK = threading.Lock()
 
 
 def _wrap_text_to_lines(text, max_chars_per_line=82):
@@ -71,13 +79,18 @@ def _wrap_text_to_lines(text, max_chars_per_line=82):
     return lines
 
 
+def _build_wsrv_proxy_url(url, out_fmt="jpg"):
+    no_scheme = url.split("://", 1)[1] if "://" in url else url
+    return "https://wsrv.nl/?url={}&output={}".format(quote(no_scheme, safe="/:"), out_fmt)
+
+
 class LiveExtraInfoScreen(Screen):
     """
-    Rich XStreamity-inspired Live TV EPG & TV-Magazine Information Panel.
-    - Robust native Label text rendering with Python auto-rotation & manual scroll
-    - Diffused backdrop (PIL blur + vignette)
-    - Full artwork fallback cascade (Still -> FilmAffinity -> TV-Guide -> Picon)
-    - Now / Next program switching & 1-conn safe Record/Timer
+    Two-phase progressive Live TV EPG & TV-Magazine Information Panel:
+    - Phase 1: Fast JSON APIs render immediately & launch parallel image downloads.
+    - Works both WITH and WITHOUT VPN: uses RPDB / direct CDNs and automatically falls back
+      to Cloudflare wsrv.nl proxy whenever a direct image host times out on VPN.
+    - Phase 2: FilmAffinity & RT update ratings/badges/poster in background.
     """
 
     skin = """
@@ -121,10 +134,10 @@ class LiveExtraInfoScreen(Screen):
         <widget name="next_label" position="100,876" size="1720,36" font="Regular;23" foregroundColor="#8b949e" backgroundColor="#100d1117" transparent="1" zPosition="3" />
         <widget name="hint_bar" position="100,916" size="1720,30" font="Regular;20" foregroundColor="#8b949e" backgroundColor="#100d1117" transparent="1" zPosition="3" />
 
-        <widget name="key_red" position="100,960" size="300,52" font="Regular;27" foregroundColor="#ff7b72" backgroundColor="#100d1117" valign="center" transparent="1" zPosition="3" />
-        <widget name="key_green" position="420,960" size="430,52" font="Regular;27" foregroundColor="#3fb950" backgroundColor="#100d1117" valign="center" transparent="1" zPosition="3" />
-        <widget name="key_yellow" position="870,960" size="470,52" font="Regular;27" foregroundColor="#d29922" backgroundColor="#100d1117" valign="center" transparent="1" zPosition="3" />
-        <widget name="key_blue" position="1360,960" size="460,52" font="Regular;27" foregroundColor="#58a6ff" backgroundColor="#100d1117" halign="right" valign="center" transparent="1" zPosition="3" />
+        <widget name="key_red" position="100,960" size="300,52" font="Regular;27" foregroundColor="#ff7b72" backgroundColor="#000d1117" valign="center" transparent="1" zPosition="3" />
+        <widget name="key_green" position="420,960" size="430,52" font="Regular;27" foregroundColor="#3fb950" backgroundColor="#000d1117" valign="center" transparent="1" zPosition="3" />
+        <widget name="key_yellow" position="870,960" size="470,52" font="Regular;27" foregroundColor="#d29922" backgroundColor="#000d1117" valign="center" transparent="1" zPosition="3" />
+        <widget name="key_blue" position="1360,960" size="460,52" font="Regular;27" foregroundColor="#58a6ff" backgroundColor="#000d1117" halign="right" valign="center" transparent="1" zPosition="3" />
     </screen>
     """
 
@@ -144,11 +157,13 @@ class LiveExtraInfoScreen(Screen):
         self._cancel_event = threading.Event()
         self._lock = threading.Lock()
         self._pending_result = None
-        self._pending_status = ""
+        self._pending_status = None
         self._pending_images = {}
         self._current_info = None
+        self._got_cover = False
+        self._got_backdrop = False
         self._temp_files = []
-        self._mask2_img = self._load_mask2()
+        self._mask2_alpha = self._load_mask2_alpha()
 
         # Text line-paging state
         self._all_text_lines = []
@@ -214,13 +229,18 @@ class LiveExtraInfoScreen(Screen):
         self.onLayoutFinish.append(self._onReady)
         self.onClose.append(self._onCloseCleanup)
 
-    def _load_mask2(self):
+    def _load_mask2_alpha(self):
         try:
             mp = os.path.join(skin_directory, "common", "mask2.png")
             if os.path.isfile(mp):
                 im = Image.open(mp)
                 im.load()
-                return im
+                if im.mode in ("RGBA", "LA"):
+                    alpha = im.split()[-1]
+                else:
+                    alpha = im.convert("L")
+                im.close()
+                return alpha
         except Exception:
             pass
         return None
@@ -229,7 +249,7 @@ class LiveExtraInfoScreen(Screen):
         self.setTitle("Live TV Extra EPG Info")
         self._loadDefaultArt()
         self._startLookup()
-        self._poll_timer.start(250, False)
+        self._poll_timer.start(200, False)
 
     def _onCloseCleanup(self):
         self._cancel_event.set()
@@ -240,13 +260,15 @@ class LiveExtraInfoScreen(Screen):
         self._cleanupTempFiles()
 
     def _cleanupTempFiles(self):
-        for p in list(self._temp_files):
+        with self._lock:
+            files = list(self._temp_files)
+            self._temp_files = []
+        for p in files:
             try:
                 if p and os.path.isfile(p):
                     os.remove(p)
             except Exception:
                 pass
-        self._temp_files = []
 
     def _newTmp(self, prefix, suffix):
         base = dir_tmp if os.path.isdir(dir_tmp) else os.path.join(ETC_DIR, "tmp")
@@ -256,7 +278,8 @@ class LiveExtraInfoScreen(Screen):
             os.close(fd)
         except Exception:
             pass
-        self._temp_files.append(path)
+        with self._lock:
+            self._temp_files.append(path)
         return path
 
     def _loadDefaultArt(self):
@@ -269,6 +292,7 @@ class LiveExtraInfoScreen(Screen):
                 self["logo_img"].instance.setPixmapFromFile(blank)
             if self["cover_img"].instance and os.path.isfile(picon):
                 self["cover_img"].instance.setPixmapFromFile(picon)
+            self["artwork_caption"].setText("")
         except Exception:
             pass
 
@@ -306,8 +330,8 @@ class LiveExtraInfoScreen(Screen):
         self["ratings_label"].setText("")
         self["facts_label"].setText("")
         self["credits_label"].setText("")
-        self["badges_label"].setText("Searching...")
-        self["status_label"].setText("Looking up TV Guides, FilmAffinity, Cinemeta & TMDB...")
+        self["badges_label"].setText("Loading...")
+        self["status_label"].setText("Looking up Cinemeta, TMDB, TVMaze & TV Guides...")
         self._setTextLines(epg_d or "Searching program information...")
         self._updateNextFooter(ctx)
 
@@ -335,8 +359,14 @@ class LiveExtraInfoScreen(Screen):
         req_id = self._req_id
         cancel_ev = self._cancel_event
 
+        if force_refresh:
+            with _HOST_LOCK:
+                _DIRECT_TIMEOUT_HOSTS.clear()
+
         ctx = self._active_ctx()
         self._current_info = None
+        self._got_cover = False
+        self._got_backdrop = False
         self._view_mode = "enriched"
         self._renderImmediateBase(ctx)
 
@@ -348,7 +378,7 @@ class LiveExtraInfoScreen(Screen):
                     self._pending_status = msg
 
         def _worker():
-            info = self._enricher.enrich(
+            info, is_complete = self._enricher.enrich_fast(
                 ctx,
                 manual_query=self._manual_query,
                 cancel_event=cancel_ev,
@@ -360,191 +390,246 @@ class LiveExtraInfoScreen(Screen):
             with self._lock:
                 if req_id == self._req_id:
                     self._pending_result = info
-            self._prepareImagesAsync(info, req_id, cancel_ev)
+                    self._pending_status = "" if is_complete else "Loading artwork & FilmAffinity ratings..."
+
+            img_thread = threading.Thread(
+                target=self._prepareImagesAsync,
+                args=(info, req_id, cancel_ev),
+                daemon=True,
+            )
+            img_thread.start()
+
+            if not is_complete and not cancel_ev.is_set():
+                updated = self._enricher.enrich_slow_extras(info, cancel_event=cancel_ev)
+                if cancel_ev.is_set() or updated is None:
+                    return
+                with self._lock:
+                    if req_id == self._req_id:
+                        self._pending_result = updated
+                        self._pending_status = ""
+                if updated.get("fa_poster") and (not self._got_cover or not self._got_backdrop):
+                    self._prepareImagesAsync(updated, req_id, cancel_ev, fallback_url=updated["fa_poster"])
+            else:
+                with self._lock:
+                    if req_id == self._req_id:
+                        self._pending_status = ""
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _download_first_working_image(self, candidate_urls, cancel_ev):
+    def _download_and_decode_image(self, candidate_urls, cancel_ev, out_fmt="jpg"):
         sess = requests.Session()
+        seen = set()
         for u in candidate_urls:
             if not u or cancel_ev.is_set():
                 continue
             s = str(u).strip()
+            if not s or s in seen:
+                continue
+            seen.add(s)
+
+            raw = None
+            src_label = s
+
             if os.path.isfile(s):
                 try:
                     with open(s, "rb") as f:
-                        return f.read(), s
+                        raw = f.read()
                 except Exception:
-                    continue
-            if not s.startswith(("http://", "https://")):
+                    raw = None
+            elif s.startswith(("http://", "https://")):
+                ua = _WIKI_UA if ("wikimedia.org" in s or "wikipedia.org" in s) else _UA
+                host = (urlparse(s).hostname or "").lower()
+                with _HOST_LOCK:
+                    skip_direct = (host in _DIRECT_TIMEOUT_HOSTS) and (host != "wsrv.nl")
+
+                if not skip_direct:
+                    try:
+                        r = sess.get(s, headers={"User-Agent": ua}, timeout=(2.2, 5.5), verify=False)
+                        if r.status_code == 200 and len(r.content) > 512:
+                            raw = r.content
+                        r.close()
+                    except (requests.exceptions.ConnectTimeout, requests.exceptions.ConnectionError):
+                        if host:
+                            with _HOST_LOCK:
+                                _DIRECT_TIMEOUT_HOSTS.add(host)
+                        raw = None
+                    except Exception:
+                        raw = None
+
+                if not raw and host != "wsrv.nl" and not cancel_ev.is_set():
+                    try:
+                        proxy_u = _build_wsrv_proxy_url(s, out_fmt=out_fmt)
+                        rp = sess.get(proxy_u, headers={"User-Agent": _UA}, timeout=(3.5, 6.5), verify=False)
+                        if rp.status_code == 200 and len(rp.content) > 512:
+                            raw = rp.content
+                        rp.close()
+                    except Exception:
+                        raw = None
+
+            if not raw or cancel_ev.is_set():
                 continue
+
             try:
-                r = sess.get(s, headers={"User-Agent": _UA}, timeout=(1.8, 3.5), verify=False)
-                if r.status_code == 200 and len(r.content) > 1024:
-                    data = r.content
-                    r.close()
-                    return data, s
-                r.close()
-            except Exception:
+                im = Image.open(io.BytesIO(raw))
+                im.load()
+                if im.size[0] < 8 or im.size[1] < 8:
+                    im.close()
+                    continue
+                return im.convert("RGBA"), src_label
+            except Exception as e:
+                print("[XStreamityPVR][LiveExtraInfo] Image decode error {}: {}".format(s, e))
                 continue
+
         return None, ""
 
-    def _prepareImagesAsync(self, info, req_id, cancel_ev):
-        # Image candidate cascade with FilmAffinity & Magazine fallbacks
-        cover_candidates = [
-            info.get("episode_still_url"),
-            info.get("fa_poster"),
-            info.get("cover_url"),
-            info.get("guide_icon"),
-            info.get("picon_url"),
-        ]
+    def _prepareImagesAsync(self, info, req_id, cancel_ev, fallback_url=None):
+        try:
+            resamp = Image.Resampling.LANCZOS
+            bilinear = Image.Resampling.BILINEAR
+        except Exception:
+            resamp = Image.ANTIALIAS
+            bilinear = Image.BILINEAR
 
-        bd_candidates = [
-            info.get("backdrop_url"),
-            info.get("episode_still_url"),
-            info.get("fa_poster"),
-            info.get("cover_url"),
-            info.get("guide_icon"),
-        ]
+        def _publish(slot, value):
+            if cancel_ev.is_set():
+                return
+            with self._lock:
+                if req_id == self._req_id:
+                    self._pending_images[slot] = value
 
-        logo_candidates = [
-            info.get("logo_url"),
-        ]
-
-        def _proc_cover():
-            raw, src_used = self._download_first_working_image(cover_candidates, cancel_ev)
-            if not raw or cancel_ev.is_set():
-                return None, ""
+        def _proc_cover(urls):
+            im, src_used = self._download_and_decode_image(urls, cancel_ev, out_fmt="jpg")
+            if im is None or cancel_ev.is_set():
+                return
             try:
-                tmp_in = self._newTmp("xspvr_cov_in_", ".img")
                 tmp_out = self._newTmp("xspvr_cov_", ".png")
-                with open(tmp_in, "wb") as f:
-                    f.write(raw)
-                im = Image.open(tmp_in).convert("RGBA")
                 box_w, box_h = 360, 540
-                try:
-                    resamp = Image.Resampling.LANCZOS
-                except Exception:
-                    resamp = Image.ANTIALIAS
-                im.thumbnail((box_w, box_h), resamp)
+                ratio = min(box_w / float(max(1, im.size[0])), box_h / float(max(1, im.size[1])))
+                nw = max(1, int(round(im.size[0] * ratio)))
+                nh = max(1, int(round(im.size[1] * ratio)))
+                if im.size != (nw, nh):
+                    im = im.resize((nw, nh), resamp)
                 bg = Image.new("RGBA", (box_w, box_h), (16, 22, 34, 0))
-                left = (box_w - im.size[0]) // 2
-                top = (box_h - im.size[1]) // 2
+                left = (box_w - nw) // 2
+                top = (box_h - nh) // 2
                 bg.paste(im, (left, top), mask=im)
-                bg.save(tmp_out, "PNG")
+                bg.save(tmp_out, "PNG", compress_level=1)
                 im.close()
-                return tmp_out, src_used
-            except Exception:
-                return None, ""
+                self._got_cover = True
+                _publish("cover", (tmp_out, src_used))
+            except Exception as e:
+                print("[XStreamityPVR][LiveExtraInfo] Cover render error:", e)
 
-        def _proc_backdrop(cover_data=None):
-            raw = None
-            if bd_candidates:
-                raw, _ = self._download_first_working_image(bd_candidates, cancel_ev)
-            if not raw and cover_data:
-                raw = cover_data
-            if not raw or cancel_ev.is_set():
-                return None
+        def _proc_backdrop(urls):
+            im, _src_used = self._download_and_decode_image(urls, cancel_ev, out_fmt="jpg")
+            if im is None or cancel_ev.is_set():
+                return
             try:
-                tmp_in = self._newTmp("xspvr_bd_in_", ".img")
                 tmp_out = self._newTmp("xspvr_bd_", ".png")
-                with open(tmp_in, "wb") as f:
-                    f.write(raw)
-                im = Image.open(tmp_in).convert("RGBA")
+                small_w, small_h = 450, 250
                 target = (1800, 1000)
-                try:
-                    resamp = Image.Resampling.LANCZOS
-                except Exception:
-                    resamp = Image.ANTIALIAS
-                ratio = max(target[0] / float(max(1, im.size[0])), target[1] / float(max(1, im.size[1])))
-                nw = max(target[0], int(im.size[0] * ratio))
-                nh = max(target[1], int(im.size[1] * ratio))
-                im = im.resize((nw, nh), resamp)
-                left = (nw - target[0]) // 2
-                top = (nh - target[1]) // 2
-                im = im.crop((left, top, left + target[0], top + target[1]))
-                im = im.filter(ImageFilter.GaussianBlur(radius=14))
-                im = ImageEnhance.Brightness(im).enhance(0.38)
+                ratio = max(small_w / float(max(1, im.size[0])), small_h / float(max(1, im.size[1])))
+                nw = max(small_w, int(im.size[0] * ratio))
+                nh = max(small_h, int(im.size[1] * ratio))
+                im = im.resize((nw, nh), bilinear)
+                left = (nw - small_w) // 2
+                top = (nh - small_h) // 2
+                im = im.crop((left, top, left + small_w, top + small_h))
+                im = im.filter(ImageFilter.GaussianBlur(radius=4))
+                im = ImageEnhance.Brightness(im).enhance(0.45)
+                im = im.resize(target, bilinear)
 
-                alpha_mask = Image.new("L", target, 155)
-                if self._mask2_img is not None:
+                alpha_mask = Image.new("L", target, 165)
+                if self._mask2_alpha is not None:
                     try:
-                        alpha_mask = self._mask2_img.convert("L").resize(target, resamp)
+                        alpha_mask = self._mask2_alpha.resize(target, bilinear)
                     except Exception:
                         pass
                 base = Image.new("RGBA", target, (13, 17, 23, 255))
                 base.paste(im, (0, 0), alpha_mask)
-                base.save(tmp_out, "PNG")
+                base.save(tmp_out, "PNG", compress_level=1)
                 im.close()
-                return tmp_out
-            except Exception:
-                return None
+                self._got_backdrop = True
+                _publish("backdrop", tmp_out)
+            except Exception as e:
+                print("[XStreamityPVR][LiveExtraInfo] Backdrop render error:", e)
 
-        def _proc_logo():
-            raw, _ = self._download_first_working_image(logo_candidates, cancel_ev)
-            if not raw or cancel_ev.is_set():
-                return None
+        def _proc_logo(urls):
+            im, _src_used = self._download_and_decode_image(urls, cancel_ev, out_fmt="png")
+            if im is None or cancel_ev.is_set():
+                return
             try:
-                tmp_in = self._newTmp("xspvr_lg_in_", ".img")
                 tmp_out = self._newTmp("xspvr_lg_", ".png")
-                with open(tmp_in, "wb") as f:
-                    f.write(raw)
-                im = Image.open(tmp_in).convert("RGBA")
                 box_w, box_h = 440, 120
-                try:
-                    resamp = Image.Resampling.LANCZOS
-                except Exception:
-                    resamp = Image.ANTIALIAS
                 im.thumbnail((box_w, box_h), resamp)
                 bg = Image.new("RGBA", (box_w, box_h), (0, 0, 0, 0))
                 left = box_w - im.size[0]
                 top = 0
                 bg.paste(im, (left, top), mask=im)
-                bg.save(tmp_out, "PNG")
+                bg.save(tmp_out, "PNG", compress_level=1)
                 im.close()
-                return tmp_out
-            except Exception:
-                return None
+                _publish("logo", tmp_out)
+            except Exception as e:
+                print("[XStreamityPVR][LiveExtraInfo] Logo render error:", e)
 
-        cov_path, src_used = _proc_cover()
-        if cov_path and not cancel_ev.is_set():
-            with self._lock:
-                if req_id == self._req_id:
-                    self._pending_images["cover"] = (cov_path, src_used)
+        if fallback_url:
+            if not self._got_cover:
+                _proc_cover([fallback_url])
+            if not self._got_backdrop:
+                _proc_backdrop([fallback_url])
+            return
 
-        bd_path = _proc_backdrop()
-        if bd_path and not cancel_ev.is_set():
-            with self._lock:
-                if req_id == self._req_id:
-                    self._pending_images["backdrop"] = bd_path
+        cover_candidates = [
+            info.get("rpdb_poster"),
+            info.get("cover_url"),
+            info.get("imdb_poster"),
+            info.get("fa_poster"),
+            info.get("episode_still_url"),
+            info.get("guide_icon"),
+            info.get("picon_url"),
+        ]
+        bd_candidates = [
+            info.get("backdrop_url"),
+            info.get("episode_still_url"),
+            info.get("cover_url"),
+            info.get("rpdb_poster"),
+            info.get("imdb_poster"),
+            info.get("fa_poster"),
+            info.get("guide_icon"),
+        ]
+        logo_candidates = [
+            info.get("logo_url"),
+        ]
 
-        lg_path = _proc_logo()
-        if lg_path and not cancel_ev.is_set():
-            with self._lock:
-                if req_id == self._req_id:
-                    self._pending_images["logo"] = lg_path
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f1 = pool.submit(_proc_cover, cover_candidates)
+            f2 = pool.submit(_proc_backdrop, bd_candidates)
+            f3 = pool.submit(_proc_logo, logo_candidates)
+            f1.result()
+            f2.result()
+            f3.result()
 
     def _pollTick(self):
         res = None
-        status_msg = ""
+        status_msg = None
         imgs = {}
         with self._lock:
             if self._pending_result is not None:
                 res = self._pending_result
                 self._pending_result = None
-            if self._pending_status:
+            if self._pending_status is not None:
                 status_msg = self._pending_status
-                self._pending_status = ""
+                self._pending_status = None
             if self._pending_images:
                 imgs = dict(self._pending_images)
                 self._pending_images.clear()
 
-        if status_msg and self._current_info is None:
-            self["status_label"].setText(status_msg)
-
         if res is not None:
             self._current_info = res
             self._renderInfoView()
+
+        if status_msg is not None:
+            self["status_label"].setText(status_msg)
 
         for slot, val in imgs.items():
             if slot == "cover":
@@ -552,14 +637,24 @@ class LiveExtraInfoScreen(Screen):
                 if path and os.path.isfile(path):
                     try:
                         self["cover_img"].instance.setPixmapFromFile(path)
-                        if "pics.filmaffinity" in src_used:
+                        if "ratingposterdb" in src_used:
+                            self["artwork_caption"].setText("IMDb / RPDB Poster")
+                        elif "pics.filmaffinity" in src_used:
                             self["artwork_caption"].setText("FilmAffinity Poster")
+                        elif "media-amazon" in src_used:
+                            self["artwork_caption"].setText("IMDb Poster")
+                        elif "image.tmdb.org" in src_used:
+                            self["artwork_caption"].setText("TMDB Poster")
+                        elif "tvmaze" in src_used:
+                            self["artwork_caption"].setText("TVMaze Poster")
+                        elif "metahub" in src_used:
+                            self["artwork_caption"].setText("Cinemeta Poster")
+                        elif "wikimedia" in src_used or "wikipedia" in src_used:
+                            self["artwork_caption"].setText("Wikipedia Photo")
                         elif "sincroguia" in src_used or "movistar" in src_used:
                             self["artwork_caption"].setText("TV Guide / Magazine Photo")
-                        elif "episodes" in src_used:
-                            self["artwork_caption"].setText("Episode Still")
-                        elif "poster" in src_used:
-                            self["artwork_caption"].setText("Series / Movie Poster")
+                        else:
+                            self["artwork_caption"].setText("Channel / Program Artwork")
                     except Exception:
                         pass
             elif slot == "backdrop" and val and os.path.isfile(val):
@@ -590,7 +685,6 @@ class LiveExtraInfoScreen(Screen):
                 "picon_url": info.get("picon_url", ""),
             }
 
-        self["status_label"].setText("")
         badges = "  |  ".join(info.get("source_badges") or [])
         self["badges_label"].setText(badges)
 
@@ -727,7 +821,6 @@ class LiveExtraInfoScreen(Screen):
         max_offset = tot - VISIBLE_LINES
         next_offset = self._current_line_offset + 3
         if next_offset > max_offset:
-            # End of text reached: wrap back to the beginning with a small pause
             self._current_line_offset = 0
             self._pause_at_boundary_ticks = 2
         else:

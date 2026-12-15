@@ -339,6 +339,19 @@ class XStreamity_Live_Categories(Screen):
 
         self.timer = eTimer()
 
+        self._bg_precache_timer = eTimer()
+        try:
+            self._bg_precache_timer.callback.append(self._triggerBgPrecache)
+        except:
+            self._bg_precache_conn = self._bg_precache_timer.timeout.connect(self._triggerBgPrecache)
+
+        self._alt_epg_retry_count = 0
+        self._alt_epg_retry_timer = eTimer()
+        try:
+            self._alt_epg_retry_timer.callback.append(self._retryAddEPG)
+        except:
+            self._alt_epg_retry_conn = self._alt_epg_retry_timer.timeout.connect(self._retryAddEPG)
+
         self.timerImage = eTimer()
         try:
             self.timerImage.callback.append(self.downloadImage)
@@ -413,6 +426,10 @@ class XStreamity_Live_Categories(Screen):
         except:
             pass
 
+        try:
+            self._bg_precache_timer.stop()
+        except:
+            pass
         # Invalidate any in-flight downloadPage callbacks (zap protection)
         try:
             self._picon_req_id += 1
@@ -1071,8 +1088,9 @@ class XStreamity_Live_Categories(Screen):
                 if not self.showingshortEPG:
                     self["epg_list"].setIndex(current_index)
 
-                    if not self.xmltvdownloaded and os.path.isfile(self.epgjsonfile):
+                    if not self.xmltvdownloaded:
                         self.xmltvdownloaded = True
+                        self._alt_epg_retry_count = 0
                         self.addEPG()
                     else:
                         self.refreshEPGInfo()
@@ -1080,6 +1098,11 @@ class XStreamity_Live_Categories(Screen):
                 if cfg.channelpicons.value:
                     self._stopTimerImage()
                     self.timerImage.start(250, True)
+                try:
+                    self._bg_precache_timer.stop()
+                    self._bg_precache_timer.start(1500, True)
+                except:
+                    pass
 
         else:
             position = 0
@@ -1093,106 +1116,279 @@ class XStreamity_Live_Categories(Screen):
             self["key_blue"].setText("")
             self.hideEPG()
 
+    def _getUsbPiconCacheDir(self):
+        try:
+            from .core.pvr_config import get_picon_cache_dir
+            return get_picon_cache_dir()
+        except Exception:
+            return ""
+
+    def _triggerBgPrecache(self):
+        if self.level != 2 or self.showingshortEPG:
+            return
+        cur = self["main_list"].getCurrent()
+        if not cur:
+            return
+        try:
+            from .core.live_epg_enricher import LiveEPGEnricher
+            ch_name = str(cur[0]).strip()
+            picon_url = str(cur[5]).strip() if len(cur) > 5 else ""
+            idx = self["main_list"].getIndex()
+            epg_title = ""
+            epg_desc = ""
+            start_ts = 0.0
+            end_ts = 0.0
+            next_title = ""
+            next_desc = ""
+            if len(self.epglist) > idx:
+                row = self.epglist[idx]
+                epg_title = str(row[3] or "").strip()
+                epg_desc = str(row[4] or "").strip()
+                next_title = str(row[6] or "").strip()
+                next_desc = str(row[7] or "").strip()
+                start_ts = float(row[9] or 0) if len(row) > 9 and row[9] else 0.0
+                end_ts = float(row[10] or 0) if len(row) > 10 and row[10] else 0.0
+            LiveEPGEnricher.get_instance().enqueue_background_precache({
+                "channel_name": ch_name,
+                "epg_title": epg_title,
+                "epg_desc": epg_desc,
+                "start_ts": start_ts,
+                "end_ts": end_ts,
+                "next_title": next_title,
+                "next_desc": next_desc,
+                "next_start_ts": end_ts,
+                "next_end_ts": 0.0,
+                "picon_url": picon_url,
+            })
+        except Exception:
+            pass
+
+    def _buildLocalPiconIndex(self):
+        from .core.pvr_config import CACHE_STORAGE_HDD, get_setting
+        cur_mode = str(get_setting("cache_storage_mode", "usb") or "usb").lower()
+        if getattr(self, "_picon_index_built", False) and getattr(self, "_picon_index_mode", "") == cur_mode:
+            return
+        self._picon_index_built = True
+        self._picon_index_mode = cur_mode
+        self._picon_by_file = {}
+        self._picon_by_b1b2 = {}
+        self._picon_by_name = {}
+        search_dirs = ["/media/usb/picon", "/usr/share/enigma2/picon", "/picon"]
+        if cur_mode == CACHE_STORAGE_HDD:
+            search_dirs.append("/media/hdd/picon")
+        picon_cache = self._getUsbPiconCacheDir()
+        if picon_cache:
+            search_dirs.append(picon_cache)
+
+        for base in search_dirs:
+            if not os.path.isdir(base):
+                continue
+            try:
+                files = os.listdir(base)
+            except Exception:
+                continue
+            for fn in files:
+                if not fn.lower().endswith(".png"):
+                    continue
+                full_p = os.path.join(base, fn)
+                stem = fn[:-4]
+                low_stem = stem.lower()
+                self._picon_by_file.setdefault(low_stem, full_p)
+                parts = stem.split("_")
+                if len(parts) >= 6:
+                    key = (parts[3].lower(), parts[4].lower())
+                    prev = self._picon_by_b1b2.get(key)
+                    if not prev or parts[0] in ("4097", "1"):
+                        self._picon_by_b1b2[key] = full_p
+                else:
+                    cname = re.sub(r"[^a-z0-9]", "", low_stem)
+                    if cname:
+                        self._picon_by_name.setdefault(cname, full_p)
+
+    def _findLocalPicon(self, ch_name, stream_id, service_ref):
+        self._buildLocalPiconIndex()
+        usb_cache = self._getUsbPiconCacheDir()
+        if usb_cache and stream_id:
+            sid_cache = os.path.join(usb_cache, "sid_{}.png".format(stream_id))
+            if os.path.isfile(sid_cache) and os.path.getsize(sid_cache) > 100:
+                return sid_cache
+        if service_ref:
+            try:
+                sref_parts = str(service_ref).split(":")[:10]
+                exact = "_".join(sref_parts).lower()
+                if exact in self._picon_by_file:
+                    return self._picon_by_file[exact]
+                if len(sref_parts) >= 5:
+                    hit = self._picon_by_b1b2.get((sref_parts[3].lower(), sref_parts[4].lower()))
+                    if hit:
+                        return hit
+            except Exception:
+                pass
+        if stream_id and str(stream_id).isdigit():
+            try:
+                sid = int(stream_id)
+                b1 = format(sid // 65535, "x").lower()
+                b2 = format(sid - (sid // 65535) * 65535, "x").lower()
+                hit = self._picon_by_b1b2.get((b1, b2))
+                if hit:
+                    return hit
+            except Exception:
+                pass
+        if ch_name:
+            clean_n = re.sub(r"[^a-z0-9]", "", str(ch_name).lower())
+            if clean_n in self._picon_by_name:
+                return self._picon_by_name[clean_n]
+            stripped_n = re.sub(r"(?:uhd|4k|fhd|hd|sd|de|es)$", "", clean_n)
+            if stripped_n in self._picon_by_name:
+                return self._picon_by_name[stripped_n]
+        return ""
+
+    def _onPiconReady(self, req_id, temp):
+        if getattr(self, "_picon_req_id", 0) != req_id:
+            try:
+                if temp and os.path.exists(temp):
+                    os.remove(temp)
+            except Exception:
+                pass
+            return
+        self.resizeImage(temp, req_id=req_id)
+
+    def _onPiconFailed(self, req_id, temp):
+        try:
+            if temp and os.path.exists(temp):
+                os.remove(temp)
+        except Exception:
+            pass
+        if getattr(self, "_picon_req_id", 0) == req_id:
+            self.loadDefaultImage()
+
     def downloadImage(self):
         if debugs:
             print("*** downloadImage ***")
 
-        if not self["main_list"].getCurrent():
+        cur = self["main_list"].getCurrent()
+        if not cur:
             self.loadDefaultImage()
             return
 
-        # Clear immediately so previous image doesn't remain if new fails
         self.loadBlankImage()
 
-        # bump request id so stale callbacks can be ignored (zap protection)
         try:
             self._picon_req_id += 1
-        except:
+        except Exception:
             self._picon_req_id = 1
 
         req_id = self._picon_req_id
+        ch_name = str(cur[0] or "").strip() if len(cur) > 0 else ""
+        stream_id = str(cur[4] or "").strip() if len(cur) > 4 else ""
+        desc_image = str(cur[5] or "").strip() if len(cur) > 5 else ""
+        service_ref = str(cur[7] or "").strip() if len(cur) > 7 else ""
 
-        desc_image = ""
+        import io
+        import threading
+        from twisted.internet import reactor
         try:
-            desc_image = self["main_list"].getCurrent()[5]
-        except:
-            desc_image = ""
+            from urllib.parse import quote
+        except ImportError:
+            from urllib import quote
 
-        if not desc_image or str(desc_image).lower() == "n/a":
-            self.loadDefaultImage()
-            return
-
-        if not desc_image.startswith(("http://", "https://")):
-            self.loadDefaultImage()
-            return
-
-        fd = None
-        temp = None
-
-        try:
-            fd, temp = tempfile.mkstemp(prefix="xst_live_picon_", suffix=".png", dir=dir_tmp)
+        local_p = self._findLocalPicon(ch_name, stream_id, service_ref)
+        if local_p and os.path.isfile(local_p):
             try:
+                fd, temp = tempfile.mkstemp(prefix="xst_live_picon_", suffix=".png", dir=dir_tmp)
                 os.close(fd)
-            except:
+                with open(local_p, "rb") as rf, open(temp, "wb") as wf:
+                    wf.write(rf.read())
+                self.resizeImage(temp, req_id=req_id)
+                return
+            except Exception:
                 pass
 
-            parsed = urlparse(desc_image)
-            domain = parsed.hostname
-            scheme = parsed.scheme
+        if not hasattr(glob, "_picon_timeout_hosts"):
+            glob._picon_timeout_hosts = set()
 
-            url = desc_image
-            if pythonVer == 3:
-                try:
-                    url = desc_image.encode()
-                except:
-                    url = desc_image
+        usb_cache = self._getUsbPiconCacheDir()
 
-            def _cleanup_temp():
+        def _worker():
+            temp = None
+            try:
+                fd, temp = tempfile.mkstemp(prefix="xst_live_picon_", suffix=".png", dir=dir_tmp)
                 try:
-                    if temp and os.path.exists(temp):
-                        os.remove(temp)
-                except:
+                    os.close(fd)
+                except Exception:
                     pass
 
-            def _ok(_data=None):
-                # ignore stale callback if user moved again
-                if getattr(self, "_picon_req_id", 0) != req_id:
-                    _cleanup_temp()
-                    return
+                urls = []
+                if desc_image and desc_image.lower() != "n/a" and desc_image.startswith(("http://", "https://")):
+                    urls.append(desc_image)
 
-                self.resizeImage(temp, req_id=req_id)
+                try:
+                    from .core.tv_guide_providers import TVGuideRepository
+                    alt_icon = TVGuideRepository.get_instance().get_channel_icon(ch_name)
+                    if alt_icon and alt_icon not in urls:
+                        urls.append(alt_icon)
+                except Exception:
+                    pass
 
-            def _err(_failure=None):
-                if getattr(self, "_picon_req_id", 0) != req_id:
-                    _cleanup_temp()
-                    return
+                for u in urls:
+                    if getattr(self, "_picon_req_id", 0) != req_id:
+                        reactor.callFromThread(self._onPiconFailed, req_id, temp)
+                        return
 
-                _cleanup_temp()
-                self.loadDefaultImage()
+                    host = (urlparse(u).hostname or "").lower()
+                    content = None
 
-            if scheme == "https" and sslverify:
-                sniFactory = SNIFactory(domain)
-                d = downloadPage(url, temp, sniFactory, timeout=2)
-            else:
-                d = downloadPage(url, temp, timeout=2)
+                    if host not in glob._picon_timeout_hosts:
+                        try:
+                            r = requests.get(u, headers=hdr, timeout=(1.8, 4.0), allow_redirects=True, verify=False)
+                            if r.status_code == 200 and len(r.content) > 100:
+                                content = r.content
+                            r.close()
+                        except (requests.exceptions.ConnectTimeout, requests.exceptions.ConnectionError):
+                            if host:
+                                glob._picon_timeout_hosts.add(host)
+                            content = None
+                        except Exception:
+                            content = None
 
-            d.addCallback(_ok)
-            d.addErrback(_err)
+                    if content is None and host != "wsrv.nl":
+                        try:
+                            no_scheme = u.split("://", 1)[1] if "://" in u else u
+                            proxy_u = "https://wsrv.nl/?url={}&output=png".format(quote(no_scheme, safe="/:"))
+                            rp = requests.get(proxy_u, headers=hdr, timeout=(3.5, 6.0), verify=False)
+                            if rp.status_code == 200 and len(rp.content) > 100:
+                                content = rp.content
+                            rp.close()
+                        except Exception:
+                            content = None
 
-        except Exception:
-            try:
-                if fd:
-                    os.close(fd)
-            except:
-                pass
+                    if content:
+                        try:
+                            im_chk = Image.open(io.BytesIO(content))
+                            im_chk.verify()
+                        except Exception:
+                            continue
 
-            try:
-                if temp and os.path.exists(temp):
-                    os.remove(temp)
-            except:
-                pass
+                        with open(temp, "wb") as wf:
+                            wf.write(content)
 
-            self.loadDefaultImage()
+                        # Persist verified picon to USB cache so /media/hdd stays asleep
+                        if usb_cache and stream_id:
+                            try:
+                                cpath = os.path.join(usb_cache, "sid_{}.png".format(stream_id))
+                                with open(cpath, "wb") as cf:
+                                    cf.write(content)
+                            except Exception:
+                                pass
+
+                        reactor.callFromThread(self._onPiconReady, req_id, temp)
+                        return
+
+                reactor.callFromThread(self._onPiconFailed, req_id, temp)
+            except Exception:
+                reactor.callFromThread(self._onPiconFailed, req_id, temp)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def loadBlankImage(self, data=None):
         if debugs:
@@ -1776,6 +1972,10 @@ class XStreamity_Live_Categories(Screen):
             return
 
         try:
+            self._alt_epg_retry_timer.stop()
+        except:
+            pass
+        try:
             os.remove(os.path.join(dir_tmp, "liveepg.xml"))
         except:
             pass
@@ -1884,9 +2084,17 @@ class XStreamity_Live_Categories(Screen):
             self.epgJson = self._get_epg_json()
 
             try:
-                offset = int(glob.active_playlist["player_info"]["epgoffset"]) * 3600
+                offset = int(glob.active_playlist.get("player_info", {}).get("epgoffset") or 0) * 3600
 
                 for channel in self.list2:
+                    channel[9] = ""
+                    channel[10] = ""
+                    channel[11] = ""
+                    channel[12] = ""
+                    channel[13] = ""
+                    channel[14] = ""
+                    channel[19] = None
+                    channel[20] = None
                     epg_channel_id = channel[4].lower()
 
                     if self.epgJson and epg_channel_id in self.epgJson:
@@ -1919,7 +2127,8 @@ class XStreamity_Live_Categories(Screen):
                         serviceref = channel[8]
 
                         events = ["IBDTEX", (serviceref, -1, -1, -1)]  # search next 12 hours
-                        self.eventslist = [] if self.epgcache is None else self.epgcache.lookupEvent(events)
+                        raw_events = [] if self.epgcache is None else self.epgcache.lookupEvent(events)
+                        self.eventslist = list(raw_events) if raw_events else []
 
                         for i in range(len(self.eventslist)):
                             if self.eventslist[i][1] is not None:
@@ -1964,9 +2173,10 @@ class XStreamity_Live_Categories(Screen):
                 # Fast O(1) batch fallback to Alternative TV Guide (TDTChannels / EPGShare01 in USB)
                 try:
                     from .core.tv_guide_providers import TVGuideRepository
+                    repo = TVGuideRepository.get_instance()
                     missing_names = [ch[1] for ch in self.list2 if not ch[10] and not ch[18]]
                     if missing_names:
-                        batch_map = TVGuideRepository.get_instance().lookup_batch(missing_names, at_ts=now)
+                        batch_map = repo.lookup_batch(missing_names, at_ts=now)
                         if batch_map:
                             for ch in self.list2:
                                 if not ch[10] and not ch[18]:
@@ -1981,11 +2191,24 @@ class XStreamity_Live_Categories(Screen):
                                             ch[13] = str(alt_sched["next_title"])
                                             ch[14] = str(alt_sched.get("next_desc", ""))
                                             ch[20] = int(alt_sched["next_start_ts"])
+                                        elif alt_sched.get("end_ts"):
+                                            ch[12] = str(time.strftime("%H:%M", time.localtime(alt_sched["end_ts"])))
+                                            ch[20] = int(alt_sched["end_ts"])
+                        elif repo.is_staging_active() and self._alt_epg_retry_count < 6:
+                            self._alt_epg_retry_count += 1
+                            self._alt_epg_retry_timer.start(2500, True)
                 except Exception as e:
                     print("[XStreamityPVR] addEPG alt-schedule fallback error:", e)
 
-                self.epglist = [buildEPGListEntry(x[0], x[1], x[9], x[10], x[11], x[12], x[13], x[14], x[18], x[19], x[20]) for x in self.list2 if x[18] is False]
+                if self.chosen_category == "favourites":
+                    self.epglist = [buildEPGListEntry(x[0], x[1], x[9], x[10], x[11], x[12], x[13], x[14], x[18], x[19], x[20]) for x in self.list2 if x[16] is True]
+                else:
+                    self.epglist = [buildEPGListEntry(x[0], x[1], x[9], x[10], x[11], x[12], x[13], x[14], x[18], x[19], x[20]) for x in self.list2 if x[18] is False]
                 self["epg_list"].updateList(self.epglist)
+                try:
+                    self["epg_list"].setIndex(self["main_list"].getIndex())
+                except Exception:
+                    pass
 
                 instance = self["epg_list"].master.master.instance
                 instance.setSelectionEnable(0)
@@ -1993,6 +2216,10 @@ class XStreamity_Live_Categories(Screen):
                 self.refreshEPGInfo()
             except Exception as e:
                 print(e)
+
+    def _retryAddEPG(self):
+        if self.level == 2 and not self.showingshortEPG and self.list2:
+            self.addEPG()
 
     def hideEPG(self):
         if debugs:

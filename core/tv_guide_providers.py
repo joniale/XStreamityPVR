@@ -5,6 +5,7 @@ import io
 import json
 import os
 import re
+import shutil
 import socket
 import threading
 import time
@@ -23,7 +24,7 @@ try:
 except Exception:
     pass
 
-from .pvr_config import ETC_DIR, USB_DIR, get_setting
+from .pvr_config import ETC_DIR, HDD_CACHE_DIR, USB_DIR, format_bytes, get_cache_root_dir, get_setting
 
 try:
     urllib3_cn.allowed_gai_family = lambda: socket.AF_INET
@@ -31,6 +32,7 @@ except Exception:
     pass
 
 _UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
+_WIKI_UA = "XStreamityPVR/1.0 (https://github.com/joniale/XStreamityPVR; Enigma2 OpenViX)"
 
 TDT_CHANNELS_JSON_URL = "https://www.tdtchannels.com/epg/TV.json"
 EPGSHARE_DE_URL = "https://epgshare01.online/epgshare01/epg_ripper_DE1.xml.gz"
@@ -41,12 +43,16 @@ _RE_CHANNEL_PREFIX = re.compile(
     re.IGNORECASE,
 )
 _RE_CHANNEL_QUALITY = re.compile(
-    r"\b(?:uhd|4k|fhd|hd|sd|hevc|h265|h264|raw|vip|backup|alt|live|tv|plus\s*hd|\d+fps)\b",
+    r"\b(?:uhd|4k|8k|fhd|hd|sd|hevc|h265|h\.?265|h264|h\.?264|raw|vip|backup|alt|live|tv|plus\s*hd|\d+fps)\b",
     re.IGNORECASE,
 )
 _RE_REGIONAL_SUFFIX = re.compile(
     r"\s+(?:hh|hb|nds|west|nrw|bw|bayern|nord|ost|sued|sud|sachsen|berlin|brandenburg|hessen|rhein|main|"
     r"austria|at|schweiz|ch|madrid|catalunya|andalucia|galicia|euskadi|valencia|canarias|aragon|asturias|murcia)$",
+    re.IGNORECASE,
+)
+_RE_TRAILING_COUNTRY = re.compile(
+    r"\s+(?:de|es|at|ch|uk|us|fr|it|pt|nl|pl|tr|ru)$",
     re.IGNORECASE,
 )
 
@@ -125,12 +131,14 @@ _CHANNEL_ALIASES = {
 
 
 class HostBreaker:
-    """Shared circuit-breaker so unreachable/blocked hosts fail in 0 ms for 3 minutes."""
+    """Shared circuit-breaker so blocked/VPN-dropped hosts fail in 0 ms."""
 
-    def __init__(self, cooldown_sec=180.0):
+    def __init__(self, cooldown_sec=90.0, failure_threshold=2):
         self._lock = threading.Lock()
         self._cooldown_sec = float(cooldown_sec)
+        self._threshold = max(1, int(failure_threshold))
         self._blocked_until = {}
+        self._fail_counts = {}
 
     def is_blocked(self, host):
         with self._lock:
@@ -140,24 +148,38 @@ class HostBreaker:
                 return False
             return True
 
-    def mark_failed(self, host):
+    def mark_failed(self, host, immediate=False):
         with self._lock:
-            self._blocked_until[host] = time.monotonic() + self._cooldown_sec
+            if immediate:
+                self._blocked_until[host] = time.monotonic() + self._cooldown_sec
+                self._fail_counts[host] = 0
+                return
+            cnt = self._fail_counts.get(host, 0) + 1
+            self._fail_counts[host] = cnt
+            if cnt >= self._threshold:
+                self._blocked_until[host] = time.monotonic() + self._cooldown_sec
+                self._fail_counts[host] = 0
 
     def mark_ok(self, host):
         with self._lock:
+            self._fail_counts.pop(host, None)
             self._blocked_until.pop(host, None)
 
+    def clear_all(self):
+        with self._lock:
+            self._fail_counts.clear()
+            self._blocked_until.clear()
 
-GLOBAL_HOST_BREAKER = HostBreaker(cooldown_sec=180.0)
+
+GLOBAL_HOST_BREAKER = HostBreaker(cooldown_sec=90.0, failure_threshold=2)
 
 
 def get_tvguide_cache_dir():
-    if os.path.isdir("/media/usb"):
-        path = os.path.join(USB_DIR, "tvguide_cache")
-    else:
-        path = os.path.join(ETC_DIR, "tmp", "tvguide_cache")
-    os.makedirs(path, exist_ok=True)
+    path = os.path.join(get_cache_root_dir(), "tvguide_cache")
+    try:
+        os.makedirs(path, exist_ok=True)
+    except OSError:
+        pass
     return path
 
 
@@ -182,9 +204,18 @@ def normalize_channel_name(name):
 def strip_regional_variant(norm_name):
     if not norm_name:
         return ""
-    s = _RE_REGIONAL_SUFFIX.sub("", norm_name).strip()
+    s = str(norm_name).strip()
+    for _ in range(2):
+        prev = s
+        s = _RE_TRAILING_COUNTRY.sub("", s).strip()
+        s = _RE_REGIONAL_SUFFIX.sub("", s).strip()
+        if s == prev:
+            break
     if s in _CHANNEL_ALIASES:
         return _CHANNEL_ALIASES[s]
+    compact = s.replace(" ", "")
+    if compact in _CHANNEL_ALIASES:
+        return _CHANNEL_ALIASES[compact]
     return s
 
 
@@ -194,7 +225,7 @@ def infer_channel_region(channel_name, fallback_lang="en"):
         return "de"
     if re.search(r"(?:^|[\s\|\[\(])(?:ES|SPA|ESP|MOVISTAR|TDT)(?:[\s\|\]\)\:]|$)", raw):
         return "es"
-    norm = normalize_channel_name(channel_name)
+    norm = strip_regional_variant(normalize_channel_name(channel_name))
     de_markers = {
         "das erste", "zdf", "rtl", "sat 1", "prosieben", "kabel eins", "vox",
         "rtl zwei", "zdfneo", "zdfinfo", "3sat", "kika", "phoenix", "wdr", "ndr",
@@ -238,7 +269,7 @@ def _parse_xmltv_time(ts_str):
 class TVGuideRepository:
     """
     3-Tier Alternative TV Guide Repository with O(1) RAM hash index + O(log N) bisect:
-      1. Builds fast_map + sorted start_times once on cache load.
+      1. Builds fast_map + sorted start_times + channel icon map once on cache load.
       2. lookup_batch() resolves hundreds of channels in <15ms (0 disk reads, 0 SequenceMatcher).
       3. Stale caches trigger silent background .staging download + atomic os.replace().
     """
@@ -259,7 +290,11 @@ class TVGuideRepository:
         self._staging_active = set()
         self._mem_indexes = {}
         self._thread_local = threading.local()
-        self._settings_cache = {"ts": 0.0, "ttl": 7 * 86400, "region": "auto", "auto_bg": True}
+        self._settings_cache = {"ts": 0.0, "ttl": 7 * 86400, "region": "auto", "auto_bg": True, "root": ""}
+
+    def is_staging_active(self):
+        with self._lock:
+            return len(self._staging_active) > 0
 
     def _get_session(self):
         sess = getattr(self._thread_local, "http_session", None)
@@ -282,39 +317,103 @@ class TVGuideRepository:
     def _get_cached_settings(self):
         now = time.monotonic()
         with self._lock:
-            if (now - self._settings_cache["ts"]) < 30.0:
+            if (now - self._settings_cache["ts"]) < 15.0:
                 return self._settings_cache
         days = int(get_setting("alt_epg_refresh_days", 7) or 0)
         region = str(get_setting("tv_guide_region", "auto") or "auto")
         auto_bg = bool(get_setting("alt_epg_auto_bg", True))
-        snap = {
-            "ts": now,
-            "ttl": (days * 86400) if days > 0 else 0,
-            "region": region,
-            "auto_bg": auto_bg,
-        }
+        root = get_tvguide_cache_dir()
         with self._lock:
+            if self._settings_cache.get("root") and self._settings_cache["root"] != root:
+                self._mem_indexes.clear()
+            snap = {
+                "ts": now,
+                "ttl": (days * 86400) if days > 0 else 0,
+                "region": region,
+                "auto_bg": auto_bg,
+                "root": root,
+            }
             self._settings_cache = snap
         return snap
 
     def _cache_filepath(self, key):
         return os.path.join(get_tvguide_cache_dir(), "guide_{}.json".format(key))
 
+    def get_total_cache_stats(self):
+        dirs = [
+            os.path.join(USB_DIR, "tvguide_cache"),
+            os.path.join(HDD_CACHE_DIR, "tvguide_cache"),
+            os.path.join(ETC_DIR, "tmp", "tvguide_cache"),
+            os.path.join(ETC_DIR, "tvguide_cache"),
+        ]
+        count = 0
+        total_b = 0
+        seen = set()
+        for d in dirs:
+            if d in seen or not os.path.isdir(d):
+                continue
+            seen.add(d)
+            try:
+                for fn in os.listdir(d):
+                    fp = os.path.join(d, fn)
+                    if os.path.isfile(fp):
+                        count += 1
+                        total_b += os.path.getsize(fp)
+            except OSError:
+                pass
+        return {"count": count, "size_bytes": total_b, "size_fmt": format_bytes(total_b), "path": get_tvguide_cache_dir()}
+
+    def clear_cache(self):
+        with self._lock:
+            self._mem_indexes.clear()
+        dirs = [
+            os.path.join(USB_DIR, "tvguide_cache"),
+            os.path.join(HDD_CACHE_DIR, "tvguide_cache"),
+            os.path.join(ETC_DIR, "tmp", "tvguide_cache"),
+            os.path.join(ETC_DIR, "tvguide_cache"),
+        ]
+        for d in dirs:
+            if os.path.isdir(d):
+                try:
+                    shutil.rmtree(d)
+                except Exception as e:
+                    print("[XStreamityPVR][TVGuide] Clear cache error:", e)
+        get_tvguide_cache_dir()
+
+    def _index_key_variants(self, target_map, key_str, val):
+        for cand in (
+            key_str,
+            key_str.replace(" ", ""),
+            strip_regional_variant(key_str),
+            strip_regional_variant(key_str).replace(" ", ""),
+        ):
+            if cand and cand not in target_map:
+                target_map[cand] = val
+
     def _build_fast_index(self, idx):
+        aliases = idx.pop("_aliases", {}) if isinstance(idx, dict) else {}
+        ch_icons = idx.pop("_channel_icons", {}) if isinstance(idx, dict) else {}
         fast_map = {}
+        icon_map = {}
+
         for k, evs in idx.items():
-            if not evs:
+            if not isinstance(evs, list) or not evs:
                 continue
             starts = [float(e.get("s", 0)) for e in evs]
             entry = (k, evs, starts)
-            fast_map[k] = entry
-            compact = k.replace(" ", "")
-            if compact not in fast_map:
-                fast_map[compact] = entry
-            reg_stripped = strip_regional_variant(k)
-            if reg_stripped and reg_stripped not in fast_map:
-                fast_map[reg_stripped] = entry
-        return {"raw": idx, "fast": fast_map}
+            self._index_key_variants(fast_map, k, entry)
+            if isinstance(ch_icons, dict) and ch_icons.get(k):
+                self._index_key_variants(icon_map, k, ch_icons[k])
+
+        if isinstance(aliases, dict):
+            for ak, target_k in aliases.items():
+                entry = fast_map.get(target_k)
+                if entry:
+                    self._index_key_variants(fast_map, ak, entry)
+                if isinstance(ch_icons, dict) and ch_icons.get(target_k):
+                    self._index_key_variants(icon_map, ak, ch_icons[target_k])
+
+        return {"raw": idx, "fast": fast_map, "icons": icon_map}
 
     def get_cache_status(self):
         out = {}
@@ -369,6 +468,7 @@ class TVGuideRepository:
                 r.close()
 
                 idx = {}
+                ch_icons = {}
                 cutoff = now - 6 * 3600
                 for ch in raw_list:
                     if not isinstance(ch, dict):
@@ -376,6 +476,9 @@ class TVGuideRepository:
                     norm = normalize_channel_name(ch.get("name", ""))
                     if not norm:
                         continue
+                    ch_logo = str(ch.get("logo") or ch.get("icon") or "").strip()
+                    if ch_logo and norm not in ch_icons:
+                        ch_icons[norm] = ch_logo
                     evs = []
                     for ev in (ch.get("events") or []):
                         hi = int(ev.get("hi", 0) or 0)
@@ -393,6 +496,9 @@ class TVGuideRepository:
                     if evs:
                         evs.sort(key=lambda x: x["s"])
                         idx[norm] = evs
+
+                if ch_icons:
+                    idx["_channel_icons"] = ch_icons
 
                 with open(staging, "w", encoding="utf-8") as f:
                     json.dump(idx, f, ensure_ascii=False)
@@ -425,6 +531,8 @@ class TVGuideRepository:
                 r.close()
 
                 ch_names = {}
+                alias_map = {}
+                ch_icons = {}
                 idx = {}
                 cutoff = now - 6 * 3600
                 horizon = now + 7 * 86400
@@ -433,9 +541,29 @@ class TVGuideRepository:
                     tag = elem.tag
                     if tag == "channel":
                         cid = elem.attrib.get("id", "")
-                        dn = elem.findtext("display-name") or cid
-                        if cid:
-                            ch_names[cid] = normalize_channel_name(dn) or normalize_channel_name(cid)
+                        dns = [
+                            (dn.text or "").strip()
+                            for dn in elem.findall("display-name")
+                            if dn is not None and (dn.text or "").strip()
+                        ]
+                        norms = []
+                        for dn in dns:
+                            nn = normalize_channel_name(dn)
+                            if nn and nn not in norms:
+                                norms.append(nn)
+                        cid_norm = normalize_channel_name(cid)
+                        if cid_norm and cid_norm not in norms:
+                            norms.append(cid_norm)
+                        ic_el = elem.find("icon")
+                        ch_icon = ic_el.attrib.get("src", "").strip() if ic_el is not None else ""
+                        if cid and norms:
+                            primary = norms[0]
+                            ch_names[cid] = primary
+                            if ch_icon and primary not in ch_icons:
+                                ch_icons[primary] = ch_icon
+                            for extra in norms[1:]:
+                                if extra != primary and extra not in alias_map:
+                                    alias_map[extra] = primary
                         elem.clear()
                     elif tag == "programme":
                         s_ts = _parse_xmltv_time(elem.attrib.get("start", ""))
@@ -465,6 +593,10 @@ class TVGuideRepository:
 
                 for norm in idx:
                     idx[norm].sort(key=lambda x: x["s"])
+                if alias_map:
+                    idx["_aliases"] = alias_map
+                if ch_icons:
+                    idx["_channel_icons"] = ch_icons
 
                 with open(staging, "w", encoding="utf-8") as f:
                     json.dump(idx, f, ensure_ascii=False)
@@ -545,33 +677,62 @@ class TVGuideRepository:
                 triggered.append(k)
         return triggered
 
+    def get_channel_icon(self, channel_name):
+        """Non-blocking O(1) lookup of cached channel logo URL from USB/Flash TV Guide caches."""
+        cfg_snap = self._get_cached_settings()
+        if cfg_snap["region"] == "disabled" or not channel_name:
+            return ""
+        norm_ch = normalize_channel_name(channel_name)
+        if not norm_ch:
+            return ""
+        reg_stripped = strip_regional_variant(norm_ch)
+        reg = cfg_snap["region"]
+        if reg not in ("es", "de"):
+            reg = infer_channel_region(channel_name)
+        if reg == "es":
+            order = ("es_tdt", "epgshare_es")
+        elif reg == "de":
+            order = ("epgshare_de",)
+        else:
+            order = ("epgshare_de", "es_tdt", "epgshare_es")
+
+        for bkey in order:
+            bundle = self._get_bundle_nonblocking(bkey, allow_initial_sync=False)
+            if not bundle:
+                continue
+            icons = bundle.get("icons") or {}
+            for cand in (norm_ch, norm_ch.replace(" ", ""), reg_stripped, reg_stripped.replace(" ", "")):
+                if cand and icons.get(cand):
+                    return icons[cand]
+        return ""
+
     def _lookup_in_bundle(self, bundle, norm_ch, fuzzy=False):
         if not bundle or not norm_ch:
             return None
         fast = bundle["fast"]
-        hit = fast.get(norm_ch)
-        if hit:
-            return hit
-        hit = fast.get(norm_ch.replace(" ", ""))
-        if hit:
-            return hit
         reg_stripped = strip_regional_variant(norm_ch)
-        if reg_stripped:
-            hit = fast.get(reg_stripped)
-            if hit:
-                return hit
-            hit = fast.get(reg_stripped.replace(" ", ""))
-            if hit:
-                return hit
+        for cand in (
+            norm_ch,
+            norm_ch.replace(" ", ""),
+            reg_stripped,
+            reg_stripped.replace(" ", ""),
+        ):
+            if cand:
+                hit = fast.get(cand)
+                if hit:
+                    return hit
 
         if not fuzzy:
             return None
 
         raw = bundle["raw"]
+        probe = reg_stripped or norm_ch
         best_k = None
         best_score = 0.0
         for k in raw.keys():
-            sim = difflib.SequenceMatcher(None, norm_ch, k).ratio()
+            if k in ("_aliases", "_channel_icons"):
+                continue
+            sim = difflib.SequenceMatcher(None, probe, k).ratio()
             if sim > best_score and sim >= 0.85:
                 best_score = sim
                 best_k = k
@@ -713,13 +874,13 @@ class TVGuideRepository:
         if GLOBAL_HOST_BREAKER.is_blocked(host):
             return None
         sess = self._get_session()
-        hdr = {"User-Agent": "XStreamityPVR/1.0 (Enigma2 OpenViX)", "Accept": "application/json"}
+        hdr = {"User-Agent": _WIKI_UA, "Accept": "application/json"}
 
         try:
             su = "https://{}/w/api.php?action=query&list=search&srsearch={}&srlimit=3&format=json".format(
                 host, quote(query_title)
             )
-            r = sess.get(su, headers=hdr, timeout=(2.5, 4.0), verify=False)
+            r = sess.get(su, headers=hdr, timeout=(2.2, 4.0), verify=False)
             if r.status_code != 200:
                 r.close()
                 return None
@@ -731,11 +892,12 @@ class TVGuideRepository:
             best_title = str(hits[0].get("title", "")).strip()
             if not best_title:
                 return None
-            sim = difflib.SequenceMatcher(None, query_title.lower(), re.sub(r"\([^)]*\)", "", best_title).strip().lower()).ratio()
+            clean_best = re.sub(r"\([^)]*\)", "", best_title).strip().lower()
+            sim = difflib.SequenceMatcher(None, query_title.lower(), clean_best).ratio()
             if sim < 0.45 and query_title.lower() not in best_title.lower():
                 return None
         except (requests.exceptions.ConnectTimeout, requests.exceptions.ConnectionError):
-            GLOBAL_HOST_BREAKER.mark_failed(host)
+            GLOBAL_HOST_BREAKER.mark_failed(host, immediate=True)
             return None
         except Exception:
             return None
@@ -745,7 +907,7 @@ class TVGuideRepository:
 
         try:
             ru = "https://{}/api/rest_v1/page/summary/{}".format(host, quote(best_title.replace(" ", "_")))
-            r2 = sess.get(ru, headers=hdr, timeout=(2.5, 4.0), verify=False)
+            r2 = sess.get(ru, headers=hdr, timeout=(2.2, 4.0), verify=False)
             if r2.status_code != 200:
                 r2.close()
                 return None
@@ -754,15 +916,21 @@ class TVGuideRepository:
             extract = str(d.get("extract", "") or "").strip()
             if not extract or d.get("type") == "disambiguation":
                 return None
-            img = ""
-            if isinstance(d.get("originalimage"), dict):
-                img = str(d["originalimage"].get("source", "") or "").strip()
-            if not img and isinstance(d.get("thumbnail"), dict):
-                img = str(d["thumbnail"].get("source", "") or "").strip()
+
+            orig_img = str((d.get("originalimage") or {}).get("source", "") or "").strip()
+            thumb_img = str((d.get("thumbnail") or {}).get("source", "") or "").strip()
+            raster_exts = (".jpg", ".jpeg", ".png", ".webp")
+            orig_ok = bool(orig_img and orig_img.lower().split("?")[0].endswith(raster_exts))
+            thumb_ok = bool(thumb_img and thumb_img.lower().split("?")[0].endswith(raster_exts))
+
+            cover_img = thumb_img if thumb_ok else (orig_img if orig_ok else "")
+            large_img = orig_img if orig_ok else cover_img
+
             return {
                 "title": str(d.get("title", best_title)).strip(),
                 "summary": extract,
-                "image": img,
+                "image": cover_img,
+                "image_large": large_img,
                 "source": "Wikipedia ({})".format(lang.upper()),
             }
         except Exception:
@@ -775,8 +943,8 @@ class TVGuideRepository:
         sess = self._get_session()
         hdr = {"User-Agent": _UA, "Accept": "application/json"}
         try:
-            su = "https://api.tvmaze.com/singlesearch/shows?q={}&embed[]=episodes&embed[]=cast".format(quote(show_title))
-            r = sess.get(su, headers=hdr, timeout=(2.5, 4.5), verify=False)
+            su = "https://api.tvmaze.com/singlesearch/shows?q={}&embed[]=cast".format(quote(show_title))
+            r = sess.get(su, headers=hdr, timeout=(2.2, 4.5), verify=False)
             if r.status_code != 200:
                 r.close()
                 return None
@@ -784,13 +952,14 @@ class TVGuideRepository:
             show = r.json() or {}
             r.close()
         except (requests.exceptions.ConnectTimeout, requests.exceptions.ConnectionError):
-            GLOBAL_HOST_BREAKER.mark_failed(host)
+            GLOBAL_HOST_BREAKER.mark_failed(host, immediate=True)
             return None
         except Exception:
             return None
 
+        show_id = show.get("id")
         name = str(show.get("name", "")).strip()
-        if not name:
+        if not name or not show_id:
             return None
         sim = difflib.SequenceMatcher(None, show_title.lower(), name.lower()).ratio()
         if sim < 0.55 and show_title.lower() not in name.lower():
@@ -814,22 +983,34 @@ class TVGuideRepository:
                 cast_names.append(pname)
 
         ep_match = None
-        episodes = emb.get("episodes") or []
-        if season is not None and episode is not None:
-            for ep in episodes:
-                if ep.get("season") == int(season) and ep.get("number") == int(episode):
-                    ep_match = ep
-                    break
-        elif episode_title and episodes:
-            best_sim = 0.0
-            for ep in episodes:
-                en = str(ep.get("name", "")).strip()
-                if not en:
-                    continue
-                esim = difflib.SequenceMatcher(None, episode_title.lower(), en.lower()).ratio()
-                if esim > best_sim and esim >= 0.68:
-                    best_sim = esim
-                    ep_match = ep
+        if season is not None and episode is not None and not (cancel_event and cancel_event.is_set()):
+            try:
+                eu = "https://api.tvmaze.com/shows/{}/episodebynumber?season={}&number={}".format(
+                    show_id, int(season), int(episode)
+                )
+                r_ep = sess.get(eu, headers=hdr, timeout=(2.5, 4.5), verify=False)
+                if r_ep.status_code == 200:
+                    ep_match = r_ep.json() or None
+                r_ep.close()
+            except Exception:
+                ep_match = None
+        elif episode_title and not (cancel_event and cancel_event.is_set()):
+            try:
+                eu = "https://api.tvmaze.com/shows/{}/episodes".format(show_id)
+                r_eps = sess.get(eu, headers=hdr, timeout=(2.5, 5.0), verify=False)
+                episodes = r_eps.json() if r_eps.status_code == 200 else []
+                r_eps.close()
+                best_sim = 0.0
+                for ep in (episodes or []):
+                    en = str(ep.get("name", "")).strip()
+                    if not en:
+                        continue
+                    esim = difflib.SequenceMatcher(None, episode_title.lower(), en.lower()).ratio()
+                    if esim > best_sim and esim >= 0.68:
+                        best_sim = esim
+                        ep_match = ep
+            except Exception:
+                ep_match = None
 
         ep_info = None
         if ep_match:

@@ -32,12 +32,15 @@ from .pvr_config import (
     DESC_SOURCE_RT,
     DESC_SOURCE_TMDB,
     ETC_DIR,
+    HDD_CACHE_DIR,
     RATING_SOURCE_FA,
     RATING_SOURCE_IMDB,
     RATING_SOURCE_RT_AUDIENCE,
     RATING_SOURCE_RT_CRITIC,
     RATING_SOURCE_TMDB,
     USB_DIR,
+    format_bytes,
+    get_cache_root_dir,
     get_setting,
 )
 
@@ -365,7 +368,6 @@ def _strip_html(text):
 
 
 def get_current_xstreamity_language_param():
-    """Use PVR ratings_language override if set, otherwise follow active XStreamity TMDB language."""
     pref = str(get_setting("ratings_language", "auto") or "auto").strip().lower()
     if pref == "es":
         return "es-ES"
@@ -382,7 +384,6 @@ def get_current_xstreamity_language_param():
 
 
 def get_current_xstreamity_language_code():
-    """2-letter code for FilmAffinity and HTTP Accept-Language headers."""
     pref = str(get_setting("ratings_language", "auto") or "auto").strip().lower()
     if pref in ("es", "en"):
         return pref
@@ -397,13 +398,6 @@ def get_current_xstreamity_language_code():
 
 
 class _AdaptiveHostController:
-    """
-    Adaptive parallel batching + 1-by-1 automatic fallback for scraped HTML hosts.
-    - Starts in fast parallel batch mode (e.g., 3-4 concurrent slots).
-    - On HTTP 403/429 block, immediately drops to 1-by-1 serial mode with cooldown backoff
-      and lets the caller retry that request once in 1-by-1 mode.
-    """
-
     def __init__(self, name, initial_concurrency=4, fast_interval=0.08, serial_interval=1.2, cooldown_sec=3.0, max_serial_blocks=4):
         self.name = name
         self._lock = threading.Lock()
@@ -487,15 +481,11 @@ class _AdaptiveHostController:
                 self._serial_blocks = 0
                 self._cooldown_until = max(self._cooldown_until, time.monotonic() + self._cooldown_sec)
                 self._cond.notify_all()
-                print("[XStreamityPVR][{}] Rate limit hit -> dropping to 1-by-1 mode ({:.1f}s cooldown)".format(
-                    self.name, self._cooldown_sec
-                ))
                 return "retry_serial"
             self._serial_blocks += 1
             if self._serial_blocks >= self._max_serial_blocks:
                 self.blocked = True
                 self._cond.notify_all()
-                print("[XStreamityPVR][{}] Still blocked in 1-by-1 mode -> pausing host".format(self.name))
                 return "aborted"
             self._cooldown_until = max(self._cooldown_until, time.monotonic() + (self._cooldown_sec * 1.5))
             return "retry_serial"
@@ -505,7 +495,7 @@ class RatingsBatchJob:
     def __init__(self, manager, items, media_type, category_name="", force_refetch=False, require_genres=False, include_scrapers=True):
         self.manager = manager
         self.items = list(items or [])
-        self.media_type = media_type  # "movie" or "tv"
+        self.media_type = media_type
         self.category_name = str(category_name or "").strip()
         self.force_refetch = bool(force_refetch)
         self.require_genres = bool(require_genres)
@@ -690,14 +680,14 @@ class RatingsManager:
         return sess
 
     def _resolve_cache_path(self):
-        if os.path.isdir("/media/usb"):
-            try:
-                os.makedirs(USB_DIR, exist_ok=True)
-                return os.path.join(USB_DIR, "ratings_cache.json")
-            except OSError:
-                pass
-        os.makedirs(ETC_DIR, exist_ok=True)
-        return os.path.join(ETC_DIR, "ratings_cache.json")
+        return os.path.join(get_cache_root_dir(), "ratings_cache.json")
+
+    def _sync_cache_path(self):
+        cur = self._resolve_cache_path()
+        if cur != self._cache_path:
+            with self._db_lock:
+                self._cache_path = cur
+                self._load_cache()
 
     def _load_cache(self):
         with self._db_lock:
@@ -719,21 +709,16 @@ class RatingsManager:
                 self._links = {}
 
     def get_cache_stats(self):
+        self._sync_cache_path()
         with self._db_lock:
             rec_cnt = len(self._records)
             link_cnt = len(self._links)
             sz = os.path.getsize(self._cache_path) if os.path.isfile(self._cache_path) else 0
-        if sz >= 1024 * 1024:
-            sz_fmt = "{:.2f} MB".format(sz / (1024.0 * 1024.0))
-        elif sz >= 1024:
-            sz_fmt = "{:.1f} KB".format(sz / 1024.0)
-        else:
-            sz_fmt = "{} B".format(sz)
         return {
             "records_count": rec_cnt,
             "links_count": link_cnt,
             "size_bytes": sz,
-            "size_fmt": sz_fmt,
+            "size_fmt": format_bytes(sz),
             "path": self._cache_path,
         }
 
@@ -745,14 +730,17 @@ class RatingsManager:
                 self._records.clear()
                 self._links.clear()
                 self._dirty_count = 0
-                for p in (self._cache_path, self._cache_path + ".tmp"):
-                    if os.path.isfile(p):
-                        try:
-                            os.remove(p)
-                        except Exception as e:
-                            print("[XStreamityPVR][Ratings] Clear cache error:", e)
+                for d in (USB_DIR, HDD_CACHE_DIR, ETC_DIR):
+                    for fn in ("ratings_cache.json", "ratings_cache.json.tmp"):
+                        p = os.path.join(d, fn)
+                        if os.path.isfile(p):
+                            try:
+                                os.remove(p)
+                            except Exception as e:
+                                print("[XStreamityPVR][Ratings] Clear cache error:", e)
 
     def flush_cache(self, force=False):
+        self._sync_cache_path()
         with self._db_lock:
             if not force and self._dirty_count <= 0:
                 return
@@ -778,6 +766,7 @@ class RatingsManager:
                 print("[XStreamityPVR][Ratings] Cache save error:", e)
 
     def get_records_for_uids(self, uids):
+        self._sync_cache_path()
         uids = [str(u) for u in (uids or []) if u]
         if not uids:
             return {}
@@ -873,7 +862,6 @@ class RatingsManager:
                 pass
 
     def start_background_hud(self, session):
-        """Persistent HUD watcher that never dies when modal dialogs close."""
         if eTimer is None:
             return
         if self._hud_timer is None:
@@ -1011,6 +999,7 @@ class RatingsManager:
         al = "es-ES,es;q=0.9,en;q=0.8" if lang == "es" else "en-US,en;q=0.9,es;q=0.7"
         return {
             "User-Agent": _UA_BASE,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
             "Accept-Language": al,
         }
 
@@ -1135,7 +1124,8 @@ class RatingsManager:
             return None
 
         if fetch_fa and not self._fa_ctrl.blocked:
-            fa_lang = get_current_xstreamity_language_code()
+            raw_fa_lang = get_current_xstreamity_language_code()
+            fa_lang = "es" if raw_fa_lang == "es" else "en"
             fa_query = canon_title if fa_lang == "es" else (orig_title or canon_title)
             fa_res = self._fetch_filmaffinity(fa_query, orig_title, canon_year, media_type, fa_lang=fa_lang, cancel_event=cancel_event)
             if fa_res:
@@ -1514,6 +1504,7 @@ class RatingsManager:
         return None
 
     def _fetch_fa_once(self, query_title, alt_title, year, media_type, fa_lang="es", cancel_event=None):
+        fa_lang = "es" if str(fa_lang).lower() == "es" else "en"
         hdr = self._headers(fa_lang)
         sess = self._get_http_session()
         base_dom = "https://www.filmaffinity.com/{}".format(fa_lang)
@@ -1560,11 +1551,7 @@ class RatingsManager:
                 cand_year = my.group(1) if my else ""
 
                 sim = max(_title_similarity(query_title, cand_title), _title_similarity(alt_title, cand_title))
-                type_bonus = 0.0
-                if media_type == "tv":
-                    type_bonus = 0.25 if is_tv_card else -0.20
-                else:
-                    type_bonus = -0.35 if is_tv_card else 0.10
+                type_bonus = (0.25 if is_tv_card else -0.20) if media_type == "tv" else (-0.35 if is_tv_card else 0.10)
 
                 sc = sim + _year_distance_score(year, cand_year) + type_bonus
                 if sim >= 0.55 and sc > best_sc:
@@ -1657,8 +1644,8 @@ def _open_cache_mgmt_dialog(session, mgr):
         "• Playlist links: {links}\n"
         "• Disk space occupied: {size}\n"
         "• Cache file location:\n  {path}\n\n"
-        "Multi-source ratings + genres use only ~1 KB per title on USB.\n\n"
-        "Are you sure you want to completely PURGE / RESET the entire cache?"
+        "Multi-source ratings + genres use only ~1 KB per title.\n\n"
+        "Are you sure you want to completely PURGE / RESET the entire ratings cache?"
     ).format(
         records=stats["records_count"],
         links=stats["links_count"],

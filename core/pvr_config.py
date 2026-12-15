@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
 import json
 import os
+import shutil
 import threading
 
 ETC_DIR = "/etc/enigma2/xstreamitypvr"
 USB_DIR = "/media/usb/xstreamitypvr"
+HDD_CACHE_DIR = "/media/hdd/xstreamitypvr"
 HDD_MOVIE_DIR = "/media/hdd/movie"
 PVR_ROOT_DIR = "/media/hdd/movie/pvrstreamity"
 
@@ -20,6 +22,10 @@ SAFE_MODE_DISABLED = "disabled"
 QUEUE_AUTOSTART_ASK = "ask"
 QUEUE_AUTOSTART_AUTO = "auto"
 QUEUE_AUTOSTART_MANUAL = "manual"
+
+CACHE_STORAGE_USB = "usb"
+CACHE_STORAGE_HDD = "hdd"
+CACHE_STORAGE_FLASH = "flash"
 
 RATING_SOURCE_TMDB = "tmdb"
 RATING_SOURCE_IMDB = "imdb"
@@ -48,6 +54,8 @@ DEFAULT_PVR_SETTINGS = {
     "intercept_openvix_iptv_rec": False,
     "enable_openvix_live_info": False,
     "openvix_live_info_key": "yellow_infobar",
+    "cache_storage_mode": CACHE_STORAGE_USB,
+    "live_info_bg_precache": True,
     "tv_guide_region": "auto",
     "alt_epg_refresh_days": 7,
     "alt_epg_auto_bg": True,
@@ -69,18 +77,130 @@ DEFAULT_PVR_SETTINGS = {
 }
 
 _cfg_lock = threading.RLock()
+_cfg_cache = None
+_cfg_cache_mtime = -1.0
 
 
-def ensure_dirs():
-    for path in (ETC_DIR, os.path.join(ETC_DIR, "tmp"), USB_DIR, HDD_MOVIE_DIR, PVR_ROOT_DIR):
+def _read_storage_mode_fast():
+    cfg = load_pvr_settings()
+    mode = str(cfg.get("cache_storage_mode", CACHE_STORAGE_USB) or CACHE_STORAGE_USB).lower()
+    if mode not in (CACHE_STORAGE_USB, CACHE_STORAGE_HDD, CACHE_STORAGE_FLASH):
+        return CACHE_STORAGE_USB
+    return mode
+
+
+def get_cache_root_dir():
+    """
+    Resolve where EPG / TV-Guide / Ratings / LiveInfo / Picon caches live.
+    Defaults to USB (/media/usb/xstreamitypvr) with safe fallback to Flash if no USB exists,
+    so /media/hdd stays asleep unless the user explicitly selects HDD.
+    """
+    mode = _read_storage_mode_fast()
+    if mode == CACHE_STORAGE_HDD:
+        target = HDD_CACHE_DIR if os.path.isdir("/media/hdd") else ETC_DIR
+    elif mode == CACHE_STORAGE_FLASH:
+        target = ETC_DIR
+    else:
+        target = USB_DIR if os.path.isdir("/media/usb") else ETC_DIR
+    try:
+        os.makedirs(target, exist_ok=True)
+    except OSError:
+        pass
+    return target
+
+
+def get_picon_cache_dir():
+    path = os.path.join(get_cache_root_dir(), "picon_cache")
+    try:
+        os.makedirs(path, exist_ok=True)
+    except OSError:
+        pass
+    return path
+
+
+def get_picon_cache_stats():
+    dirs = [os.path.join(d, "picon_cache") for d in (USB_DIR, HDD_CACHE_DIR, ETC_DIR)]
+    count = 0
+    total_b = 0
+    seen = set()
+    for d in dirs:
+        if d in seen or not os.path.isdir(d):
+            continue
+        seen.add(d)
+        try:
+            for fn in os.listdir(d):
+                fp = os.path.join(d, fn)
+                if os.path.isfile(fp):
+                    count += 1
+                    total_b += os.path.getsize(fp)
+        except OSError:
+            pass
+    return {"count": count, "size_bytes": total_b, "size_fmt": format_bytes(total_b), "path": get_picon_cache_dir()}
+
+
+def clear_picon_cache():
+    for d in (USB_DIR, HDD_CACHE_DIR, ETC_DIR):
+        p = os.path.join(d, "picon_cache")
+        if os.path.isdir(p):
+            try:
+                shutil.rmtree(p)
+            except Exception as e:
+                print("[XStreamityPVR][Config] clear_picon_cache error:", e)
+    get_picon_cache_dir()
+
+
+def clear_tmp_and_maps():
+    tmp_dir = os.path.join(ETC_DIR, "tmp")
+    if os.path.isdir(tmp_dir):
+        try:
+            shutil.rmtree(tmp_dir)
+            os.makedirs(tmp_dir, exist_ok=True)
+        except Exception:
+            pass
+    for d in (USB_DIR, HDD_CACHE_DIR, ETC_DIR, tmp_dir):
+        if not os.path.isdir(d):
+            continue
+        try:
+            for fn in os.listdir(d):
+                if fn.startswith("live_map_") and fn.endswith(".json"):
+                    os.remove(os.path.join(d, fn))
+        except Exception:
+            pass
+
+
+def format_bytes(sz):
+    sz = int(sz or 0)
+    if sz >= 1024 * 1024:
+        return "{:.2f} MB".format(sz / (1024.0 * 1024.0))
+    if sz >= 1024:
+        return "{:.1f} KB".format(sz / 1024.0)
+    return "{} B".format(sz)
+
+
+def ensure_config_dirs():
+    """Create Flash config/tmp dirs only (never touches /media/hdd unless requested)."""
+    for path in (ETC_DIR, os.path.join(ETC_DIR, "tmp")):
         try:
             os.makedirs(path, exist_ok=True)
         except OSError:
             pass
 
 
+def ensure_hdd_dirs():
+    """Create HDD PVR directories only when recording/downloading."""
+    for path in (HDD_MOVIE_DIR, PVR_ROOT_DIR):
+        try:
+            os.makedirs(path, exist_ok=True)
+        except OSError:
+            pass
+
+
+def ensure_dirs():
+    ensure_config_dirs()
+
+
 def atomic_write_json(filepath, data):
-    ensure_dirs()
+    ensure_config_dirs()
     tmp_path = filepath + ".tmp"
     with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
@@ -88,8 +208,20 @@ def atomic_write_json(filepath, data):
 
 
 def load_pvr_settings():
+    global _cfg_cache, _cfg_cache_mtime
     with _cfg_lock:
-        ensure_dirs()
+        mtime = 0.0
+        if os.path.isfile(PVR_SETTINGS_FILE):
+            try:
+                mtime = os.path.getmtime(PVR_SETTINGS_FILE)
+            except OSError:
+                mtime = 0.0
+        if _cfg_cache is not None and _cfg_cache_mtime == mtime:
+            res = dict(_cfg_cache)
+            res["playlist_modes"] = dict(_cfg_cache.get("playlist_modes", {}))
+            return res
+
+        ensure_config_dirs()
         merged = dict(DEFAULT_PVR_SETTINGS)
         merged["playlist_modes"] = {}
         if os.path.isfile(PVR_SETTINGS_FILE):
@@ -104,12 +236,19 @@ def load_pvr_settings():
                             merged[k] = v
             except Exception as e:
                 print("[XStreamityPVR][Config] Error loading pvr_settings.json:", e)
+
+        _cfg_cache = dict(merged)
+        _cfg_cache["playlist_modes"] = dict(merged.get("playlist_modes", {}))
+        _cfg_cache_mtime = mtime
         return merged
 
 
 def save_pvr_settings(settings):
+    global _cfg_cache, _cfg_cache_mtime
     with _cfg_lock:
         atomic_write_json(PVR_SETTINGS_FILE, settings)
+        _cfg_cache = None
+        _cfg_cache_mtime = -1.0
 
 
 def get_setting(key, default=None):

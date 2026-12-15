@@ -14,7 +14,7 @@ from Screens.VirtualKeyBoard import VirtualKeyBoard
 
 from .. import xstreamity_globals as glob
 from ..plugin import cfg, hdr
-from ..core.pvr_config import USB_DIR, get_playlist_key
+from ..core.pvr_config import get_cache_root_dir, get_playlist_key
 from ..core.timer_manager import TimerManager
 from .timer_editor import AutoTimerEditorScreen
 
@@ -22,6 +22,7 @@ from .timer_editor import AutoTimerEditorScreen
 def _find_epg_json(playlist_name):
     candidates = [
         os.path.join(str(cfg.epglocation.value).rstrip("/"), "iptv-epg", str(playlist_name), "epg.json"),
+        os.path.join(get_cache_root_dir(), "iptv-epg", str(playlist_name), "epg.json"),
         os.path.join("/media/usb/xstreamitypvr/iptv-epg", str(playlist_name), "epg.json"),
         os.path.join("/media/usb/xstreamity/iptv-epg", str(playlist_name), "epg.json"),
     ]
@@ -34,7 +35,7 @@ def _find_epg_json(playlist_name):
 def _load_visible_channels(playlist):
     """
     Build map epg_channel_id -> list of visible channel dicts using Xtream API
-    (cached per playlist on USB so searching is fast and avoids waking HDD).
+    (cached per playlist in configured cache storage so searching avoids waking HDD).
     """
     pi = playlist.get("playlist_info", {}) or {}
     pl_info = playlist.get("player_info", {}) or {}
@@ -44,15 +45,12 @@ def _load_visible_channels(playlist):
     username = str(pi.get("username", "")).strip()
     password = str(pi.get("password", "")).strip()
     output = str(pi.get("output", "ts") or "ts").strip()
-    if output == "m3u8":
-        output = "m3u8"
-    else:
-        output = "ts"
+    output = "m3u8" if output == "m3u8" else "ts"
 
     hidden_cats = set(str(x) for x in (pl_info.get("livehidden", []) or []))
     hidden_chs = set(str(x) for x in (pl_info.get("channelshidden", []) or []))
 
-    cache_dir = USB_DIR if os.path.isdir("/media/usb") else "/etc/enigma2/xstreamitypvr/tmp"
+    cache_dir = get_cache_root_dir()
     os.makedirs(cache_dir, exist_ok=True)
     safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in pl_name)
     cache_file = os.path.join(cache_dir, "live_map_{}.json".format(safe_name))

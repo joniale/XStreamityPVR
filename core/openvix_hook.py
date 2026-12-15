@@ -2,7 +2,7 @@
 import time
 from urllib.parse import unquote
 
-from enigma import eEPGCache
+from enigma import eEPGCache, eServiceReference
 from Screens.MessageBox import MessageBox
 from ServiceReference import ServiceReference
 import Tools.Notifications as Notifications
@@ -106,33 +106,49 @@ def _is_in_standby():
         return False
 
 
-def _rebind_actionmap_key(ib, map_keys, action_name, wrapper_fn):
+def _rebind_actionmap_key(target_screen, map_keys, action_name, wrapper_fn):
+    if target_screen is None:
+        return
     for key in map_keys:
         try:
-            am = ib.get(key) if hasattr(ib, "get") else (ib[key] if key in ib else None)
+            am = target_screen.get(key) if hasattr(target_screen, "get") else (target_screen[key] if key in target_screen else None)
             if am is not None and hasattr(am, "actions") and action_name in am.actions:
                 val = am.actions[action_name]
-                bound = lambda *a, _ib=ib, **kw: wrapper_fn(_ib, *a, **kw)
+                bound = lambda *a, _ts=target_screen, **kw: wrapper_fn(_ts, *a, **kw)
                 if isinstance(val, tuple):
                     am.actions[action_name] = (bound, val[1])
                 else:
                     am.actions[action_name] = bound
-                print("[XStreamityPVR][OpenViXHook] Rebound InfoBar[{}][{}].".format(key, action_name))
+                print("[XStreamityPVR][OpenViXHook] Rebound {}[{}][{}].".format(
+                    target_screen.__class__.__name__, key, action_name
+                ))
         except Exception as e:
             print("[XStreamityPVR][OpenViXHook] Rebind note ({}/{}): {}".format(key, action_name, e))
 
 
-def _patch_existing_infobar_actionmaps(rec_wrapper, epgsearch_wrapper, imdb_wrapper):
+def _patch_live_instances(rec_wrapper, epgsearch_wrapper, imdb_wrapper, providers_wrapper):
     try:
         from Screens.InfoBar import InfoBar
         ib = getattr(InfoBar, "instance", None)
-        if ib is None:
-            return
-        _rebind_actionmap_key(ib, ("InstantRecordActions", "instantRecordActions"), "instantRecord", rec_wrapper)
-        _rebind_actionmap_key(ib, ("InstantExtensionsActions", "InfobarExtensions"), "openEPGSearch", epgsearch_wrapper)
-        _rebind_actionmap_key(ib, ("InstantExtensionsActions", "InfobarExtensions"), "openIMDB", imdb_wrapper)
+        if ib is not None:
+            _rebind_actionmap_key(ib, ("InstantRecordActions", "instantRecordActions"), "instantRecord", rec_wrapper)
+            _rebind_actionmap_key(ib, ("InstantExtensionsActions", "InfobarExtensions"), "openEPGSearch", epgsearch_wrapper)
+            _rebind_actionmap_key(ib, ("InstantExtensionsActions", "InfobarExtensions"), "openIMDB", imdb_wrapper)
+
+            # Rebind channel list attached to InfoBar
+            csel = getattr(ib, "servicelist", None)
+            if csel is not None:
+                _rebind_actionmap_key(csel, ("ChannelSelectBaseActions",), "showProviders", providers_wrapper)
     except Exception as e:
-        print("[XStreamityPVR][OpenViXHook] Rebind InfoBar actions note:", e)
+        print("[XStreamityPVR][OpenViXHook] Patch InfoBar note:", e)
+
+    try:
+        from Screens.ChannelSelection import ChannelSelection
+        csel_inst = getattr(ChannelSelection, "instance", None)
+        if csel_inst is not None:
+            _rebind_actionmap_key(csel_inst, ("ChannelSelectBaseActions",), "showProviders", providers_wrapper)
+    except Exception as e:
+        print("[XStreamityPVR][OpenViXHook] Patch ChannelSelection note:", e)
 
 
 def install_openvix_hooks(session):
@@ -236,13 +252,17 @@ def install_openvix_hooks(session):
                     sref = None
                     if hasattr(self, "getCurrentSelection"):
                         sref = self.getCurrentSelection()
-                    if sref is None and hasattr(self, "csel") and hasattr(self.csel, "getCurrent"):
-                        sref = self.csel.getCurrent()
+                    if sref is None and hasattr(self, "servicelist") and hasattr(self.servicelist, "getCurrent"):
+                        sref = self.servicelist.getCurrent()
                     if sref is None:
                         sref = sess.nav.getCurrentlyPlayingServiceReference()
-                    if sref is not None and not (getattr(sref, "flags", 0) & 7):
-                        open_live_extra_info_from_sref(sess, sref)
-                        return
+
+                    if sref is not None:
+                        flags = getattr(sref, "flags", 0)
+                        # Only handle playable channels (ignore directories / markers)
+                        if not (flags & (eServiceReference.flagDirectory | 7)):
+                            open_live_extra_info_from_sref(sess, sref)
+                            return
                 except Exception as e:
                     print("[XStreamityPVR][OpenViXHook] ChannelSelection Extra Info error:", e)
             return orig_show_providers(self, *args, **kwargs)
@@ -409,10 +429,17 @@ def install_openvix_hooks(session):
         InfoBarExtensions.showEPGSearch = _hooked_show_epg_search
         InfoBarExtensions.showIMDB = _hooked_show_imdb
         ChannelSelectionBase.showProviders = _hooked_show_providers
-        _patch_existing_infobar_actionmaps(_hooked_instant_record, _hooked_show_epg_search, _hooked_show_imdb)
+
+        _patch_live_instances(
+            _hooked_instant_record,
+            _hooked_show_epg_search,
+            _hooked_show_imdb,
+            _hooked_show_providers,
+        )
+
         RTModule.RecordTimer.doActivate = _hooked_do_activate
         RTModule.RecordTimerEntry.activate = _hooked_entry_activate
         _INSTALLED = True
-        print("[XStreamityPVR][OpenViXHook] Runtime hooks installed cleanly.")
+        print("[XStreamityPVR][OpenViXHook] OpenViX 6.9 hooks installed cleanly.")
     except Exception as e:
         print("[XStreamityPVR][OpenViXHook] Failed to install hooks:", e)

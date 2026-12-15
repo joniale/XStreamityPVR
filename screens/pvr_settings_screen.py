@@ -13,6 +13,7 @@ from Components.config import (
     NoSave,
     getConfigListEntry,
 )
+from Screens.ChoiceBox import ChoiceBox
 from Screens.MessageBox import MessageBox
 from Screens.Screen import Screen
 
@@ -22,6 +23,9 @@ except ImportError:
     LocationBox = None
 
 from ..core.pvr_config import (
+    CACHE_STORAGE_FLASH,
+    CACHE_STORAGE_HDD,
+    CACHE_STORAGE_USB,
     DESC_SOURCE_FA,
     DESC_SOURCE_IMDB,
     DESC_SOURCE_RT,
@@ -35,6 +39,9 @@ from ..core.pvr_config import (
     RATING_SOURCE_RT_AUDIENCE,
     RATING_SOURCE_RT_CRITIC,
     RATING_SOURCE_TMDB,
+    clear_picon_cache,
+    clear_tmp_and_maps,
+    get_picon_cache_stats,
     load_pvr_settings,
     save_pvr_settings,
 )
@@ -67,12 +74,12 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         self.pvr_cfg = load_pvr_settings()
 
         self["title"] = Label("PVR & Download Settings")
-        self["hint"] = Label("OK on folders: browse HDD/USB. YELLOW: reset ratings cache. BLUE: update Alt TV Guide now. GREEN: save.")
+        self["hint"] = Label("OK on folders: browse. YELLOW: Cache & DB Cleanup. BLUE: update Alt TV Guide. GREEN: save.")
         self["HelpWindow"] = Pixmap()
         self["HelpWindow"].hide()
         self["key_red"] = Label("Cancel")
         self["key_green"] = Label("Save")
-        self["key_yellow"] = Label("Reset Ratings Cache...")
+        self["key_yellow"] = Label("Cache & DB Cleanup...")
         self["key_blue"] = Label("Update Alt TV Guide Now")
 
         self.list = []
@@ -84,7 +91,7 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
                 "cancel": self.cancel,
                 "red": self.cancel,
                 "green": self.save,
-                "yellow": self.confirmClearCache,
+                "yellow": self.openCacheCleanupMenu,
                 "blue": self.updateAltGuideNow,
                 "ok": self.handleOk,
             },
@@ -105,6 +112,17 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         self.recordDirCfg = NoSave(ConfigDirectory(default=rec_dir))
         self.downloadDirCfg = NoSave(ConfigDirectory(default=dl_dir))
         self.browserDirCfg = NoSave(ConfigDirectory(default=browser_dir))
+
+        cache_choices = [
+            (CACHE_STORAGE_USB, "USB (/media/usb/xstreamitypvr) [Recommended, HDD stays asleep]"),
+            (CACHE_STORAGE_HDD, "HDD (/media/hdd/xstreamitypvr) [If no USB drive]"),
+            (CACHE_STORAGE_FLASH, "Flash (/etc/enigma2/xstreamitypvr) [Fallback]"),
+        ]
+        cur_cstorage = str(self.pvr_cfg.get("cache_storage_mode", CACHE_STORAGE_USB))
+        if cur_cstorage not in [c[0] for c in cache_choices]:
+            cur_cstorage = CACHE_STORAGE_USB
+        self.cacheStorageCfg = NoSave(ConfigSelection(default=cur_cstorage, choices=cache_choices))
+        self.bgPrecacheCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("live_info_bg_precache", True))))
 
         rating_choices = [
             (RATING_SOURCE_TMDB, "TMDB (0-10)"),
@@ -143,7 +161,6 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         self.fetchRtCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("ratings_fetch_rt", True))))
         self.fetchFaCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("ratings_fetch_fa", True))))
 
-        # Live Extra EPG Info & Alternative TV Guide Settings
         self.enableOpenViXLiveInfoCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("enable_openvix_live_info", False))))
         ovix_key_choices = [
             ("yellow_infobar", "InfoBar YELLOW Button (Replaces EPGSearch)"),
@@ -238,6 +255,8 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         ))
 
         self.list = [
+            getConfigListEntry("Cache, EPG & Picons Storage (avoid waking HDD):", self.cacheStorageCfg),
+            getConfigListEntry("Background Pre-Cache Extra EPG on Channel Visit:", self.bgPrecacheCfg),
             getConfigListEntry("[Experimental] Enable Extra EPG Info in OpenViX TV:", self.enableOpenViXLiveInfoCfg),
             getConfigListEntry("OpenViX Extra EPG Info Hotkey:", self.openViXLiveKeyCfg),
             getConfigListEntry("Alternative TV Guide Region (Missing/Rich EPG):", self.tvGuideRegionCfg),
@@ -300,7 +319,7 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         repo = TVGuideRepository.get_instance()
         status = repo.get_cache_status()
         triggered = repo.schedule_background_refresh_if_due(force=True)
-        lines = ["Alternative TV Guide Cache Status (USB, 0 IPTV conn):\n"]
+        lines = ["Alternative TV Guide Cache Status (0 IPTV conn):\n"]
         for k, st in status.items():
             if st["exists"]:
                 lines.append("• {}: {} KB (age {:.1f}h)".format(k, st["size_kb"], st["age_hours"]))
@@ -313,33 +332,77 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
             lines.append("\nAlternative TV Guide region is currently set to Disabled.")
         self.session.open(MessageBox, "\n".join(lines), MessageBox.TYPE_INFO, timeout=7)
 
-    def confirmClearCache(self):
+    def openCacheCleanupMenu(self):
+        from ..core.live_epg_enricher import LiveEPGEnricher
         from ..core.ratings_manager import RatingsManager
-        mgr = RatingsManager.get_instance()
-        stats = mgr.get_cache_stats()
-        msg = (
-            "Ratings Cache Information:\n\n"
-            "• Cached Titles: {}\n"
-            "• Playlist Links: {}\n"
-            "• Storage Size: {}\n"
-            "• File Location: {}\n\n"
-            "Are you sure you want to completely PURGE and RESET all stored ratings?"
-        ).format(stats["records_count"], stats["links_count"], stats["size_fmt"], stats["path"])
+        from ..core.tv_guide_providers import TVGuideRepository
+
+        live_st = LiveEPGEnricher.get_instance().get_cache_stats()
+        rat_st = RatingsManager.get_instance().get_cache_stats()
+        pic_st = get_picon_cache_stats()
+        tvg_st = TVGuideRepository.get_instance().get_total_cache_stats()
+
+        choices = [
+            ("Clear Live Extra EPG Cache ({} shows, {})".format(live_st["count"], live_st["size_fmt"]), "live"),
+            ("Clear VOD/Series Ratings & Genres ({} titles, {})".format(rat_st["records_count"], rat_st["size_fmt"]), "ratings"),
+            ("Clear Channel Picons Cache ({} files, {})".format(pic_st["count"], pic_st["size_fmt"]), "picons"),
+            ("Clear Alternative TV Guide Cache ({} files, {})".format(tvg_st["count"], tvg_st["size_fmt"]), "tvguide"),
+            ("PURGE ALL Caches & Databases (Complete Reset)", "all"),
+            ("Cancel", "cancel"),
+        ]
         self.session.openWithCallback(
-            self._onClearConfirmed,
+            self._onCleanupChoice,
+            ChoiceBox,
+            title="Cache & Database Cleanup (Path: {})".format(os.path.dirname(live_st["path"])),
+            list=choices,
+        )
+
+    def _onCleanupChoice(self, ans):
+        if not ans or ans[1] == "cancel":
+            return
+        act = ans[1]
+        labels = {
+            "live": "Live Extra EPG Info cache (all cached shows, descriptions & poster links)",
+            "ratings": "VOD & Series Ratings/Genres database",
+            "picons": "Downloaded channel picon cache",
+            "tvguide": "Alternative TV Guide XMLTV/JSON cache",
+            "all": "ALL caches and databases (Extra EPG, Ratings/Genres, Channel Picons, TV Guide & temp files)",
+        }
+        msg = "Are you sure you want to permanently clear:\n\n{}?".format(labels.get(act, act))
+        self.session.openWithCallback(
+            lambda yes: self._executeCleanup(act) if yes else None,
             MessageBox,
             msg,
             MessageBox.TYPE_YESNO,
             default=False,
         )
 
-    def _onClearConfirmed(self, answer):
-        if answer:
-            from ..core.ratings_manager import RatingsManager
+    def _executeCleanup(self, act):
+        from ..core.live_epg_enricher import LiveEPGEnricher
+        from ..core.ratings_manager import RatingsManager
+        from ..core.tv_guide_providers import TVGuideRepository
+
+        if act in ("live", "all"):
+            LiveEPGEnricher.get_instance().clear_cache()
+        if act in ("ratings", "all"):
             RatingsManager.get_instance().clear_cache()
-            self.session.open(MessageBox, "Ratings cache has been completely cleared.", MessageBox.TYPE_INFO, timeout=4)
+        if act in ("picons", "all"):
+            clear_picon_cache()
+        if act in ("tvguide", "all"):
+            TVGuideRepository.get_instance().clear_cache()
+        if act == "all":
+            clear_tmp_and_maps()
+
+        self.session.open(
+            MessageBox,
+            "Selected database/cache has been cleanly purged and reset.",
+            MessageBox.TYPE_INFO,
+            timeout=4,
+        )
 
     def save(self):
+        self.pvr_cfg["cache_storage_mode"] = self.cacheStorageCfg.value
+        self.pvr_cfg["live_info_bg_precache"] = bool(self.bgPrecacheCfg.value)
         self.pvr_cfg["enable_openvix_live_info"] = bool(self.enableOpenViXLiveInfoCfg.value)
         self.pvr_cfg["openvix_live_info_key"] = self.openViXLiveKeyCfg.value
         self.pvr_cfg["tv_guide_region"] = self.tvGuideRegionCfg.value
@@ -368,12 +431,6 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         self.pvr_cfg["min_free_gb"] = float(self.minFreeGbCfg.value)
         self.pvr_cfg["conflict_precheck_sec"] = int(self.precheckSecCfg.value)
         self.pvr_cfg["conflict_default_action"] = self.conflictDefaultCfg.value
-
-        for d in (self.pvr_cfg["record_dir"], self.pvr_cfg["download_dir"], self.pvr_cfg["recordings_browser_dir"]):
-            try:
-                os.makedirs(d, exist_ok=True)
-            except Exception:
-                pass
 
         save_pvr_settings(self.pvr_cfg)
         self.close()

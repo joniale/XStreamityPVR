@@ -413,7 +413,7 @@ class XStreamity_StreamPlayer(
         self.refreshInfobar()
         IPTVInfoBarShowHide.OkPressed(self)
 
-    def openLiveExtraInfo(self):
+    def _buildCurrentExtraContext(self):
         channel_name = "Live IPTV"
         stream_id = ""
         picon_url = ""
@@ -441,7 +441,29 @@ class XStreamity_StreamPlayer(
                 end_ts = float(epg_row[10] or 0) if len(epg_row) > 10 and epg_row[10] else 0.0
         except Exception:
             pass
+        return channel_name, stream_id, picon_url, epg_title, epg_desc, start_ts, end_ts, next_title, next_desc
 
+    def _enqueueBgPrecache(self):
+        try:
+            from .core.live_epg_enricher import LiveEPGEnricher
+            channel_name, _sid, picon_url, epg_title, epg_desc, start_ts, end_ts, next_title, next_desc = self._buildCurrentExtraContext()
+            LiveEPGEnricher.get_instance().enqueue_background_precache({
+                "channel_name": channel_name,
+                "epg_title": epg_title,
+                "epg_desc": epg_desc,
+                "start_ts": start_ts,
+                "end_ts": end_ts,
+                "next_title": next_title,
+                "next_desc": next_desc,
+                "next_start_ts": end_ts,
+                "next_end_ts": 0.0,
+                "picon_url": picon_url,
+            })
+        except Exception:
+            pass
+
+    def openLiveExtraInfo(self):
+        channel_name, stream_id, picon_url, epg_title, epg_desc, start_ts, end_ts, next_title, next_desc = self._buildCurrentExtraContext()
         from .core.live_pvr_helpers import build_xtream_short_epg_fetcher, open_live_extra_info
         now_ctx = {
             "channel_name": channel_name,
@@ -604,7 +626,7 @@ class XStreamity_StreamPlayer(
             epg_desc=epg_desc,
             category_name=str(getattr(glob, "pvr_category_name", "") or ""),
             user_agent=str(cfg.useragent.value),
-            on_legacy_timer=lambda: self._legacyInstantRec(limitEvent),
+            on_legacy_timer=self._legacyInstantRec,
             on_before_open_player=self.back,
         )
 
@@ -791,6 +813,7 @@ class XStreamity_StreamPlayer(
         self.originalservicetype = self.servicetype
 
         self.refreshInfobar()
+        self._enqueueBgPrecache()
 
     def back(self):
         self._cleanupTimer("timerImage")
