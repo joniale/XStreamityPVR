@@ -7,7 +7,6 @@ from Screens.MessageBox import MessageBox
 from Screens.Screen import Screen
 from enigma import eServiceReference, eTimer, iPlayableService
 
-from ..core.live_pvr_helpers import open_live_extra_info
 from ..core.pvr_config import get_hdd_free_gb, is_single_connection_enforced
 
 
@@ -158,6 +157,7 @@ class PVRPlayerScreen(Screen):
             self._showInfobar(6)
 
     def openExtraInfo(self):
+        from ..core.live_pvr_helpers import open_live_extra_info
         ch = self.pvr_mgr.channel_info.get("channel_name", "PVR Channel")
         epg_t = self.pvr_mgr.channel_info.get("epg_title", "")
         epg_d = self.pvr_mgr.channel_info.get("epg_description", "")

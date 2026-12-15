@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
 import os
-import re
 import socket
 import tempfile
 import threading
@@ -21,7 +20,6 @@ from Components.ActionMap import ActionMap
 from Components.Label import Label
 from Components.Pixmap import Pixmap
 from Components.ProgressBar import ProgressBar
-from Components.ScrollLabel import ScrollLabel
 from Screens.MessageBox import MessageBox
 from Screens.Screen import Screen
 from Screens.VirtualKeyBoard import VirtualKeyBoard
@@ -46,15 +44,40 @@ except Exception:
 
 _UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
 
+# Visible lines fit inside the description box area
+VISIBLE_LINES = 9
+
+
+def _wrap_text_to_lines(text, max_chars_per_line=82):
+    lines = []
+    for raw_p in str(text or "").split("\n"):
+        p = raw_p.strip()
+        if not p:
+            lines.append("")
+            continue
+        words = p.split()
+        cur = []
+        cur_len = 0
+        for w in words:
+            if cur_len + len(w) + (1 if cur else 0) <= max_chars_per_line:
+                cur.append(w)
+                cur_len += len(w) + (1 if cur else 0)
+            else:
+                lines.append(" ".join(cur))
+                cur = [w]
+                cur_len = len(w)
+        if cur:
+            lines.append(" ".join(cur))
+    return lines
+
 
 class LiveExtraInfoScreen(Screen):
     """
     Rich XStreamity-inspired Live TV EPG & TV-Magazine Information Panel.
-    - Diffused backdrop (PIL blur + mask/vignette)
-    - Bottom-left cover / episode still / TV-guide image / picon
-    - Top-right transparent show logo + source badges
-    - Center auto-rotating ScrollLabel for long descriptions
-    - Now / Next program switching, manual title search, and 1-conn safe Record/Timer
+    - Robust native Label text rendering with Python auto-rotation & manual scroll
+    - Diffused backdrop (PIL blur + vignette)
+    - Full artwork fallback cascade (Still -> FilmAffinity -> TV-Guide -> Picon)
+    - Now / Next program switching & 1-conn safe Record/Timer
     """
 
     skin = """
@@ -91,7 +114,7 @@ class LiveExtraInfoScreen(Screen):
         <widget name="desc_header" position="516,474" size="900,32" font="Regular;22" foregroundColor="#d29922" backgroundColor="#100d1117" transparent="1" zPosition="3" />
         <widget name="scroll_status" position="1420,474" size="400,32" font="Regular;20" foregroundColor="#8b949e" backgroundColor="#100d1117" halign="right" transparent="1" zPosition="3" />
 
-        <widget name="desc_scroll" position="516,514" size="1304,336" font="Regular;26" foregroundColor="#e6edf3" backgroundColor="#100d1117" transparent="1" zPosition="3" />
+        <widget name="desc_text" position="516,514" size="1304,336" font="Regular;26" foregroundColor="#e6edf3" backgroundColor="#000d1117" transparent="1" zPosition="5" />
 
         <!-- Bottom Bar: Next Program + Color Shortcuts -->
         <eLabel position="100,866" size="1720,2" backgroundColor="#0030363d" zPosition="3" />
@@ -127,11 +150,14 @@ class LiveExtraInfoScreen(Screen):
         self._temp_files = []
         self._mask2_img = self._load_mask2()
 
+        # Text line-paging state
+        self._all_text_lines = []
+        self._current_line_offset = 0
         self._autoscroll_interval = max(0, int(get_setting("live_info_autoscroll_sec", 6) or 6))
         self._autoscroll_enabled = self._autoscroll_interval > 0
         self._autoscroll_paused_by_user = False
-        self._autoscroll_wait_top = True
         self._last_scroll_tick = time.monotonic()
+        self._pause_at_boundary_ticks = 0
 
         self["backdrop_img"] = Pixmap()
         self["cover_img"] = Pixmap()
@@ -152,7 +178,7 @@ class LiveExtraInfoScreen(Screen):
         self["credits_label"] = Label("")
         self["desc_header"] = Label("Description")
         self["scroll_status"] = Label("")
-        self["desc_scroll"] = ScrollLabel("")
+        self["desc_text"] = Label("")
         self["next_label"] = Label("")
         self["hint_bar"] = Label(
             "UP/DOWN: Scroll  |  LEFT/RIGHT: Now / Next  |  0: Auto-Rotate On/Off  |  YELLOW: Switch View  |  BLUE: Manual Search"
@@ -281,8 +307,8 @@ class LiveExtraInfoScreen(Screen):
         self["facts_label"].setText("")
         self["credits_label"].setText("")
         self["badges_label"].setText("Searching...")
-        self["status_label"].setText("Looking up TV Guides, TMDB, Cinemeta, FilmAffinity & Wikipedia...")
-        self._setScrollText(epg_d or "Searching program information...")
+        self["status_label"].setText("Looking up TV Guides, FilmAffinity, Cinemeta & TMDB...")
+        self._setTextLines(epg_d or "Searching program information...")
         self._updateNextFooter(ctx)
 
     def _updateNextFooter(self, info):
@@ -338,41 +364,57 @@ class LiveExtraInfoScreen(Screen):
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _download_bytes_or_local(self, url_or_path, cancel_ev):
-        if not url_or_path or cancel_ev.is_set():
-            return None
-        s = str(url_or_path).strip()
-        if os.path.isfile(s):
+    def _download_first_working_image(self, candidate_urls, cancel_ev):
+        sess = requests.Session()
+        for u in candidate_urls:
+            if not u or cancel_ev.is_set():
+                continue
+            s = str(u).strip()
+            if os.path.isfile(s):
+                try:
+                    with open(s, "rb") as f:
+                        return f.read(), s
+                except Exception:
+                    continue
+            if not s.startswith(("http://", "https://")):
+                continue
             try:
-                with open(s, "rb") as f:
-                    return f.read()
-            except Exception:
-                return None
-        if not s.startswith(("http://", "https://")):
-            return None
-        try:
-            r = requests.get(s, headers={"User-Agent": _UA}, timeout=(3.5, 7.0), verify=False)
-            if r.status_code == 200 and r.content:
-                data = r.content
+                r = sess.get(s, headers={"User-Agent": _UA}, timeout=(1.8, 3.5), verify=False)
+                if r.status_code == 200 and len(r.content) > 1024:
+                    data = r.content
+                    r.close()
+                    return data, s
                 r.close()
-                return data
-            r.close()
-        except Exception:
-            pass
-        return None
+            except Exception:
+                continue
+        return None, ""
 
     def _prepareImagesAsync(self, info, req_id, cancel_ev):
-        # 1. Cover: episode still (in enriched/episode mode) or poster/guide/picon
-        cover_src = info.get("episode_still_url") or info.get("cover_url") or info.get("picon_url") or ""
-        bd_src = info.get("backdrop_url") or info.get("episode_still_url") or info.get("cover_url") or ""
-        logo_src = info.get("logo_url") or ""
+        # Image candidate cascade with FilmAffinity & Magazine fallbacks
+        cover_candidates = [
+            info.get("episode_still_url"),
+            info.get("fa_poster"),
+            info.get("cover_url"),
+            info.get("guide_icon"),
+            info.get("picon_url"),
+        ]
+
+        bd_candidates = [
+            info.get("backdrop_url"),
+            info.get("episode_still_url"),
+            info.get("fa_poster"),
+            info.get("cover_url"),
+            info.get("guide_icon"),
+        ]
+
+        logo_candidates = [
+            info.get("logo_url"),
+        ]
 
         def _proc_cover():
-            raw = self._download_bytes_or_local(cover_src, cancel_ev)
-            if not raw and cover_src != info.get("picon_url"):
-                raw = self._download_bytes_or_local(info.get("picon_url"), cancel_ev)
+            raw, src_used = self._download_first_working_image(cover_candidates, cancel_ev)
             if not raw or cancel_ev.is_set():
-                return None
+                return None, ""
             try:
                 tmp_in = self._newTmp("xspvr_cov_in_", ".img")
                 tmp_out = self._newTmp("xspvr_cov_", ".png")
@@ -391,14 +433,16 @@ class LiveExtraInfoScreen(Screen):
                 bg.paste(im, (left, top), mask=im)
                 bg.save(tmp_out, "PNG")
                 im.close()
-                return tmp_out
+                return tmp_out, src_used
             except Exception:
-                return None
+                return None, ""
 
-        def _proc_backdrop():
-            if not bd_src or cancel_ev.is_set():
-                return None
-            raw = self._download_bytes_or_local(bd_src, cancel_ev)
+        def _proc_backdrop(cover_data=None):
+            raw = None
+            if bd_candidates:
+                raw, _ = self._download_first_working_image(bd_candidates, cancel_ev)
+            if not raw and cover_data:
+                raw = cover_data
             if not raw or cancel_ev.is_set():
                 return None
             try:
@@ -412,7 +456,6 @@ class LiveExtraInfoScreen(Screen):
                     resamp = Image.Resampling.LANCZOS
                 except Exception:
                     resamp = Image.ANTIALIAS
-                # Scale to cover target smoothly
                 ratio = max(target[0] / float(max(1, im.size[0])), target[1] / float(max(1, im.size[1])))
                 nw = max(target[0], int(im.size[0] * ratio))
                 nh = max(target[1], int(im.size[1] * ratio))
@@ -420,15 +463,13 @@ class LiveExtraInfoScreen(Screen):
                 left = (nw - target[0]) // 2
                 top = (nh - target[1]) // 2
                 im = im.crop((left, top, left + target[0], top + target[1]))
-                im = im.filter(ImageFilter.GaussianBlur(radius=10))
-                im = ImageEnhance.Brightness(im).enhance(0.42)
+                im = im.filter(ImageFilter.GaussianBlur(radius=14))
+                im = ImageEnhance.Brightness(im).enhance(0.38)
 
-                # Soft radial/left-bottom dark vignette so text stays crisp
-                alpha_mask = Image.new("L", target, 145)
+                alpha_mask = Image.new("L", target, 155)
                 if self._mask2_img is not None:
                     try:
-                        m = self._mask2_img.convert("L").resize(target, resamp)
-                        alpha_mask = m
+                        alpha_mask = self._mask2_img.convert("L").resize(target, resamp)
                     except Exception:
                         pass
                 base = Image.new("RGBA", target, (13, 17, 23, 255))
@@ -440,9 +481,7 @@ class LiveExtraInfoScreen(Screen):
                 return None
 
         def _proc_logo():
-            if not logo_src or cancel_ev.is_set():
-                return None
-            raw = self._download_bytes_or_local(logo_src, cancel_ev)
+            raw, _ = self._download_first_working_image(logo_candidates, cancel_ev)
             if not raw or cancel_ev.is_set():
                 return None
             try:
@@ -467,11 +506,11 @@ class LiveExtraInfoScreen(Screen):
             except Exception:
                 return None
 
-        cov_path = _proc_cover()
+        cov_path, src_used = _proc_cover()
         if cov_path and not cancel_ev.is_set():
             with self._lock:
                 if req_id == self._req_id:
-                    self._pending_images["cover"] = cov_path
+                    self._pending_images["cover"] = (cov_path, src_used)
 
         bd_path = _proc_backdrop()
         if bd_path and not cancel_ev.is_set():
@@ -507,15 +546,30 @@ class LiveExtraInfoScreen(Screen):
             self._current_info = res
             self._renderInfoView()
 
-        for slot, path in imgs.items():
-            if path and os.path.isfile(path):
-                try:
-                    if slot == "cover" and self["cover_img"].instance:
+        for slot, val in imgs.items():
+            if slot == "cover":
+                path, src_used = val
+                if path and os.path.isfile(path):
+                    try:
                         self["cover_img"].instance.setPixmapFromFile(path)
-                    elif slot == "backdrop" and self["backdrop_img"].instance:
-                        self["backdrop_img"].instance.setPixmapFromFile(path)
-                    elif slot == "logo" and self["logo_img"].instance:
-                        self["logo_img"].instance.setPixmapFromFile(path)
+                        if "pics.filmaffinity" in src_used:
+                            self["artwork_caption"].setText("FilmAffinity Poster")
+                        elif "sincroguia" in src_used or "movistar" in src_used:
+                            self["artwork_caption"].setText("TV Guide / Magazine Photo")
+                        elif "episodes" in src_used:
+                            self["artwork_caption"].setText("Episode Still")
+                        elif "poster" in src_used:
+                            self["artwork_caption"].setText("Series / Movie Poster")
+                    except Exception:
+                        pass
+            elif slot == "backdrop" and val and os.path.isfile(val):
+                try:
+                    self["backdrop_img"].instance.setPixmapFromFile(val)
+                except Exception:
+                    pass
+            elif slot == "logo" and val and os.path.isfile(val):
+                try:
+                    self["logo_img"].instance.setPixmapFromFile(val)
                 except Exception:
                     pass
 
@@ -526,7 +580,6 @@ class LiveExtraInfoScreen(Screen):
         if not info:
             return
 
-        # Keep next_context synchronized if TV Guide supplied it dynamically
         if not self._showing_next and not self.next_context and info.get("next_title"):
             self.next_context = {
                 "channel_name": info.get("channel_name", ""),
@@ -541,7 +594,6 @@ class LiveExtraInfoScreen(Screen):
         badges = "  |  ".join(info.get("source_badges") or [])
         self["badges_label"].setText(badges)
 
-        # Time header
         s_ts = float(info.get("start_ts", 0) or 0)
         e_ts = float(info.get("end_ts", 0) or 0)
         tag = "UP NEXT" if self._showing_next else "NOW AIRING"
@@ -562,19 +614,6 @@ class LiveExtraInfoScreen(Screen):
 
         self._updateNextFooter(info)
 
-        # Artwork caption
-        if info.get("episode_still_url"):
-            self["artwork_caption"].setText("Episode Still")
-        elif info.get("kind") == "movie":
-            self["artwork_caption"].setText("Movie Poster")
-        elif info.get("kind") == "series":
-            self["artwork_caption"].setText("Series Poster")
-        elif info.get("cover_url") and info.get("cover_url") != info.get("picon_url"):
-            self["artwork_caption"].setText("TV Guide / Program Photo")
-        else:
-            self["artwork_caption"].setText("Channel Picon")
-
-        # Ratings line
         r_map = info.get("ratings") or {}
         r_parts = []
         for k, lbl in (
@@ -588,7 +627,6 @@ class LiveExtraInfoScreen(Screen):
                 r_parts.append("{}: {}".format(lbl, r_map[k]))
         self["ratings_label"].setText("   |   ".join(r_parts))
 
-        # Facts & Credits
         facts = []
         if info.get("year"):
             facts.append(str(info["year"]))
@@ -607,7 +645,6 @@ class LiveExtraInfoScreen(Screen):
             cred_parts.append("Cast: {}".format(info["cast"]))
         self["credits_label"].setText("   |   ".join(cred_parts)[:140])
 
-        # View Mode switching (YELLOW)
         if self._view_mode == "epg":
             self["key_yellow"].setText("View: Original EPG")
             self["title_label"].setText(info.get("orig_epg_title") or info.get("epg_title") or info.get("channel_name", ""))
@@ -644,69 +681,72 @@ class LiveExtraInfoScreen(Screen):
                 if len(info["epg_desc"]) > 30 and info["epg_desc"][:30].lower() not in info["enriched_desc"].lower():
                     body = "{}\n\n[TV Guide / EPG]: {}".format(info["enriched_desc"], info["epg_desc"])
 
-        self._setScrollText(body)
+        self._setTextLines(body)
 
-    def _setScrollText(self, text):
-        try:
-            self["desc_scroll"].setText(str(text or ""))
-            self["desc_scroll"].firstPage()
-        except Exception:
-            pass
-        self._autoscroll_wait_top = True
+    def _setTextLines(self, text):
+        self._all_text_lines = _wrap_text_to_lines(text, max_chars_per_line=84)
+        self._current_line_offset = 0
+        self._pause_at_boundary_ticks = 2
         self._last_scroll_tick = time.monotonic()
-        self._updateScrollStatus()
+        self._updateDisplayedWindow()
 
-    def _isOverflowing(self):
-        sl = self["desc_scroll"]
-        try:
-            return int(getattr(sl, "TotalTextHeight", 0) or 0) > int(getattr(sl, "pageHeight", 0) or 0)
-        except Exception:
-            return False
-
-    def _updateScrollStatus(self):
-        if not self._isOverflowing():
+    def _updateDisplayedWindow(self):
+        tot = len(self._all_text_lines)
+        if tot <= VISIBLE_LINES:
+            visible = "\n".join(self._all_text_lines)
             self["scroll_status"].setText("")
-            return
-        if self._autoscroll_enabled and not self._autoscroll_paused_by_user:
-            self["scroll_status"].setText("Auto-Scroll: ON ({}s)  [0: Pause]".format(self._autoscroll_interval))
         else:
-            self["scroll_status"].setText("Manual Scroll [UP/DOWN]  [0: Auto]")
+            cur = self._current_line_offset
+            page_lines = self._all_text_lines[cur : cur + VISIBLE_LINES]
+            visible = "\n".join(page_lines)
+            cur_p = (cur // 3) + 1
+            tot_p = max(1, ((tot - VISIBLE_LINES + 2) // 3) + 1)
+            if self._autoscroll_enabled and not self._autoscroll_paused_by_user:
+                self["scroll_status"].setText("Auto-Rotate: ON ({}s) [Page {}/{}]  [0: Pause]".format(self._autoscroll_interval, cur_p, tot_p))
+            else:
+                self["scroll_status"].setText("Manual [UP/DOWN] [Page {}/{}]  [0: Auto]".format(cur_p, tot_p))
+
+        self["desc_text"].setText(visible)
 
     def _tickAutoScroll(self):
         if not self._autoscroll_enabled or self._autoscroll_paused_by_user or self._autoscroll_interval <= 0:
             return
-        if not self._isOverflowing():
+        tot = len(self._all_text_lines)
+        if tot <= VISIBLE_LINES:
             return
+
         now = time.monotonic()
         if (now - self._last_scroll_tick) < float(self._autoscroll_interval):
             return
         self._last_scroll_tick = now
-        sl = self["desc_scroll"]
-        try:
-            if sl.isAtLastPage():
-                sl.firstPage()
-                self._autoscroll_wait_top = True
-            else:
-                sl.pageDown()
-                self._autoscroll_wait_top = False
-        except Exception:
-            pass
+
+        if self._pause_at_boundary_ticks > 0:
+            self._pause_at_boundary_ticks -= 1
+            return
+
+        max_offset = tot - VISIBLE_LINES
+        next_offset = self._current_line_offset + 3
+        if next_offset > max_offset:
+            # End of text reached: wrap back to the beginning with a small pause
+            self._current_line_offset = 0
+            self._pause_at_boundary_ticks = 2
+        else:
+            self._current_line_offset = next_offset
+            if self._current_line_offset >= max_offset:
+                self._pause_at_boundary_ticks = 2
+
+        self._updateDisplayedWindow()
 
     def scrollUp(self):
         self._autoscroll_paused_by_user = True
-        try:
-            self["desc_scroll"].pageUp()
-        except Exception:
-            pass
-        self._updateScrollStatus()
+        self._current_line_offset = max(0, self._current_line_offset - 3)
+        self._updateDisplayedWindow()
 
     def scrollDown(self):
         self._autoscroll_paused_by_user = True
-        try:
-            self["desc_scroll"].pageDown()
-        except Exception:
-            pass
-        self._updateScrollStatus()
+        max_offset = max(0, len(self._all_text_lines) - VISIBLE_LINES)
+        self._current_line_offset = min(max_offset, self._current_line_offset + 3)
+        self._updateDisplayedWindow()
 
     def toggleAutoScroll(self):
         if self._autoscroll_interval <= 0:
@@ -715,9 +755,10 @@ class LiveExtraInfoScreen(Screen):
             self._autoscroll_enabled = True
             self._autoscroll_paused_by_user = False
             self._last_scroll_tick = time.monotonic()
+            self._pause_at_boundary_ticks = 0
         else:
             self._autoscroll_enabled = False
-        self._updateScrollStatus()
+        self._updateDisplayedWindow()
 
     def cycleViewMode(self):
         if not self._current_info:

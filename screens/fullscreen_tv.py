@@ -8,7 +8,6 @@ from Screens.Screen import Screen
 from ServiceReference import ServiceReference
 from enigma import eEPGCache, eTimer
 
-from ..core.live_pvr_helpers import open_live_extra_info_from_sref
 from ..core.live_pvr_session import LivePVRSessionManager
 from .pvr_player import PVRPlayerScreen
 
@@ -137,6 +136,7 @@ class FullscreenTVScreen(Screen):
     def openExtraInfo(self):
         sref = self.session.nav.getCurrentlyPlayingServiceReference()
         if sref is not None:
+            from ..core.live_pvr_helpers import open_live_extra_info_from_sref
             open_live_extra_info_from_sref(self.session, sref)
 
     def returnToMenu(self):

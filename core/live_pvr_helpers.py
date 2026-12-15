@@ -13,9 +13,6 @@ from enigma import eEPGCache
 from .connection_manager import ConnectionManager, STATE_LIVE_PLAYBACK
 from .live_pvr_session import LivePVRSessionManager
 from .pvr_config import get_setting, is_single_connection_enforced
-from ..screens.countdown_buffer import CountdownBufferScreen
-from ..screens.dummy_mode import DummyModeScreen
-from ..screens.pvr_player import PVRPlayerScreen
 
 
 def start_buffer_record_play(
@@ -34,6 +31,7 @@ def start_buffer_record_play(
     pvr_mgr = LivePVRSessionManager.get_instance()
 
     if pvr_mgr.is_recording():
+        from ..screens.pvr_player import PVRPlayerScreen
         cur_ch = pvr_mgr.channel_info.get("channel_name", "Active channel")
         prompt_active_recording_guard(
             session,
@@ -60,6 +58,10 @@ def _launch_countdown(
     session, pvr_mgr, playlist, stream_url, channel_name, epg_title, epg_desc,
     category_name, user_agent, watch_after_buffer, on_close_underlying, on_done
 ):
+    from ..screens.countdown_buffer import CountdownBufferScreen
+    from ..screens.dummy_mode import DummyModeScreen
+    from ..screens.pvr_player import PVRPlayerScreen
+
     def _after_pvr_closed(action=None):
         if on_close_underlying:
             try:
@@ -156,6 +158,7 @@ def handle_live_record_menu(
 ):
     pvr_mgr = LivePVRSessionManager.get_instance()
     if pvr_mgr.is_recording():
+        from ..screens.pvr_player import PVRPlayerScreen
         prompt_active_recording_guard(
             session,
             pvr_mgr.channel_info.get("channel_name", channel_name),
@@ -207,6 +210,7 @@ def check_live_play_allowed(session, playlist, on_allowed):
     pvr_mgr = LivePVRSessionManager.get_instance()
     single = is_single_connection_enforced(playlist)
     if single and pvr_mgr.is_recording():
+        from ..screens.pvr_player import PVRPlayerScreen
         ch = pvr_mgr.channel_info.get("channel_name", "Live Channel")
         prompt_active_recording_guard(
             session,

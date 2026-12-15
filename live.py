@@ -1961,6 +1961,29 @@ class XStreamity_Live_Categories(Screen):
                             except Exception as e:
                                 print(e)
 
+                # Fast O(1) batch fallback to Alternative TV Guide (TDTChannels / EPGShare01 in USB)
+                try:
+                    from .core.tv_guide_providers import TVGuideRepository
+                    missing_names = [ch[1] for ch in self.list2 if not ch[10] and not ch[18]]
+                    if missing_names:
+                        batch_map = TVGuideRepository.get_instance().lookup_batch(missing_names, at_ts=now)
+                        if batch_map:
+                            for ch in self.list2:
+                                if not ch[10] and not ch[18]:
+                                    alt_sched = batch_map.get(ch[1])
+                                    if alt_sched and alt_sched.get("title"):
+                                        ch[9] = str(time.strftime("%H:%M", time.localtime(alt_sched["start_ts"])))
+                                        ch[10] = str(alt_sched["title"])
+                                        ch[11] = str(alt_sched.get("desc", ""))
+                                        ch[19] = int(alt_sched["start_ts"])
+                                        if alt_sched.get("next_title"):
+                                            ch[12] = str(time.strftime("%H:%M", time.localtime(alt_sched["next_start_ts"])))
+                                            ch[13] = str(alt_sched["next_title"])
+                                            ch[14] = str(alt_sched.get("next_desc", ""))
+                                            ch[20] = int(alt_sched["next_start_ts"])
+                except Exception as e:
+                    print("[XStreamityPVR] addEPG alt-schedule fallback error:", e)
+
                 self.epglist = [buildEPGListEntry(x[0], x[1], x[9], x[10], x[11], x[12], x[13], x[14], x[18], x[19], x[20]) for x in self.list2 if x[18] is False]
                 self["epg_list"].updateList(self.epglist)
 
