@@ -46,6 +46,12 @@ DEFAULT_PVR_SETTINGS = {
     "queue_autostart_mode": QUEUE_AUTOSTART_ASK,
     "auto_remove_completed_queue": False,
     "intercept_openvix_iptv_rec": False,
+    "enable_openvix_live_info": False,
+    "openvix_live_info_key": "yellow_infobar",
+    "tv_guide_region": "auto",
+    "alt_epg_refresh_days": 7,
+    "alt_epg_auto_bg": True,
+    "live_info_autoscroll_sec": 6,
     "live_record_compression": "copy",
     "meta_title_style": "epg_first",  # "epg_first" | "full_dated"
     "rating_source": RATING_SOURCE_TMDB,

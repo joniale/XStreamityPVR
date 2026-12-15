@@ -307,11 +307,13 @@ def attach_live_hint(screen):
             has_preview = bool(screen.session.nav.getCurrentlyPlayingServiceReference()) and bool(getattr(screen, "_last_playing_url", ""))
         except Exception:
             pass
-        if has_preview and playing_name:
-            return "[1/SUB] Fullscreen TV ({}) | [3] EPG Search | [4] Timers | REC/5: Record".format(playing_name[:26])
         if getattr(screen, "level", 1) == 1:
+            if has_preview and playing_name:
+                return "[1/SUB] Fullscreen TV ({}) | [3] EPG Search | [4] Timers | OK: Category".format(playing_name[:22])
             return "Live | [1/SUB] Fullscreen TV | [3] EPG Search | [4] Timers | OK: Category"
-        return "Live | [1/SUB] Fullscreen TV | [3] EPG Search | [4] Timers | REC/5: Record"
+        if has_preview and playing_name:
+            return "[1/SUB] Full ({}) | [3] EPG Search | [4] Timers | [6] Extra Info | REC/5: Record".format(playing_name[:18])
+        return "Live | [1/SUB] Fullscreen TV | [3] EPG Search | [4] Timers | [6] Extra Info | REC/5: Record"
     screen._pvr_hint_watcher = ScreenHintWatcher(screen, _provider)
 
 

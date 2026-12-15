@@ -7,6 +7,7 @@ from Screens.MessageBox import MessageBox
 from Screens.Screen import Screen
 from enigma import eServiceReference, eTimer, iPlayableService
 
+from ..core.live_pvr_helpers import open_live_extra_info
 from ..core.pvr_config import get_hdd_free_gb, is_single_connection_enforced
 
 
@@ -50,14 +51,16 @@ class PVRPlayerScreen(Screen):
         self["title_label"] = Label("")
         self["time_label"] = Label("")
         self["hint_label"] = Label(
-            "OK/INFO: InfoBar  |  PLAY/PAUSE: Pause  |  LEFT/RIGHT: -/+30s  |  1/3: -/+2m  |  0: Live Edge  |  EXIT/CH: Guard"
+            "OK/INFO: InfoBar  |  YELLOW/6: Extra EPG Info  |  LEFT/RIGHT: -/+30s  |  1/3: -/+2m  |  0: Live Edge  |  EXIT: Guard"
         )
 
         self["actions"] = ActionMap(
-            ["XStreamityActions", "NumberActions", "OkCancelActions", "MediaPlayerActions", "SeekActions"],
+            ["XStreamityActions", "NumberActions", "OkCancelActions", "ColorActions", "MediaPlayerActions", "SeekActions"],
             {
                 "ok": self.toggleInfobar,
                 "info": self.toggleInfobar,
+                "yellow": self.openExtraInfo,
+                "6": self.openExtraInfo,
                 "pause": self.togglePause,
                 "play": self.resumePlay,
                 "playpauseService": self.togglePause,
@@ -153,6 +156,21 @@ class PVRPlayerScreen(Screen):
         else:
             self._refreshLabels()
             self._showInfobar(6)
+
+    def openExtraInfo(self):
+        ch = self.pvr_mgr.channel_info.get("channel_name", "PVR Channel")
+        epg_t = self.pvr_mgr.channel_info.get("epg_title", "")
+        epg_d = self.pvr_mgr.channel_info.get("epg_description", "")
+        cat = self.pvr_mgr.channel_info.get("category_name", "")
+        now_ctx = {
+            "channel_name": ch,
+            "epg_title": epg_t,
+            "epg_desc": epg_d,
+            "start_ts": 0,
+            "end_ts": 0,
+            "picon_url": "",
+        }
+        open_live_extra_info(self.session, now_ctx, playlist=None, stream_url="", category_name=cat, is_iptv=False)
 
     def togglePause(self):
         service = self.session.nav.getCurrentService()

@@ -288,7 +288,6 @@ class TimerManager:
         self._notify()
 
     def evaluate_autotimers(self):
-        """Scan local EPG JSON caches and schedule non-duplicate timers for enabled AutoTimer rules."""
         rules = [r for r in self.get_autotimers() if r.get("enabled", True) and r.get("keyword")]
         if not rules:
             return 0
@@ -297,7 +296,6 @@ class TimerManager:
         created = 0
         now = time.time()
 
-        # Deduplicate key: (epg_channel_id_lower, int(start_ts // 60), title_lower)
         with self._lock:
             existing_keys = {
                 (
@@ -467,6 +465,7 @@ class TimerDaemon:
         self._paused_queue_for_timer = False
         self._pending_conflict_timer_id = None
         self._last_autotimer_eval = 0.0
+        self._last_alt_epg_check = 0.0
 
     def start(self, session=None):
         if session is not None:
@@ -498,6 +497,15 @@ class TimerDaemon:
                 self.mgr.evaluate_autotimers()
             except Exception as e:
                 print("[XStreamityPVR][TimerDaemon] AutoTimer scan error:", e)
+
+        # Periodically check Alternative TV Guide background staging refresh (0 IPTV conn)
+        if now - self._last_alt_epg_check >= 1800.0:
+            self._last_alt_epg_check = now
+            try:
+                from .tv_guide_providers import TVGuideRepository
+                TVGuideRepository.get_instance().schedule_background_refresh_if_due(force=False)
+            except Exception as e:
+                print("[XStreamityPVR][TimerDaemon] Alt-EPG refresh error:", e)
 
         precheck_lead = int(get_setting("conflict_precheck_sec", 60) or 60)
         pvr_mgr = LivePVRSessionManager.get_instance()

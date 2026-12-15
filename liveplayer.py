@@ -338,8 +338,6 @@ class XStreamity_StreamPlayer(
         self["speed"] = Label()
         self["statusicon"] = MultiPixmap()
 
-        # self.setup_title = _("TV")
-
         if screenwidth.width() == 2560:
             self.picon_size = (294, 176)
         elif screenwidth.width() > 1280:
@@ -347,7 +345,7 @@ class XStreamity_StreamPlayer(
         else:
             self.picon_size = (147, 88)
 
-        self["actions"] = ActionMap(["XStreamityActions"], {
+        self["actions"] = ActionMap(["XStreamityActions", "NumberActions"], {
             "cancel": self.back,
             "stop": self.back,
             "red": self.back,
@@ -358,6 +356,8 @@ class XStreamity_StreamPlayer(
             "tv": self.toggleStreamType,
             "info": self.toggleStreamType,
             "green": self.nextAR,
+            "yellow": self.openLiveExtraInfo,
+            "6": self.openLiveExtraInfo,
             "rec": self.IPTVstartInstantRecording,
             "5": self.IPTVstartInstantRecording,
             "0": self.restartStream,
@@ -412,6 +412,69 @@ class XStreamity_StreamPlayer(
     def OKButton(self):
         self.refreshInfobar()
         IPTVInfoBarShowHide.OkPressed(self)
+
+    def openLiveExtraInfo(self):
+        channel_name = "Live IPTV"
+        stream_id = ""
+        picon_url = ""
+        epg_title = ""
+        epg_desc = ""
+        start_ts = 0.0
+        end_ts = 0.0
+        next_title = ""
+        next_desc = ""
+        try:
+            cur_ch = glob.currentchannellist[glob.currentchannellistindex]
+            channel_name = str(cur_ch[0]).strip()
+            stream_id = str(cur_ch[4]) if len(cur_ch) > 4 else ""
+            picon_url = str(cur_ch[5]) if len(cur_ch) > 5 else ""
+        except Exception:
+            pass
+        try:
+            if glob.currentepglist and len(glob.currentepglist) > glob.currentchannellistindex:
+                epg_row = glob.currentepglist[glob.currentchannellistindex]
+                epg_title = str(epg_row[3] or "").strip()
+                epg_desc = str(epg_row[4] or "").strip()
+                next_title = str(epg_row[6] or "").strip()
+                next_desc = str(epg_row[7] or "").strip()
+                start_ts = float(epg_row[9] or 0) if len(epg_row) > 9 and epg_row[9] else 0.0
+                end_ts = float(epg_row[10] or 0) if len(epg_row) > 10 and epg_row[10] else 0.0
+        except Exception:
+            pass
+
+        from .core.live_pvr_helpers import build_xtream_short_epg_fetcher, open_live_extra_info
+        now_ctx = {
+            "channel_name": channel_name,
+            "epg_title": epg_title,
+            "epg_desc": epg_desc,
+            "start_ts": start_ts,
+            "end_ts": end_ts,
+            "next_title": next_title,
+            "next_desc": next_desc,
+            "next_start_ts": end_ts,
+            "next_end_ts": 0.0,
+            "picon_url": picon_url,
+            "xtream_short_epg_fn": build_xtream_short_epg_fetcher(glob.active_playlist, stream_id),
+        }
+        next_ctx = None
+        if next_title:
+            next_ctx = {
+                "channel_name": channel_name,
+                "epg_title": next_title,
+                "epg_desc": next_desc,
+                "start_ts": end_ts,
+                "end_ts": 0.0,
+                "picon_url": picon_url,
+            }
+        open_live_extra_info(
+            self.session,
+            now_ctx,
+            next_context=next_ctx,
+            playlist=glob.active_playlist,
+            stream_url=self.streamurl,
+            category_name=str(getattr(glob, "pvr_category_name", "") or ""),
+            is_iptv=True,
+        )
 
     def refreshInfobar(self):
         if glob.currentepglist:
@@ -599,8 +662,6 @@ class XStreamity_StreamPlayer(
             else:
                 self.reference = eServiceReference(int(streamtype), 0, self.streamurl)
 
-            # serviceref = eServiceReference(1, 0, self.streamurl)
-
             if isinstance(self.reference, eServiceReference):
                 serviceref = ServiceReference(self.reference)
 
@@ -629,7 +690,6 @@ class XStreamity_StreamPlayer(
         category_id = glob.originalChannelList2[glob.currentchannellistindex][6]
         custom_sid = glob.originalChannelList2[glob.currentchannellistindex][7]
 
-        # Remove existing entry if stream_id matches
         recent_entries = glob.active_playlist["player_info"]["liverecents"]
         recent_entries[:] = [recent for recent in recent_entries if recent["stream_id"] != stream_id]
 
@@ -693,24 +753,7 @@ class XStreamity_StreamPlayer(
             self.reference = eServiceReference(int(servicetype), 0, streamurl)
         self.reference.setName(glob.currentchannellist[glob.currentchannellistindex][0])
 
-        """
-        if self.session.nav.getCurrentlyPlayingServiceReference():
-            current_ref_string = self.session.nav.getCurrentlyPlayingServiceReference().toString()
-            current_ref_string = current_ref_string.replace("%3a", ":").replace("%3A", ":")
-
-            if (str(streamurl) not in current_ref_string) or (str(servicetype) not in current_ref_string):
-                try:
-                    self.session.nav.playService(self.reference)
-                except Exception as e:
-                    print(e)
-        else:
-            try:
-                self.session.nav.playService(self.reference)
-            except Exception as e:
-                print(e)
-                """
-
-        from .core.pvr_config import is_single_connection_enforced, get_setting
+        from .core.pvr_config import is_single_connection_enforced
         if is_single_connection_enforced(glob.active_playlist):
             try:
                 self.session.nav.stopService()
@@ -729,7 +772,6 @@ class XStreamity_StreamPlayer(
         if cfg.infobarpicons.value is True:
             self.timerImage.start(250, True)
 
-        # add to recently watched
         self.timerRecent.start(5 * 60 * 1000, True)
 
         try:
@@ -772,7 +814,6 @@ class XStreamity_StreamPlayer(
         self.playStream(self.servicetype, self.streamurl)
 
     def downloadImage(self):
-        # Clear picon immediately on zap so previous one doesn't remain if new fails
         self.loadDefaultImage()
 
         try:
@@ -825,7 +866,6 @@ class XStreamity_StreamPlayer(
                     pass
 
             def _ok(_data=None):
-                # Ignore stale callbacks (e.g. user zapped again)
                 if getattr(self, "_picon_req_id", 0) != req_id:
                     _cleanup_temp()
                     return

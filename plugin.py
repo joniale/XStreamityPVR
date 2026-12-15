@@ -473,6 +473,15 @@ def main(session, **kwargs):
         session.open(mainmenu.XStreamity_MainMenu)
 
 
+def open_live_extra_epg_ext(session, **kwargs):
+    try:
+        from .core.live_pvr_helpers import open_live_extra_info_from_sref
+        sref = session.nav.getCurrentlyPlayingServiceReference()
+        open_live_extra_info_from_sref(session, sref)
+    except Exception as e:
+        print("[XStreamityPVR] open_live_extra_epg_ext error:", e)
+
+
 # ------------------------------------------------------------------
 # Menus / autostart / boot
 # ------------------------------------------------------------------
@@ -599,6 +608,13 @@ def Plugins(**kwargs):
     main_menu = PluginDescriptor(name=pluginname, description=description, where=PluginDescriptor.WHERE_MENU, fnc=mainmenu, needsRestart=True)
 
     extensions_menu = PluginDescriptor(name=pluginname, description=description, where=PluginDescriptor.WHERE_EXTENSIONSMENU, fnc=main, needsRestart=True)
+    extra_epg_ext = PluginDescriptor(
+        name=_("XStreamityPVR: Extra EPG Info"),
+        description=_("Show enriched TV Guide / TMDB / IMDb / Episode info for current TV channel"),
+        where=PluginDescriptor.WHERE_EXTENSIONSMENU,
+        fnc=open_live_extra_epg_ext,
+        needsRestart=False,
+    )
 
     boot_start = PluginDescriptor(name=pluginname, description=description, where=[PluginDescriptor.WHERE_AUTOSTART, PluginDescriptor.WHERE_SESSIONSTART], fnc=bootstart, needsRestart=True)
 
@@ -606,6 +622,7 @@ def Plugins(**kwargs):
               PluginDescriptor(name=pluginname, description=description, where=PluginDescriptor.WHERE_PLUGINMENU, icon=iconFile, fnc=main)]
 
     result.append(extensions_menu)
+    result.append(extra_epg_ext)
 
     if cfg.main.value:
         result.append(main_menu)

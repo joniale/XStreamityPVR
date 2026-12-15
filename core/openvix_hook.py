@@ -8,7 +8,7 @@ from ServiceReference import ServiceReference
 import Tools.Notifications as Notifications
 
 from .connection_manager import ConnectionManager
-from .live_pvr_helpers import handle_live_record_menu, start_buffer_record_play
+from .live_pvr_helpers import handle_live_record_menu, open_live_extra_info_from_sref, start_buffer_record_play
 from .live_pvr_session import LivePVRSessionManager
 from .pvr_config import SAFE_MODE_ALWAYS, get_setting
 
@@ -106,25 +106,31 @@ def _is_in_standby():
         return False
 
 
-def _patch_existing_infobar_actionmap(wrapper_fn):
-    """Rebind already-instantiated InfoBar.instance['InstantRecordActions'] if present."""
+def _rebind_actionmap_key(ib, map_keys, action_name, wrapper_fn):
+    for key in map_keys:
+        try:
+            am = ib.get(key) if hasattr(ib, "get") else (ib[key] if key in ib else None)
+            if am is not None and hasattr(am, "actions") and action_name in am.actions:
+                val = am.actions[action_name]
+                bound = lambda *a, _ib=ib, **kw: wrapper_fn(_ib, *a, **kw)
+                if isinstance(val, tuple):
+                    am.actions[action_name] = (bound, val[1])
+                else:
+                    am.actions[action_name] = bound
+                print("[XStreamityPVR][OpenViXHook] Rebound InfoBar[{}][{}].".format(key, action_name))
+        except Exception as e:
+            print("[XStreamityPVR][OpenViXHook] Rebind note ({}/{}): {}".format(key, action_name, e))
+
+
+def _patch_existing_infobar_actionmaps(rec_wrapper, epgsearch_wrapper, imdb_wrapper):
     try:
         from Screens.InfoBar import InfoBar
         ib = getattr(InfoBar, "instance", None)
         if ib is None:
             return
-        for key in ("InstantRecordActions", "instantRecordActions"):
-            am = ib.get(key) if hasattr(ib, "get") else None
-            if am is None and key in ib:
-                am = ib[key]
-            if am is not None and hasattr(am, "actions") and "instantRecord" in am.actions:
-                val = am.actions["instantRecord"]
-                bound = lambda sref=None, _ib=ib: wrapper_fn(_ib, sref)
-                if isinstance(val, tuple):
-                    am.actions["instantRecord"] = (bound, val[1])
-                else:
-                    am.actions["instantRecord"] = bound
-                print("[XStreamityPVR][OpenViXHook] Rebound live InfoBar InstantRecordActions.")
+        _rebind_actionmap_key(ib, ("InstantRecordActions", "instantRecordActions"), "instantRecord", rec_wrapper)
+        _rebind_actionmap_key(ib, ("InstantExtensionsActions", "InfobarExtensions"), "openEPGSearch", epgsearch_wrapper)
+        _rebind_actionmap_key(ib, ("InstantExtensionsActions", "InfobarExtensions"), "openIMDB", imdb_wrapper)
     except Exception as e:
         print("[XStreamityPVR][OpenViXHook] Rebind InfoBar actions note:", e)
 
@@ -135,12 +141,16 @@ def install_openvix_hooks(session):
         return
 
     try:
-        from Screens.InfoBarGenerics import InfoBarInstantRecord
+        from Screens.InfoBarGenerics import InfoBarExtensions, InfoBarInstantRecord
+        from Screens.ChannelSelection import ChannelSelectionBase
         import RecordTimer as RTModule
 
         orig_instant_record = InfoBarInstantRecord.instantRecord
         orig_do_activate = RTModule.RecordTimer.doActivate
         orig_entry_activate = RTModule.RecordTimerEntry.activate
+        orig_show_epg_search = InfoBarExtensions.showEPGSearch
+        orig_show_imdb = InfoBarExtensions.showIMDB
+        orig_show_providers = ChannelSelectionBase.showProviders
 
         def _hooked_instant_record(self, serviceRef=None):
             if not get_setting("intercept_openvix_iptv_rec", False):
@@ -194,6 +204,48 @@ def install_openvix_hooks(session):
                 MessageBox.TYPE_YESNO,
                 default=True,
             )
+
+        def _hooked_show_epg_search(self, *args, **kwargs):
+            if get_setting("enable_openvix_live_info", False) and get_setting("openvix_live_info_key", "yellow_infobar") in ("yellow_infobar", "both_yellow"):
+                sess = getattr(self, "session", None) or session
+                try:
+                    sref = sess.nav.getCurrentlyPlayingServiceReference()
+                    if sref is not None:
+                        open_live_extra_info_from_sref(sess, sref)
+                        return
+                except Exception as e:
+                    print("[XStreamityPVR][OpenViXHook] InfoBar Yellow Extra Info error:", e)
+            return orig_show_epg_search(self, *args, **kwargs)
+
+        def _hooked_show_imdb(self, *args, **kwargs):
+            if get_setting("enable_openvix_live_info", False) and get_setting("openvix_live_info_key", "yellow_infobar") == "yellow_long":
+                sess = getattr(self, "session", None) or session
+                try:
+                    sref = sess.nav.getCurrentlyPlayingServiceReference()
+                    if sref is not None:
+                        open_live_extra_info_from_sref(sess, sref)
+                        return
+                except Exception as e:
+                    print("[XStreamityPVR][OpenViXHook] InfoBar Long-Yellow Extra Info error:", e)
+            return orig_show_imdb(self, *args, **kwargs)
+
+        def _hooked_show_providers(self, *args, **kwargs):
+            if get_setting("enable_openvix_live_info", False) and get_setting("openvix_live_info_key", "yellow_infobar") in ("channel_providers", "both_yellow"):
+                sess = getattr(self, "session", None) or session
+                try:
+                    sref = None
+                    if hasattr(self, "getCurrentSelection"):
+                        sref = self.getCurrentSelection()
+                    if sref is None and hasattr(self, "csel") and hasattr(self.csel, "getCurrent"):
+                        sref = self.csel.getCurrent()
+                    if sref is None:
+                        sref = sess.nav.getCurrentlyPlayingServiceReference()
+                    if sref is not None and not (getattr(sref, "flags", 0) & 7):
+                        open_live_extra_info_from_sref(sess, sref)
+                        return
+                except Exception as e:
+                    print("[XStreamityPVR][OpenViXHook] ChannelSelection Extra Info error:", e)
+            return orig_show_providers(self, *args, **kwargs)
 
         def _handle_iptv_timer_entry(rt_self, w, dosave=True):
             try:
@@ -354,7 +406,10 @@ def install_openvix_hooks(session):
             return orig_entry_activate(entry_self)
 
         InfoBarInstantRecord.instantRecord = _hooked_instant_record
-        _patch_existing_infobar_actionmap(_hooked_instant_record)
+        InfoBarExtensions.showEPGSearch = _hooked_show_epg_search
+        InfoBarExtensions.showIMDB = _hooked_show_imdb
+        ChannelSelectionBase.showProviders = _hooked_show_providers
+        _patch_existing_infobar_actionmaps(_hooked_instant_record, _hooked_show_epg_search, _hooked_show_imdb)
         RTModule.RecordTimer.doActivate = _hooked_do_activate
         RTModule.RecordTimerEntry.activate = _hooked_entry_activate
         _INSTALLED = True

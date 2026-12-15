@@ -1,5 +1,4 @@
 # -*- coding: utf-8 -*-
-import time
 from datetime import datetime
 
 from Components.ActionMap import ActionMap
@@ -9,6 +8,7 @@ from Screens.Screen import Screen
 from ServiceReference import ServiceReference
 from enigma import eEPGCache, eTimer
 
+from ..core.live_pvr_helpers import open_live_extra_info_from_sref
 from ..core.live_pvr_session import LivePVRSessionManager
 from .pvr_player import PVRPlayerScreen
 
@@ -37,7 +37,7 @@ class FullscreenTVScreen(Screen):
         self["channel_label"] = Label("Live TV")
         self["clock_label"] = Label("")
         self["epg_label"] = Label("")
-        self["hint_label"] = Label("OK/INFO: Toggle Info  |  EXIT / RED / SUBTITLE / 9: Return to XStreamityPVR")
+        self["hint_label"] = Label("OK/INFO: Toggle Info  |  YELLOW / 6: Extra EPG Info  |  EXIT / RED / SUB / 9: Return")
 
         self["actions"] = ActionMap(
             ["XStreamityActions", "OkCancelActions", "ColorActions", "NumberActions"],
@@ -47,6 +47,8 @@ class FullscreenTVScreen(Screen):
                 "subtitleSelection": self.returnToMenu,
                 "greenlong": self.returnToMenu,
                 "9": self.returnToMenu,
+                "yellow": self.openExtraInfo,
+                "6": self.openExtraInfo,
                 "ok": self.toggleInfobar,
                 "info": self.toggleInfobar,
                 "epg": self.toggleInfobar,
@@ -131,6 +133,11 @@ class FullscreenTVScreen(Screen):
             self._hide_ticks -= 1
             if self._hide_ticks <= 0:
                 self._hideInfobar()
+
+    def openExtraInfo(self):
+        sref = self.session.nav.getCurrentlyPlayingServiceReference()
+        if sref is not None:
+            open_live_extra_info_from_sref(self.session, sref)
 
     def returnToMenu(self):
         self._cleanup()

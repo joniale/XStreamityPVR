@@ -308,6 +308,7 @@ class XStreamity_Live_Categories(Screen):
             "channelDown": self.pageDown,
             "rec": self.downloadStream,
             "5": self.downloadStream,
+            "6": self.openLiveExtraInfo,
             "tv": self.favourite,
             "stop": self.favourite,
             "0": self.reset,
@@ -2218,6 +2219,85 @@ class XStreamity_Live_Categories(Screen):
     def openTimersScreen(self):
         from .screens.timers_screen import TimersScreen
         self.session.open(TimersScreen, glob.active_playlist)
+
+    def openLiveExtraInfo(self):
+        if self.level != 2 or not self["main_list"].getCurrent():
+            return
+        cur = self["main_list"].getCurrent()
+        ch_name = str(cur[0]).strip()
+        stream_url = str(cur[3]).strip() if len(cur) > 3 else ""
+        stream_id = str(cur[4]).strip() if len(cur) > 4 else ""
+        picon_url = str(cur[5]).strip() if len(cur) > 5 else ""
+        current_index = self["main_list"].getIndex()
+
+        epg_title = ""
+        epg_desc = ""
+        start_ts = 0.0
+        end_ts = 0.0
+        next_title = ""
+        next_desc = ""
+        next_start = 0.0
+        next_end = 0.0
+
+        try:
+            if self.showingshortEPG and self.epgshortlist:
+                s_idx = self["epg_short_list"].getIndex()
+                row = self.epgshortlist[s_idx]
+                epg_title = str(row[0] or "").strip()
+                epg_desc = str(row[3] or "").strip()
+                start_ts = float(row[7] or 0) if len(row) > 7 and row[7] else 0.0
+                end_ts = float(row[8] or 0) if len(row) > 8 and row[8] else 0.0
+                if s_idx + 1 < len(self.epgshortlist):
+                    nrow = self.epgshortlist[s_idx + 1]
+                    next_title = str(nrow[0] or "").strip()
+                    next_desc = str(nrow[3] or "").strip()
+                    next_start = float(nrow[7] or 0) if len(nrow) > 7 and nrow[7] else 0.0
+                    next_end = float(nrow[8] or 0) if len(nrow) > 8 and nrow[8] else 0.0
+            elif len(self.epglist) > current_index:
+                row = self.epglist[current_index]
+                epg_title = str(row[3] or "").strip()
+                epg_desc = str(row[4] or "").strip()
+                next_title = str(row[6] or "").strip()
+                next_desc = str(row[7] or "").strip()
+                start_ts = float(row[9] or 0) if len(row) > 9 and row[9] else 0.0
+                end_ts = float(row[10] or 0) if len(row) > 10 and row[10] else 0.0
+                next_start = end_ts
+        except Exception:
+            pass
+
+        from .core.live_pvr_helpers import build_xtream_short_epg_fetcher, open_live_extra_info
+        now_ctx = {
+            "channel_name": ch_name,
+            "epg_title": epg_title,
+            "epg_desc": epg_desc,
+            "start_ts": start_ts,
+            "end_ts": end_ts,
+            "next_title": next_title,
+            "next_desc": next_desc,
+            "next_start_ts": next_start,
+            "next_end_ts": next_end,
+            "picon_url": picon_url,
+            "xtream_short_epg_fn": build_xtream_short_epg_fetcher(glob.active_playlist, stream_id),
+        }
+        next_ctx = None
+        if next_title:
+            next_ctx = {
+                "channel_name": ch_name,
+                "epg_title": next_title,
+                "epg_desc": next_desc,
+                "start_ts": next_start,
+                "end_ts": next_end,
+                "picon_url": picon_url,
+            }
+        open_live_extra_info(
+            self.session,
+            now_ctx,
+            next_context=next_ctx,
+            playlist=glob.active_playlist,
+            stream_url=stream_url,
+            category_name=getattr(self, "_pvr_category_name", ""),
+            is_iptv=True,
+        )
 
     def _openPVRTimerFromCurrent(self):
         cur = self["main_list"].getCurrent()

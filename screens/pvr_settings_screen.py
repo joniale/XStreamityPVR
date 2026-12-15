@@ -47,16 +47,17 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         <eLabel position="120,70" size="1680,6" backgroundColor="#1f6feb" zPosition="1" />
 
         <widget name="title" position="160,95" size="1600,60" font="Regular;42" foregroundColor="#f0f6fc" backgroundColor="#00161b22" transparent="1" zPosition="2" />
-        <widget name="hint" position="160,160" size="1600,45" font="Regular;26" foregroundColor="#8b949e" backgroundColor="#00161b22" transparent="1" zPosition="2" />
+        <widget name="hint" position="160,160" size="1600,45" font="Regular;25" foregroundColor="#8b949e" backgroundColor="#00161b22" transparent="1" zPosition="2" />
         <eLabel position="160,215" size="1600,2" backgroundColor="#30363d" zPosition="2" />
 
         <widget name="config" position="160,235" size="1600,640" font="Regular;30" itemHeight="52" foregroundColor="#e6edf3" backgroundColor="#00161b22" scrollbarMode="showOnDemand" zPosition="2" />
         <widget name="HelpWindow" position="0,0" size="1,1" transparent="1" zPosition="3" />
 
         <eLabel position="160,895" size="1600,2" backgroundColor="#30363d" zPosition="2" />
-        <widget name="key_red" position="160,920" size="380,55" font="Regular;30" foregroundColor="#ff7b72" backgroundColor="#00161b22" valign="center" transparent="1" zPosition="2" />
-        <widget name="key_yellow" position="640,920" size="580,55" font="Regular;28" foregroundColor="#d29922" backgroundColor="#00161b22" halign="center" valign="center" transparent="1" zPosition="2" />
-        <widget name="key_green" position="1360,920" size="400,55" font="Regular;30" foregroundColor="#3fb950" backgroundColor="#00161b22" halign="right" valign="center" transparent="1" zPosition="2" />
+        <widget name="key_red" position="160,920" size="300,55" font="Regular;28" foregroundColor="#ff7b72" backgroundColor="#00161b22" valign="center" transparent="1" zPosition="2" />
+        <widget name="key_green" position="480,920" size="320,55" font="Regular;28" foregroundColor="#3fb950" backgroundColor="#00161b22" valign="center" transparent="1" zPosition="2" />
+        <widget name="key_yellow" position="820,920" size="460,55" font="Regular;28" foregroundColor="#d29922" backgroundColor="#00161b22" halign="center" valign="center" transparent="1" zPosition="2" />
+        <widget name="key_blue" position="1300,920" size="460,55" font="Regular;28" foregroundColor="#58a6ff" backgroundColor="#00161b22" halign="right" valign="center" transparent="1" zPosition="2" />
     </screen>
     """
 
@@ -66,12 +67,13 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         self.pvr_cfg = load_pvr_settings()
 
         self["title"] = Label("PVR & Download Settings")
-        self["hint"] = Label("OK on folders: browse HDD/USB. YELLOW: reset ratings cache. GREEN: save.")
+        self["hint"] = Label("OK on folders: browse HDD/USB. YELLOW: reset ratings cache. BLUE: update Alt TV Guide now. GREEN: save.")
         self["HelpWindow"] = Pixmap()
         self["HelpWindow"].hide()
         self["key_red"] = Label("Cancel")
-        self["key_yellow"] = Label("Reset Ratings Cache...")
         self["key_green"] = Label("Save")
+        self["key_yellow"] = Label("Reset Ratings Cache...")
+        self["key_blue"] = Label("Update Alt TV Guide Now")
 
         self.list = []
         ConfigListScreen.__init__(self, self.list, session=self.session)
@@ -83,6 +85,7 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
                 "red": self.cancel,
                 "green": self.save,
                 "yellow": self.confirmClearCache,
+                "blue": self.updateAltGuideNow,
                 "ok": self.handleOk,
             },
             -2,
@@ -140,6 +143,45 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         self.fetchRtCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("ratings_fetch_rt", True))))
         self.fetchFaCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("ratings_fetch_fa", True))))
 
+        # Live Extra EPG Info & Alternative TV Guide Settings
+        self.enableOpenViXLiveInfoCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("enable_openvix_live_info", False))))
+        ovix_key_choices = [
+            ("yellow_infobar", "InfoBar YELLOW Button (Replaces EPGSearch)"),
+            ("yellow_long", "InfoBar Long-YELLOW Button (Replaces IMDb)"),
+            ("channel_providers", "Channel List YELLOW Button (Replaces Providers)"),
+            ("both_yellow", "Both InfoBar YELLOW & Channel List Providers"),
+            ("extensions_only", "Extensions Menu Only (No button override)"),
+        ]
+        cur_okey = str(self.pvr_cfg.get("openvix_live_info_key", "yellow_infobar"))
+        if cur_okey not in [c[0] for c in ovix_key_choices]:
+            cur_okey = "yellow_infobar"
+        self.openViXLiveKeyCfg = NoSave(ConfigSelection(default=cur_okey, choices=ovix_key_choices))
+
+        region_choices = [
+            ("auto", "Auto (Detect Spanish / German by channel)"),
+            ("es", "Spain (TDTChannels + EPGShare ES1)"),
+            ("de", "Germany (EPGShare DE1 / TVToday)"),
+            ("all", "All (Spain + Germany)"),
+            ("disabled", "Disabled (Use native EPG only)"),
+        ]
+        cur_reg = str(self.pvr_cfg.get("tv_guide_region", "auto"))
+        if cur_reg not in [c[0] for c in region_choices]:
+            cur_reg = "auto"
+        self.tvGuideRegionCfg = NoSave(ConfigSelection(default=cur_reg, choices=region_choices))
+
+        refresh_choices = [
+            ("7", "Weekly (Every 7 days - Recommended)"),
+            ("3", "Every 3 days"),
+            ("1", "Daily (Every 24 hours)"),
+            ("0", "Manual only (Never auto-refresh)"),
+        ]
+        cur_ref = str(int(self.pvr_cfg.get("alt_epg_refresh_days", 7) or 0))
+        if cur_ref not in [c[0] for c in refresh_choices]:
+            cur_ref = "7"
+        self.altEpgRefreshDaysCfg = NoSave(ConfigSelection(default=cur_ref, choices=refresh_choices))
+        self.altEpgAutoBgCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("alt_epg_auto_bg", True))))
+        self.liveInfoAutoScrollCfg = NoSave(ConfigSelectionNumber(0, 20, 2, default=int(self.pvr_cfg.get("live_info_autoscroll_sec", 6) or 0)))
+
         self.autostartCfg = NoSave(ConfigSelection(
             default=str(self.pvr_cfg.get("queue_autostart_mode", QUEUE_AUTOSTART_ASK)),
             choices=[
@@ -196,6 +238,12 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         ))
 
         self.list = [
+            getConfigListEntry("[Experimental] Enable Extra EPG Info in OpenViX TV:", self.enableOpenViXLiveInfoCfg),
+            getConfigListEntry("OpenViX Extra EPG Info Hotkey:", self.openViXLiveKeyCfg),
+            getConfigListEntry("Alternative TV Guide Region (Missing/Rich EPG):", self.tvGuideRegionCfg),
+            getConfigListEntry("Alternative TV Guide Refresh Frequency:", self.altEpgRefreshDaysCfg),
+            getConfigListEntry("Auto-Update Alternative TV Guide in Background:", self.altEpgAutoBgCfg),
+            getConfigListEntry("Live Extra Info Auto-Scroll Speed (sec, 0=Off):", self.liveInfoAutoScrollCfg),
             getConfigListEntry("Default VOD/Series Rating Source:", self.ratingSourceCfg),
             getConfigListEntry("Default VOD/Series Description Source:", self.descSourceCfg),
             getConfigListEntry("Ratings & Descriptions Language:", self.ratingsLangCfg),
@@ -247,6 +295,24 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
             except Exception as e:
                 self.session.open(MessageBox, "Cannot use folder:\n{}".format(e), MessageBox.TYPE_ERROR, timeout=5)
 
+    def updateAltGuideNow(self):
+        from ..core.tv_guide_providers import TVGuideRepository
+        repo = TVGuideRepository.get_instance()
+        status = repo.get_cache_status()
+        triggered = repo.schedule_background_refresh_if_due(force=True)
+        lines = ["Alternative TV Guide Cache Status (USB, 0 IPTV conn):\n"]
+        for k, st in status.items():
+            if st["exists"]:
+                lines.append("• {}: {} KB (age {:.1f}h)".format(k, st["size_kb"], st["age_hours"]))
+            else:
+                lines.append("• {}: Not downloaded yet".format(k))
+        if triggered:
+            lines.append("\nBackground staging update STARTED for: {}.".format(", ".join(triggered)))
+            lines.append("You can keep using the TV normally; files swap atomically when ready.")
+        else:
+            lines.append("\nAlternative TV Guide region is currently set to Disabled.")
+        self.session.open(MessageBox, "\n".join(lines), MessageBox.TYPE_INFO, timeout=7)
+
     def confirmClearCache(self):
         from ..core.ratings_manager import RatingsManager
         mgr = RatingsManager.get_instance()
@@ -274,6 +340,13 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
             self.session.open(MessageBox, "Ratings cache has been completely cleared.", MessageBox.TYPE_INFO, timeout=4)
 
     def save(self):
+        self.pvr_cfg["enable_openvix_live_info"] = bool(self.enableOpenViXLiveInfoCfg.value)
+        self.pvr_cfg["openvix_live_info_key"] = self.openViXLiveKeyCfg.value
+        self.pvr_cfg["tv_guide_region"] = self.tvGuideRegionCfg.value
+        self.pvr_cfg["alt_epg_refresh_days"] = int(self.altEpgRefreshDaysCfg.value)
+        self.pvr_cfg["alt_epg_auto_bg"] = bool(self.altEpgAutoBgCfg.value)
+        self.pvr_cfg["live_info_autoscroll_sec"] = int(self.liveInfoAutoScrollCfg.value)
+
         self.pvr_cfg["rating_source"] = self.ratingSourceCfg.value
         self.pvr_cfg["desc_source"] = self.descSourceCfg.value
         self.pvr_cfg["ratings_language"] = self.ratingsLangCfg.value
