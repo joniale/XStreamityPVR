@@ -1,439 +1,456 @@
 # -*- coding: utf-8 -*-
-import os
+import time
+from urllib.parse import unquote
 
-from Components.ActionMap import ActionMap
-from Components.ConfigList import ConfigListScreen
-from Components.Label import Label
-from Components.Pixmap import Pixmap
-from Components.config import (
-    ConfigDirectory,
-    ConfigSelection,
-    ConfigSelectionNumber,
-    ConfigYesNo,
-    NoSave,
-    getConfigListEntry,
-)
-from Screens.ChoiceBox import ChoiceBox
+from enigma import eEPGCache, eServiceReference, eTimer
 from Screens.MessageBox import MessageBox
-from Screens.Screen import Screen
+from ServiceReference import ServiceReference
+import Tools.Notifications as Notifications
 
-try:
-    from Screens.LocationBox import LocationBox
-except ImportError:
-    LocationBox = None
+from .connection_manager import ConnectionManager
+from .live_pvr_helpers import handle_live_record_menu, open_live_extra_info_from_sref, start_buffer_record_play
+from .live_pvr_session import LivePVRSessionManager
+from .pvr_config import SAFE_MODE_ALWAYS, get_setting
 
-from ..core.pvr_config import (
-    CACHE_STORAGE_FLASH,
-    CACHE_STORAGE_HDD,
-    CACHE_STORAGE_USB,
-    DESC_SOURCE_FA,
-    DESC_SOURCE_IMDB,
-    DESC_SOURCE_RT,
-    DESC_SOURCE_TMDB,
-    PVR_ROOT_DIR,
-    QUEUE_AUTOSTART_ASK,
-    QUEUE_AUTOSTART_AUTO,
-    QUEUE_AUTOSTART_MANUAL,
-    RATING_SOURCE_FA,
-    RATING_SOURCE_IMDB,
-    RATING_SOURCE_RT_AUDIENCE,
-    RATING_SOURCE_RT_CRITIC,
-    RATING_SOURCE_TMDB,
-    clear_picon_cache,
-    clear_tmp_and_maps,
-    get_picon_cache_stats,
-    load_pvr_settings,
-    save_pvr_settings,
-)
+_INSTALLED = False
+_DEFERRED_PATCH_TIMER = None
 
 
-class PVRSettingsScreen(ConfigListScreen, Screen):
-    skin = """
-    <screen name="XStreamityPVR_Settings" position="0,0" size="1920,1080" backgroundColor="#000d1117" flags="wfNoBorder">
-        <eLabel position="120,70" size="1680,940" backgroundColor="#00161b22" zPosition="0" />
-        <eLabel position="120,70" size="1680,6" backgroundColor="#1f6feb" zPosition="1" />
-
-        <widget name="title" position="160,95" size="1600,60" font="Regular;42" foregroundColor="#f0f6fc" backgroundColor="#00161b22" transparent="1" zPosition="2" />
-        <widget name="hint" position="160,160" size="1600,45" font="Regular;25" foregroundColor="#8b949e" backgroundColor="#00161b22" transparent="1" zPosition="2" />
-        <eLabel position="160,215" size="1600,2" backgroundColor="#30363d" zPosition="2" />
-
-        <widget name="config" position="160,235" size="1600,640" font="Regular;30" itemHeight="52" foregroundColor="#e6edf3" backgroundColor="#00161b22" scrollbarMode="showOnDemand" zPosition="2" />
-        <widget name="HelpWindow" position="0,0" size="1,1" transparent="1" zPosition="3" />
-
-        <eLabel position="160,895" size="1600,2" backgroundColor="#30363d" zPosition="2" />
-        <widget name="key_red" position="160,920" size="300,55" font="Regular;28" foregroundColor="#ff7b72" backgroundColor="#00161b22" valign="center" transparent="1" zPosition="2" />
-        <widget name="key_green" position="480,920" size="320,55" font="Regular;28" foregroundColor="#3fb950" backgroundColor="#00161b22" valign="center" transparent="1" zPosition="2" />
-        <widget name="key_yellow" position="820,920" size="460,55" font="Regular;28" foregroundColor="#d29922" backgroundColor="#00161b22" halign="center" valign="center" transparent="1" zPosition="2" />
-        <widget name="key_blue" position="1300,920" size="460,55" font="Regular;28" foregroundColor="#58a6ff" backgroundColor="#00161b22" halign="right" valign="center" transparent="1" zPosition="2" />
-    </screen>
+def extract_iptv_info_from_sref(sref):
     """
+    Detect if an Enigma2 eServiceReference is an IPTV bouquet stream
+    (excluding local PVR tailer 127.0.0.1:.../stream.ts and local HDD files).
+    """
+    if sref is None:
+        return None
+    try:
+        ref_str = sref.toString()
+    except Exception:
+        return None
+    if not ref_str:
+        return None
 
-    def __init__(self, session):
-        Screen.__init__(self, session)
-        self.session = session
-        self.pvr_cfg = load_pvr_settings()
+    lower = ref_str.lower()
+    if "127.0.0.1" in lower and "/stream.ts" in lower:
+        return None
+    if ":/" in ref_str and ("/media/" in ref_str or "/tmp/" in ref_str) and "http" not in lower:
+        return None
 
-        self["title"] = Label("PVR & Download Settings")
-        self["hint"] = Label("OK on folders: browse. YELLOW: Cache & DB Cleanup. BLUE: update Alt TV Guide. GREEN: save.")
-        self["HelpWindow"] = Pixmap()
-        self["HelpWindow"].hide()
-        self["key_red"] = Label("Cancel")
-        self["key_green"] = Label("Save")
-        self["key_yellow"] = Label("Cache & DB Cleanup...")
-        self["key_blue"] = Label("Update Alt TV Guide Now")
+    is_iptv = (
+        "http%3a" in lower
+        or "https%3a" in lower
+        or "http://" in lower
+        or "https://" in lower
+        or "rtsp%3a" in lower
+        or "rtmp%3a" in lower
+    )
+    if not is_iptv:
+        return None
 
-        self.list = []
-        ConfigListScreen.__init__(self, self.list, session=self.session)
+    parts = ref_str.split(":")
+    url_raw = ""
+    name_tail = ""
+    if len(parts) >= 11:
+        for idx in range(10, len(parts)):
+            seg_low = parts[idx].lower()
+            if seg_low.startswith(("http%3a", "https%3a", "http", "https", "rtsp", "rtmp")):
+                url_raw = parts[idx]
+                if idx + 1 < len(parts):
+                    name_tail = ":".join(parts[idx + 1:])
+                break
+        if not url_raw:
+            url_raw = parts[10]
 
-        self["actions"] = ActionMap(
-            ["OkCancelActions", "ColorActions"],
-            {
-                "cancel": self.cancel,
-                "red": self.cancel,
-                "green": self.save,
-                "yellow": self.openCacheCleanupMenu,
-                "blue": self.updateAltGuideNow,
-                "ok": self.handleOk,
-            },
-            -2,
-        )
+    url = unquote(url_raw).strip()
+    if not url.lower().startswith(("http://", "https://", "rtsp://", "rtmp://")):
+        return None
 
-        self._initConfig()
-        self.onLayoutFinish.append(self._onReady)
+    try:
+        ch_name = ServiceReference(sref).getServiceName() or name_tail or "OpenViX IPTV"
+    except Exception:
+        ch_name = name_tail or "OpenViX IPTV"
 
-    def _onReady(self):
-        self.setTitle("PVR & Download Settings")
+    return {
+        "url": url,
+        "channel_name": str(ch_name).strip(),
+        "service_ref_str": ref_str,
+    }
 
-    def _initConfig(self):
-        rec_dir = str(self.pvr_cfg.get("record_dir", PVR_ROOT_DIR) or PVR_ROOT_DIR)
-        dl_dir = str(self.pvr_cfg.get("download_dir", PVR_ROOT_DIR) or PVR_ROOT_DIR)
-        browser_dir = str(self.pvr_cfg.get("recordings_browser_dir", PVR_ROOT_DIR) or PVR_ROOT_DIR)
 
-        self.recordDirCfg = NoSave(ConfigDirectory(default=rec_dir))
-        self.downloadDirCfg = NoSave(ConfigDirectory(default=dl_dir))
-        self.browserDirCfg = NoSave(ConfigDirectory(default=browser_dir))
+def _lookup_epg_event(sref):
+    title = ""
+    desc = ""
+    try:
+        epg = eEPGCache.getInstance()
+        evt = epg.lookupEventTime(sref, -1, 0)
+        if evt is not None:
+            title = str(evt.getEventName() or "").strip()
+            desc = str(evt.getShortDescription() or evt.getExtendedDescription() or "").strip()
+    except Exception:
+        pass
+    return title, desc
 
-        cache_choices = [
-            (CACHE_STORAGE_USB, "USB (/media/usb/xstreamitypvr) [Recommended, HDD stays asleep]"),
-            (CACHE_STORAGE_HDD, "HDD (/media/hdd/xstreamitypvr) [If no USB drive]"),
-            (CACHE_STORAGE_FLASH, "Flash (/etc/enigma2/xstreamitypvr) [Fallback]"),
-        ]
-        cur_cstorage = str(self.pvr_cfg.get("cache_storage_mode", CACHE_STORAGE_USB))
-        if cur_cstorage not in [c[0] for c in cache_choices]:
-            cur_cstorage = CACHE_STORAGE_USB
-        self.cacheStorageCfg = NoSave(ConfigSelection(default=cur_cstorage, choices=cache_choices))
-        self.bgPrecacheCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("live_info_bg_precache", True))))
 
-        rating_choices = [
-            (RATING_SOURCE_TMDB, "TMDB (0-10)"),
-            (RATING_SOURCE_IMDB, "IMDb (0-10)"),
-            (RATING_SOURCE_RT_CRITIC, "Rotten Tomatoes Critics (%)"),
-            (RATING_SOURCE_RT_AUDIENCE, "Rotten Tomatoes Audience (%)"),
-            (RATING_SOURCE_FA, "FilmAffinity (0-10)"),
-        ]
-        cur_rat = str(self.pvr_cfg.get("rating_source", RATING_SOURCE_TMDB))
-        if cur_rat not in [c[0] for c in rating_choices]:
-            cur_rat = RATING_SOURCE_TMDB
-        self.ratingSourceCfg = NoSave(ConfigSelection(default=cur_rat, choices=rating_choices))
+def _build_virtual_bouquet_playlist(url):
+    return {
+        "playlist_info": {"host": url, "username": "openvix", "name": "OpenViX Bouquet"},
+        "user_info": {"max_connections": "1"},
+        "pvr_forced_mode": SAFE_MODE_ALWAYS,
+    }
 
-        desc_choices = [
-            (DESC_SOURCE_TMDB, "TMDB"),
-            (DESC_SOURCE_IMDB, "IMDb (Cinemeta)"),
-            (DESC_SOURCE_RT, "Rotten Tomatoes"),
-            (DESC_SOURCE_FA, "FilmAffinity"),
-        ]
-        cur_desc = str(self.pvr_cfg.get("desc_source", DESC_SOURCE_TMDB))
-        if cur_desc not in [c[0] for c in desc_choices]:
-            cur_desc = DESC_SOURCE_TMDB
-        self.descSourceCfg = NoSave(ConfigSelection(default=cur_desc, choices=desc_choices))
 
-        rlang_choices = [
-            ("auto", "Auto (Follow TMDB Language)"),
-            ("es", "Spanish (FilmAffinity ES + TMDB ES)"),
-            ("en", "English (FilmAffinity EN + TMDB EN)"),
-        ]
-        cur_rlang = str(self.pvr_cfg.get("ratings_language", "auto"))
-        if cur_rlang not in [c[0] for c in rlang_choices]:
-            cur_rlang = "auto"
-        self.ratingsLangCfg = NoSave(ConfigSelection(default=cur_rlang, choices=rlang_choices))
+def _is_in_standby():
+    try:
+        from Screens import Standby
+        return Standby.inStandby is not None
+    except Exception:
+        return False
 
-        self.fetchImdbCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("ratings_fetch_imdb", True))))
-        self.fetchRtCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("ratings_fetch_rt", True))))
-        self.fetchFaCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("ratings_fetch_fa", True))))
 
-        self.enableOpenViXLiveInfoCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("enable_openvix_live_info", False))))
-        ovix_key_choices = [
-            ("yellow_infobar", "InfoBar YELLOW Button (Replaces EPGSearch)"),
-            ("yellow_long", "InfoBar Long-YELLOW Button (Replaces IMDb)"),
-            ("channel_providers", "Channel List YELLOW Button (Replaces Providers)"),
-            ("both_yellow", "Both InfoBar YELLOW & Channel List Providers"),
-            ("extensions_only", "Extensions Menu Only (No button override)"),
-        ]
-        cur_okey = str(self.pvr_cfg.get("openvix_live_info_key", "yellow_infobar"))
-        if cur_okey not in [c[0] for c in ovix_key_choices]:
-            cur_okey = "yellow_infobar"
-        self.openViXLiveKeyCfg = NoSave(ConfigSelection(default=cur_okey, choices=ovix_key_choices))
+def _rebind_actionmap_key(target_screen, map_keys, action_name, wrapper_fn):
+    if target_screen is None:
+        return
+    for key in map_keys:
+        try:
+            am = target_screen.get(key) if hasattr(target_screen, "get") else (target_screen[key] if key in target_screen else None)
+            if am is not None and hasattr(am, "actions") and action_name in am.actions:
+                val = am.actions[action_name]
+                bound = lambda *a, _ts=target_screen, **kw: wrapper_fn(_ts, *a, **kw)
+                if isinstance(val, tuple):
+                    am.actions[action_name] = (bound, val[1])
+                else:
+                    am.actions[action_name] = bound
+                print("[XStreamityPVR][OpenViXHook] Rebound {}[{}][{}].".format(
+                    target_screen.__class__.__name__, key, action_name
+                ))
+        except Exception as e:
+            print("[XStreamityPVR][OpenViXHook] Rebind note ({}/{}): {}".format(key, action_name, e))
 
-        region_choices = [
-            ("auto", "Auto (Detect Spanish / German by channel)"),
-            ("es", "Spain (TDTChannels + EPGShare ES1)"),
-            ("de", "Germany (EPGShare DE1 / TVToday)"),
-            ("all", "All (Spain + Germany)"),
-            ("disabled", "Disabled (Use native EPG only)"),
-        ]
-        cur_reg = str(self.pvr_cfg.get("tv_guide_region", "auto"))
-        if cur_reg not in [c[0] for c in region_choices]:
-            cur_reg = "auto"
-        self.tvGuideRegionCfg = NoSave(ConfigSelection(default=cur_reg, choices=region_choices))
 
-        refresh_choices = [
-            ("7", "Weekly (Every 7 days - Recommended)"),
-            ("3", "Every 3 days"),
-            ("1", "Daily (Every 24 hours)"),
-            ("0", "Manual only (Never auto-refresh)"),
-        ]
-        cur_ref = str(int(self.pvr_cfg.get("alt_epg_refresh_days", 7) or 0))
-        if cur_ref not in [c[0] for c in refresh_choices]:
-            cur_ref = "7"
-        self.altEpgRefreshDaysCfg = NoSave(ConfigSelection(default=cur_ref, choices=refresh_choices))
-        self.altEpgAutoBgCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("alt_epg_auto_bg", True))))
-        self.liveInfoAutoScrollCfg = NoSave(ConfigSelectionNumber(0, 20, 2, default=int(self.pvr_cfg.get("live_info_autoscroll_sec", 6) or 0)))
+def _patch_live_instances(rec_wrapper, epgsearch_wrapper, imdb_wrapper, providers_wrapper):
+    try:
+        from Screens.InfoBar import InfoBar
+        ib = getattr(InfoBar, "instance", None)
+        if ib is not None:
+            _rebind_actionmap_key(ib, ("InstantRecordActions", "instantRecordActions"), "instantRecord", rec_wrapper)
+            _rebind_actionmap_key(ib, ("InstantExtensionsActions", "InfobarExtensions"), "openEPGSearch", epgsearch_wrapper)
+            _rebind_actionmap_key(ib, ("InstantExtensionsActions", "InfobarExtensions"), "openIMDB", imdb_wrapper)
 
-        self.autostartCfg = NoSave(ConfigSelection(
-            default=str(self.pvr_cfg.get("queue_autostart_mode", QUEUE_AUTOSTART_ASK)),
-            choices=[
-                (QUEUE_AUTOSTART_ASK, "Ask every time (do not auto-start unless confirmed)"),
-                (QUEUE_AUTOSTART_AUTO, "Auto-start queue immediately when added"),
-                (QUEUE_AUTOSTART_MANUAL, "Add paused (start manually in Download Queue)"),
-            ],
-        ))
-        self.autoRemoveDoneCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("auto_remove_completed_queue", False))))
-        self.interceptOpenViXCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("intercept_openvix_iptv_rec", False))))
+            csel = getattr(ib, "servicelist", None)
+            if csel is not None:
+                _rebind_actionmap_key(csel, ("ChannelSelectBaseActions",), "showProviders", providers_wrapper)
+    except Exception as e:
+        print("[XStreamityPVR][OpenViXHook] Patch InfoBar note:", e)
 
-        meta_choices = [
-            ("epg_first", "Program - Channel (Best for OpenViX MovieList)"),
-            ("full_dated", "Date - [Category] Channel - Program"),
-        ]
-        cur_meta = str(self.pvr_cfg.get("meta_title_style", "epg_first"))
-        if cur_meta not in [c[0] for c in meta_choices]:
-            cur_meta = "epg_first"
-        self.metaStyleCfg = NoSave(ConfigSelection(default=cur_meta, choices=meta_choices))
+    try:
+        from Screens.ChannelSelection import ChannelSelection
+        csel_inst = getattr(ChannelSelection, "instance", None)
+        if csel_inst is not None:
+            _rebind_actionmap_key(csel_inst, ("ChannelSelectBaseActions",), "showProviders", providers_wrapper)
+    except Exception as e:
+        print("[XStreamityPVR][OpenViXHook] Patch ChannelSelection note:", e)
 
-        comp_choices = [
-            ("copy", "None - Original .ts Copy (0% CPU, 100% Quality, Recommended)"),
-            ("strip_tracks", "[Experimental] Strip Extra Audio/Teletext PIDs (0% Loss, -5..15%)"),
-            ("x264_720p25", "[Experimental CPU] Re-encode 720p25 H.264 (High CPU load)"),
-            ("x264_480p25", "[Experimental CPU] Re-encode 480p25 H.264 (Small Size, Lower Quality)"),
-        ]
-        cur_comp = str(self.pvr_cfg.get("live_record_compression", "copy"))
-        if cur_comp not in [c[0] for c in comp_choices]:
-            cur_comp = "copy"
-        self.liveCompCfg = NoSave(ConfigSelection(default=cur_comp, choices=comp_choices))
 
-        delay_choices = [("0.5", "0.5 s"), ("1.0", "1.0 s"), ("1.5", "1.5 s (Recommended)"), ("2.0", "2.0 s"), ("3.0", "3.0 s")]
-        cur_delay = str(self.pvr_cfg.get("release_delay_sec", 1.5))
-        if cur_delay not in [c[0] for c in delay_choices]:
-            cur_delay = "1.5"
-        self.releaseDelayCfg = NoSave(ConfigSelection(default=cur_delay, choices=delay_choices))
+def install_openvix_hooks(session):
+    global _INSTALLED, _DEFERRED_PATCH_TIMER
+    if _INSTALLED:
+        return
 
-        self.bufferSecCfg = NoSave(ConfigSelectionNumber(12, 60, 2, default=max(12, int(self.pvr_cfg.get("buffer_countdown_sec", 12)))))
-        self.maxRecMinCfg = NoSave(ConfigSelectionNumber(30, 720, 30, default=int(self.pvr_cfg.get("max_record_minutes", 180))))
+    try:
+        from Screens.InfoBarGenerics import InfoBarExtensions, InfoBarInstantRecord
+        from Screens.ChannelSelection import ChannelSelectionBase
+        import RecordTimer as RTModule
 
-        free_choices = [("1.0", "1.0 GB"), ("2.0", "2.0 GB (Recommended)"), ("5.0", "5.0 GB"), ("10.0", "10.0 GB")]
-        cur_free = str(float(self.pvr_cfg.get("min_free_gb", 2.0)))
-        if cur_free not in [c[0] for c in free_choices]:
-            cur_free = "2.0"
-        self.minFreeGbCfg = NoSave(ConfigSelection(default=cur_free, choices=free_choices))
+        orig_instant_record = InfoBarInstantRecord.instantRecord
+        orig_do_activate = RTModule.RecordTimer.doActivate
+        orig_entry_activate = RTModule.RecordTimerEntry.activate
+        orig_show_epg_search = InfoBarExtensions.showEPGSearch
+        orig_show_imdb = InfoBarExtensions.showIMDB
+        orig_show_providers = ChannelSelectionBase.showProviders
 
-        self.precheckSecCfg = NoSave(ConfigSelectionNumber(30, 180, 15, default=int(self.pvr_cfg.get("conflict_precheck_sec", 60))))
-        self.conflictDefaultCfg = NoSave(ConfigSelection(
-            default=str(self.pvr_cfg.get("conflict_default_action", "prioritize_timer")),
-            choices=[
-                ("prioritize_timer", "Prioritize scheduled timer (stop live / pause queue)"),
-                ("prioritize_current", "Prioritize current watching/download (skip timer)"),
-            ],
-        ))
+        def _hooked_instant_record(self, serviceRef=None):
+            if not get_setting("intercept_openvix_iptv_rec", False):
+                return orig_instant_record(self, serviceRef)
 
-        self.list = [
-            getConfigListEntry("Cache, EPG & Picons Storage (avoid waking HDD):", self.cacheStorageCfg),
-            getConfigListEntry("Background Pre-Cache Extra EPG on Channel Visit:", self.bgPrecacheCfg),
-            getConfigListEntry("[Experimental] Enable Extra EPG Info in OpenViX TV:", self.enableOpenViXLiveInfoCfg),
-            getConfigListEntry("OpenViX Extra EPG Info Hotkey:", self.openViXLiveKeyCfg),
-            getConfigListEntry("Alternative TV Guide Region (Missing/Rich EPG):", self.tvGuideRegionCfg),
-            getConfigListEntry("Alternative TV Guide Refresh Frequency:", self.altEpgRefreshDaysCfg),
-            getConfigListEntry("Auto-Update Alternative TV Guide in Background:", self.altEpgAutoBgCfg),
-            getConfigListEntry("Live Extra Info Auto-Scroll Speed (sec, 0=Off):", self.liveInfoAutoScrollCfg),
-            getConfigListEntry("Default VOD/Series Rating Source:", self.ratingSourceCfg),
-            getConfigListEntry("Default VOD/Series Description Source:", self.descSourceCfg),
-            getConfigListEntry("Ratings & Descriptions Language:", self.ratingsLangCfg),
-            getConfigListEntry("Fetch IMDb Scores in Multi-Source Batch:", self.fetchImdbCfg),
-            getConfigListEntry("Fetch Rotten Tomatoes (Critics & Audience):", self.fetchRtCfg),
-            getConfigListEntry("Fetch FilmAffinity Scores & Synopsis:", self.fetchFaCfg),
-            getConfigListEntry("Live Recordings Folder (.ts):", self.recordDirCfg),
-            getConfigListEntry("VOD / Series / Catch-Up Root Folder:", self.downloadDirCfg),
-            getConfigListEntry("Recordings Browser Start Folder:", self.browserDirCfg),
-            getConfigListEntry("MovieList Meta Title Format:", self.metaStyleCfg),
-            getConfigListEntry("When Adding Items to Download Queue:", self.autostartCfg),
-            getConfigListEntry("Auto-remove Completed Items from Queue:", self.autoRemoveDoneCfg),
-            getConfigListEntry("[Experimental] Intercept OpenViX Bouquet IPTV REC/Timers:", self.interceptOpenViXCfg),
-            getConfigListEntry("Live Recording Compression [Experimental]:", self.liveCompCfg),
-            getConfigListEntry("Socket Release Courtesy Delay:", self.releaseDelayCfg),
-            getConfigListEntry("Live Buffer Countdown (min 12s):", self.bufferSecCfg),
-            getConfigListEntry("Max Live Recording Limit (minutes):", self.maxRecMinCfg),
-            getConfigListEntry("Minimum Free HDD Space Guard:", self.minFreeGbCfg),
-            getConfigListEntry("Timer Conflict Pre-Check Lead (sec):", self.precheckSecCfg),
-            getConfigListEntry("Default Action on Timer Conflict:", self.conflictDefaultCfg),
-        ]
-        self["config"].setList(self.list)
+            try:
+                target_ref = serviceRef
+                if target_ref is None and hasattr(self, "session") and self.session is not None:
+                    target_ref = self.session.nav.getCurrentlyPlayingServiceReference()
+                iptv_info = extract_iptv_info_from_sref(target_ref)
+            except Exception as e:
+                print("[XStreamityPVR][OpenViXHook] instantRecord inspect error:", e)
+                iptv_info = None
 
-    def handleOk(self):
-        curr = self["config"].getCurrent()
-        if not curr:
-            return
-        cfg_item = curr[1]
-        if isinstance(cfg_item, ConfigDirectory) and LocationBox is not None:
-            init_dir = cfg_item.value
-            if not init_dir.endswith("/"):
-                init_dir += "/"
-            if not os.path.isdir(init_dir):
-                init_dir = "/media/hdd/movie/" if os.path.isdir("/media/hdd/movie/") else "/media/"
-            self.session.openWithCallback(
-                lambda path: self._onFolderChosen(cfg_item, path),
-                LocationBox,
-                text="Select destination directory",
-                currDir=init_dir,
+            if iptv_info is None:
+                return orig_instant_record(self, serviceRef)
+
+            epg_title, epg_desc = _lookup_epg_event(target_ref)
+            pl = _build_virtual_bouquet_playlist(iptv_info["url"])
+            sess = getattr(self, "session", None) or session
+
+            def _show_menu():
+                handle_live_record_menu(
+                    sess,
+                    pl,
+                    iptv_info["url"],
+                    iptv_info["channel_name"],
+                    epg_title=epg_title,
+                    epg_desc=epg_desc,
+                    category_name="OpenViX Bouquet",
+                )
+
+            pvr_mgr = LivePVRSessionManager.get_instance()
+            if pvr_mgr.is_recording():
+                _show_menu()
+                return
+
+            msg = (
+                "[XStreamityPVR Experimental Interceptor]\n"
+                "(Disable anytime in XStreamityPVR -> PVR Settings)\n\n"
+                "IPTV Bouquet detected: {}\n"
+                "To protect your single IPTV connection, OpenViX native recording is replaced by "
+                "XStreamityPVR (12s buffer -> local PVR playback).\n\n"
+                "Continue with XStreamityPVR recording menu?"
+            ).format(iptv_info["channel_name"])
+
+            sess.openWithCallback(
+                lambda ans: _show_menu() if ans else None,
+                MessageBox,
+                msg,
+                MessageBox.TYPE_YESNO,
+                default=True,
             )
 
-    def _onFolderChosen(self, cfg_item, path):
-        if path:
-            clean = path.rstrip("/") or "/"
+        def _hooked_show_epg_search(self, *args, **kwargs):
+            if get_setting("enable_openvix_live_info", False) and get_setting("openvix_live_info_key", "yellow_infobar") in ("yellow_infobar", "both_yellow"):
+                sess = getattr(self, "session", None) or session
+                try:
+                    sref = sess.nav.getCurrentlyPlayingServiceReference()
+                    if sref is not None:
+                        open_live_extra_info_from_sref(sess, sref)
+                        return
+                except Exception as e:
+                    print("[XStreamityPVR][OpenViXHook] InfoBar Yellow Extra Info error:", e)
+            return orig_show_epg_search(self, *args, **kwargs)
+
+        def _hooked_show_imdb(self, *args, **kwargs):
+            if get_setting("enable_openvix_live_info", False) and get_setting("openvix_live_info_key", "yellow_infobar") == "yellow_long":
+                sess = getattr(self, "session", None) or session
+                try:
+                    sref = sess.nav.getCurrentlyPlayingServiceReference()
+                    if sref is not None:
+                        open_live_extra_info_from_sref(sess, sref)
+                        return
+                except Exception as e:
+                    print("[XStreamityPVR][OpenViXHook] InfoBar Long-Yellow Extra Info error:", e)
+            return orig_show_imdb(self, *args, **kwargs)
+
+        def _hooked_show_providers(self, *args, **kwargs):
+            if get_setting("enable_openvix_live_info", False) and get_setting("openvix_live_info_key", "yellow_infobar") in ("channel_providers", "both_yellow"):
+                sess = getattr(self, "session", None) or session
+                try:
+                    sref = None
+                    if hasattr(self, "getCurrentSelection"):
+                        sref = self.getCurrentSelection()
+                    if sref is None and hasattr(self, "servicelist") and hasattr(self.servicelist, "getCurrent"):
+                        sref = self.servicelist.getCurrent()
+                    if sref is None:
+                        sref = sess.nav.getCurrentlyPlayingServiceReference()
+
+                    if sref is not None:
+                        flags = getattr(sref, "flags", 0)
+                        # Ignore directories (flagDirectory / 7) and bouquet section markers (64 = isMarker)
+                        if not (flags & (eServiceReference.flagDirectory | 7 | 64)):
+                            open_live_extra_info_from_sref(sess, sref)
+                            return
+                except Exception as e:
+                    print("[XStreamityPVR][OpenViXHook] ChannelSelection Extra Info error:", e)
+            return orig_show_providers(self, *args, **kwargs)
+
+        def _handle_iptv_timer_entry(rt_self, w, dosave=True):
             try:
-                os.makedirs(clean, exist_ok=True)
-                cfg_item.setValue(clean)
-                self["config"].invalidateCurrent()
-            except Exception as e:
-                self.session.open(MessageBox, "Cannot use folder:\n{}".format(e), MessageBox.TYPE_ERROR, timeout=5)
+                sref = getattr(w, "service_ref", None)
+                sref_obj = getattr(sref, "ref", sref)
+                iptv_info = extract_iptv_info_from_sref(sref_obj)
+            except Exception:
+                iptv_info = None
 
-    def updateAltGuideNow(self):
-        from ..core.tv_guide_providers import TVGuideRepository
-        repo = TVGuideRepository.get_instance()
-        status = repo.get_cache_status()
-        triggered = repo.schedule_background_refresh_if_due(force=True)
-        lines = ["Alternative TV Guide Cache Status (0 IPTV conn):\n"]
-        for k, st in status.items():
-            if st["exists"]:
-                lines.append("• {}: {} KB (age {:.1f}h)".format(k, st["size_kb"], st["age_hours"]))
-            else:
-                lines.append("• {}: Not downloaded yet".format(k))
-        if triggered:
-            lines.append("\nBackground staging update STARTED for: {}.".format(", ".join(triggered)))
-            lines.append("You can keep using the TV normally; files swap atomically when ready.")
-        else:
-            lines.append("\nAlternative TV Guide region is currently set to Disabled.")
-        self.session.open(MessageBox, "\n".join(lines), MessageBox.TYPE_INFO, timeout=7)
+            if iptv_info is None or getattr(w, "justplay", False):
+                return None
 
-    def openCacheCleanupMenu(self):
-        from ..core.live_epg_enricher import LiveEPGEnricher
-        from ..core.ratings_manager import RatingsManager
-        from ..core.tv_guide_providers import TVGuideRepository
+            now = time.time()
+            StateWaiting = getattr(RTModule.RecordTimerEntry, "StateWaiting", 0)
+            StatePrepared = getattr(RTModule.RecordTimerEntry, "StatePrepared", 1)
+            StateRunning = getattr(RTModule.RecordTimerEntry, "StateRunning", 2)
+            StateEnded = getattr(RTModule.RecordTimerEntry, "StateEnded", 3)
 
-        live_st = LiveEPGEnricher.get_instance().get_cache_stats()
-        rat_st = RatingsManager.get_instance().get_cache_stats()
-        pic_st = get_picon_cache_stats()
-        tvg_st = TVGuideRepository.get_instance().get_total_cache_stats()
+            if getattr(w, "_xspvr_running", False):
+                if now >= float(getattr(w, "end", 0)) or w.state == StateEnded:
+                    w._xspvr_running = False
+                    LivePVRSessionManager.get_instance().stop_recording("OPENVIX_TIMER_END")
+                    w.state = StateEnded
+                    try:
+                        if getattr(w, "repeated", 0):
+                            w.processRepeated()
+                        if rt_self and w in rt_self.timer_list:
+                            rt_self.timer_list.remove(w)
+                        if rt_self:
+                            rt_self.processed_timers.append(w)
+                            rt_self.stateChanged(w)
+                            if dosave:
+                                rt_self.saveTimer()
+                    except Exception as e:
+                        print("[XStreamityPVR][OpenViXHook] finish timer cleanup error:", e)
+                    return True
+                w.next_activation = int(getattr(w, "end", now + 60))
+                return False
 
-        choices = [
-            ("Clear Live Extra EPG Cache ({} shows, {})".format(live_st["count"], live_st["size_fmt"]), "live"),
-            ("Clear VOD/Series Ratings & Genres ({} titles, {})".format(rat_st["records_count"], rat_st["size_fmt"]), "ratings"),
-            ("Clear Channel Picons Cache ({} files, {})".format(pic_st["count"], pic_st["size_fmt"]), "picons"),
-            ("Clear Alternative TV Guide Cache ({} files, {})".format(tvg_st["count"], tvg_st["size_fmt"]), "tvguide"),
-            ("PURGE ALL Caches & Databases (Complete Reset)", "all"),
-            ("Cancel", "cancel"),
-        ]
-        self.session.openWithCallback(
-            self._onCleanupChoice,
-            ChoiceBox,
-            title="Cache & Database Cleanup (Path: {})".format(os.path.dirname(live_st["path"])),
-            list=choices,
-        )
+            if w.state in (StateWaiting, StatePrepared) and not getattr(w, "_xspvr_prompted", False):
+                w._xspvr_prompted = True
+                pl = _build_virtual_bouquet_playlist(iptv_info["url"])
+                ch_name = iptv_info["channel_name"]
+                evt_title = str(getattr(w, "name", "") or "").strip()
+                evt_desc = str(getattr(w, "description", "") or "").strip()
+                pvr_mgr = LivePVRSessionManager.get_instance()
+                cm = ConnectionManager.get_instance()
 
-    def _onCleanupChoice(self, ans):
-        if not ans or ans[1] == "cancel":
-            return
-        act = ans[1]
-        labels = {
-            "live": "Live Extra EPG Info cache (all cached shows, descriptions & poster links)",
-            "ratings": "VOD & Series Ratings/Genres database",
-            "picons": "Downloaded channel picon cache",
-            "tvguide": "Alternative TV Guide XMLTV/JSON cache",
-            "all": "ALL caches and databases (Extra EPG, Ratings/Genres, Channel Picons, TV Guide & temp files)",
-        }
-        msg = "Are you sure you want to permanently clear:\n\n{}?".format(labels.get(act, act))
-        self.session.openWithCallback(
-            lambda yes: self._executeCleanup(act) if yes else None,
-            MessageBox,
-            msg,
-            MessageBox.TYPE_YESNO,
-            default=False,
-        )
+                def _cancel_ovix_timer(reason_txt):
+                    w.state = StateEnded
+                    try:
+                        w.log(0, "[XStreamityPVR] " + reason_txt)
+                        if rt_self and w in rt_self.timer_list:
+                            rt_self.timer_list.remove(w)
+                        if rt_self:
+                            rt_self.processed_timers.append(w)
+                            rt_self.stateChanged(w)
+                            if dosave:
+                                rt_self.saveTimer()
+                    except Exception:
+                        pass
 
-    def _executeCleanup(self, act):
-        from ..core.live_epg_enricher import LiveEPGEnricher
-        from ..core.ratings_manager import RatingsManager
-        from ..core.tv_guide_providers import TVGuideRepository
+                def _start_ovix_bg():
+                    cm.force_release_all(stop_external=True, apply_cooldown=True)
+                    ok = pvr_mgr.start_live_recording(
+                        session=session,
+                        playlist=pl,
+                        stream_url=iptv_info["url"],
+                        channel_name=ch_name,
+                        epg_title=evt_title,
+                        epg_description=evt_desc,
+                        category_name="OpenViX Timer",
+                        is_timer=True,
+                    )
+                    if ok:
+                        w._xspvr_running = True
+                        w.state = StateRunning
+                        w.next_activation = int(getattr(w, "end", now + 60))
+                        try:
+                            if rt_self:
+                                rt_self.stateChanged(w)
+                                if dosave:
+                                    rt_self.saveTimer()
+                        except Exception:
+                            pass
+                    else:
+                        _cancel_ovix_timer("Failed to start StreamRecorder")
 
-        if act in ("live", "all"):
-            LiveEPGEnricher.get_instance().clear_cache()
-        if act in ("ratings", "all"):
-            RatingsManager.get_instance().clear_cache()
-        if act in ("picons", "all"):
-            clear_picon_cache()
-        if act in ("tvguide", "all"):
-            TVGuideRepository.get_instance().clear_cache()
-        if act == "all":
-            clear_tmp_and_maps()
+                def _start_ovix_watch_12s():
+                    w._xspvr_running = True
+                    w.state = StateRunning
+                    w.next_activation = int(getattr(w, "end", now + 60))
+                    try:
+                        if rt_self:
+                            rt_self.stateChanged(w)
+                            if dosave:
+                                rt_self.saveTimer()
+                    except Exception:
+                        pass
+                    start_buffer_record_play(
+                        session,
+                        pl,
+                        iptv_info["url"],
+                        ch_name,
+                        epg_title=evt_title,
+                        epg_desc=evt_desc,
+                        category_name="OpenViX Timer",
+                        watch_after_buffer=True,
+                    )
 
-        self.session.open(
-            MessageBox,
-            "Selected database/cache has been cleanly purged and reset.",
-            MessageBox.TYPE_INFO,
-            timeout=4,
-        )
+                ext_playing = cm.check_external_iptv_service()
+                if _is_in_standby() or (not ext_playing and not pvr_mgr.is_recording()):
+                    _start_ovix_bg()
+                    return True
 
-    def save(self):
-        self.pvr_cfg["cache_storage_mode"] = self.cacheStorageCfg.value
-        self.pvr_cfg["live_info_bg_precache"] = bool(self.bgPrecacheCfg.value)
-        self.pvr_cfg["enable_openvix_live_info"] = bool(self.enableOpenViXLiveInfoCfg.value)
-        self.pvr_cfg["openvix_live_info_key"] = self.openViXLiveKeyCfg.value
-        self.pvr_cfg["tv_guide_region"] = self.tvGuideRegionCfg.value
-        self.pvr_cfg["alt_epg_refresh_days"] = int(self.altEpgRefreshDaysCfg.value)
-        self.pvr_cfg["alt_epg_auto_bg"] = bool(self.altEpgAutoBgCfg.value)
-        self.pvr_cfg["live_info_autoscroll_sec"] = int(self.liveInfoAutoScrollCfg.value)
+                timeout_sec = int(get_setting("conflict_dialog_sec", 30) or 30)
+                default_timer = get_setting("conflict_default_action", "prioritize_timer") == "prioritize_timer"
+                msg = (
+                    "[XStreamityPVR OpenViX Timer Interceptor]\n"
+                    "(Disable in XStreamityPVR -> PVR Settings)\n\n"
+                    "Scheduled IPTV Timer: {} - {}\n\n"
+                    "To record with 1 connection, TV must switch to this recording "
+                    "(12s buffer -> local PVR playback).\n"
+                    "Switch channel and start recording now? (No = Cancel this timer)"
+                ).format(ch_name, evt_title)
 
-        self.pvr_cfg["rating_source"] = self.ratingSourceCfg.value
-        self.pvr_cfg["desc_source"] = self.descSourceCfg.value
-        self.pvr_cfg["ratings_language"] = self.ratingsLangCfg.value
-        self.pvr_cfg["ratings_fetch_imdb"] = bool(self.fetchImdbCfg.value)
-        self.pvr_cfg["ratings_fetch_rt"] = bool(self.fetchRtCfg.value)
-        self.pvr_cfg["ratings_fetch_fa"] = bool(self.fetchFaCfg.value)
+                def _on_user_choice(ans=None):
+                    if ans is True:
+                        _start_ovix_watch_12s()
+                    else:
+                        _cancel_ovix_timer("Cancelled by user")
 
-        self.pvr_cfg["record_dir"] = self.recordDirCfg.value.rstrip("/") or PVR_ROOT_DIR
-        self.pvr_cfg["download_dir"] = self.downloadDirCfg.value.rstrip("/") or PVR_ROOT_DIR
-        self.pvr_cfg["recordings_browser_dir"] = self.browserDirCfg.value.rstrip("/") or PVR_ROOT_DIR
-        self.pvr_cfg["meta_title_style"] = self.metaStyleCfg.value
-        self.pvr_cfg["queue_autostart_mode"] = self.autostartCfg.value
-        self.pvr_cfg["auto_remove_completed_queue"] = bool(self.autoRemoveDoneCfg.value)
-        self.pvr_cfg["intercept_openvix_iptv_rec"] = bool(self.interceptOpenViXCfg.value)
-        self.pvr_cfg["live_record_compression"] = self.liveCompCfg.value
-        self.pvr_cfg["release_delay_sec"] = float(self.releaseDelayCfg.value)
-        self.pvr_cfg["buffer_countdown_sec"] = max(12, int(self.bufferSecCfg.value))
-        self.pvr_cfg["max_record_minutes"] = int(self.maxRecMinCfg.value)
-        self.pvr_cfg["min_free_gb"] = float(self.minFreeGbCfg.value)
-        self.pvr_cfg["conflict_precheck_sec"] = int(self.precheckSecCfg.value)
-        self.pvr_cfg["conflict_default_action"] = self.conflictDefaultCfg.value
+                Notifications.AddNotificationWithCallback(
+                    _on_user_choice,
+                    MessageBox,
+                    msg,
+                    MessageBox.TYPE_YESNO,
+                    timeout=timeout_sec,
+                    default=default_timer,
+                )
+                return True
 
-        save_pvr_settings(self.pvr_cfg)
-        self.close()
+            return False
 
-    def cancel(self):
-        self.close()
+        def _hooked_do_activate(rt_self, w, dosave=True):
+            if get_setting("intercept_openvix_iptv_rec", False):
+                handled = _handle_iptv_timer_entry(rt_self, w, dosave=dosave)
+                if handled is not None:
+                    return handled
+            return orig_do_activate(rt_self, w, dosave)
+
+        def _hooked_entry_activate(entry_self):
+            if get_setting("intercept_openvix_iptv_rec", False):
+                rt_inst = getattr(session.nav, "RecordTimer", None) if session and getattr(session, "nav", None) else None
+                handled = _handle_iptv_timer_entry(rt_inst, entry_self, dosave=True)
+                if handled is not None:
+                    return handled
+            return orig_entry_activate(entry_self)
+
+        InfoBarInstantRecord.instantRecord = _hooked_instant_record
+        InfoBarExtensions.showEPGSearch = _hooked_show_epg_search
+        InfoBarExtensions.showIMDB = _hooked_show_imdb
+        ChannelSelectionBase.showProviders = _hooked_show_providers
+
+        def _run_instance_patch():
+            _patch_live_instances(
+                _hooked_instant_record,
+                _hooked_show_epg_search,
+                _hooked_show_imdb,
+                _hooked_show_providers,
+            )
+
+        _run_instance_patch()
+
+        # Safeguard if InfoBar / ChannelSelection are instantiated slightly after WHERE_SESSIONSTART
+        _DEFERRED_PATCH_TIMER = eTimer()
+        try:
+            _DEFERRED_PATCH_TIMER.callback.append(_run_instance_patch)
+        except Exception:
+            _DEFERRED_PATCH_TIMER.timeout.connect(_run_instance_patch)
+        _DEFERRED_PATCH_TIMER.start(2000, True)
+
+        RTModule.RecordTimer.doActivate = _hooked_do_activate
+        RTModule.RecordTimerEntry.activate = _hooked_entry_activate
+        _INSTALLED = True
+        print("[XStreamityPVR][OpenViXHook] OpenViX 6.9 hooks installed cleanly.")
+    except Exception as e:
+        print("[XStreamityPVR][OpenViXHook] Failed to install hooks:", e)

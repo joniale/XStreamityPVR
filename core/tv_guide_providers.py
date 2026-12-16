@@ -268,10 +268,8 @@ def _parse_xmltv_time(ts_str):
 
 class TVGuideRepository:
     """
-    3-Tier Alternative TV Guide Repository with O(1) RAM hash index + O(log N) bisect:
-      1. Builds fast_map + sorted start_times + channel icon map once on cache load.
-      2. lookup_batch() resolves hundreds of channels in <15ms (0 disk reads, 0 SequenceMatcher).
-      3. Stale caches trigger silent background .staging download + atomic os.replace().
+    3-Tier Alternative TV Guide Repository with O(1) RAM hash index + O(log N) bisect.
+    Preserves XMLTV episode-num 'system' attribute (xmltv_ns vs onscreen) to avoid off-by-1 errors.
     """
 
     _instance = None
@@ -576,7 +574,9 @@ class TVGuideRepository:
                                 sub = (elem.findtext("sub-title") or "").strip()
                                 desc = (elem.findtext("desc") or "").replace("\\n", "\n").strip()
                                 cat = (elem.findtext("category") or "").strip()
-                                ep_n = (elem.findtext("episode-num") or "").strip()
+                                ep_el = elem.find("episode-num")
+                                ep_n = (ep_el.text or "").strip() if ep_el is not None else ""
+                                ep_sys = (ep_el.attrib.get("system", "") or "").strip().lower() if ep_el is not None else ""
                                 ic_el = elem.find("icon")
                                 icon = ic_el.attrib.get("src", "").strip() if ic_el is not None else ""
                                 idx.setdefault(norm, []).append({
@@ -588,6 +588,7 @@ class TVGuideRepository:
                                     "c": icon,
                                     "g": cat,
                                     "ep": ep_n,
+                                    "eps": ep_sys,
                                 })
                         elem.clear()
 
@@ -808,6 +809,7 @@ class TVGuideRepository:
                         "icon": cur.get("c", ""),
                         "genre": cur.get("g", ""),
                         "ep_num": cur.get("ep", ""),
+                        "ep_sys": cur.get("eps", ""),
                         "start_ts": float(cur.get("s", 0)),
                         "end_ts": float(cur.get("e", 0)),
                         "next_title": nxt.get("t", "") if nxt else "",
@@ -853,6 +855,7 @@ class TVGuideRepository:
                     "icon": cur.get("c", ""),
                     "genre": cur.get("g", ""),
                     "ep_num": cur.get("ep", ""),
+                    "ep_sys": cur.get("eps", ""),
                     "start_ts": float(cur.get("s", 0)),
                     "end_ts": float(cur.get("e", 0)),
                     "next_title": nxt.get("t", "") if nxt else "",

@@ -11,6 +11,7 @@ HDD_MOVIE_DIR = "/media/hdd/movie"
 PVR_ROOT_DIR = "/media/hdd/movie/pvrstreamity"
 
 PVR_SETTINGS_FILE = os.path.join(ETC_DIR, "pvr_settings.json")
+AI_KEY_FILE = os.path.join(ETC_DIR, "ai_key.txt")
 TIMERS_FILE = os.path.join(ETC_DIR, "timers.json")
 AUTOTIMERS_FILE = os.path.join(ETC_DIR, "autotimers.json")
 QUEUE_FILE = os.path.join(ETC_DIR, "queue.json")
@@ -26,6 +27,11 @@ QUEUE_AUTOSTART_MANUAL = "manual"
 CACHE_STORAGE_USB = "usb"
 CACHE_STORAGE_HDD = "hdd"
 CACHE_STORAGE_FLASH = "flash"
+
+AI_PROVIDER_DISABLED = "disabled"
+AI_PROVIDER_GROQ_70B = "groq_70b"
+AI_PROVIDER_GROQ_8B = "groq_8b"
+AI_PROVIDER_GEMINI = "gemini"
 
 RATING_SOURCE_TMDB = "tmdb"
 RATING_SOURCE_IMDB = "imdb"
@@ -56,6 +62,10 @@ DEFAULT_PVR_SETTINGS = {
     "openvix_live_info_key": "yellow_infobar",
     "cache_storage_mode": CACHE_STORAGE_USB,
     "live_info_bg_precache": True,
+    "epg_cache_retention_days": 21,
+    "ai_epg_provider": AI_PROVIDER_DISABLED,
+    "ai_epg_language": "auto",
+    "ai_api_key": "",
     "tv_guide_region": "auto",
     "alt_epg_refresh_days": 7,
     "alt_epg_auto_bg": True,
@@ -65,7 +75,7 @@ DEFAULT_PVR_SETTINGS = {
     "rating_source": RATING_SOURCE_TMDB,
     "desc_source": DESC_SOURCE_TMDB,
     "ratings_sort_dir": "desc",
-    "ratings_language": "auto",  # "auto" | "es" | "en"
+    "ratings_language": "auto",  # "auto" | "es" | "de" | "en"
     "ratings_fetch_imdb": True,
     "ratings_fetch_rt": True,
     "ratings_fetch_fa": True,
@@ -79,6 +89,55 @@ DEFAULT_PVR_SETTINGS = {
 _cfg_lock = threading.RLock()
 _cfg_cache = None
 _cfg_cache_mtime = -1.0
+
+
+def get_ai_api_key():
+    key = str(get_setting("ai_api_key", "") or "").strip()
+    if key:
+        return key
+    if os.path.isfile(AI_KEY_FILE):
+        try:
+            with open(AI_KEY_FILE, "r", encoding="utf-8") as f:
+                return f.read().strip()
+        except Exception:
+            pass
+    return ""
+
+
+def get_effective_epg_language_code():
+    """
+    Resolve configured EPG/AI language in strict priority:
+      1) Explicit ai_epg_language setting (if not 'auto')
+      2) ratings_language setting (if not 'auto')
+      3) X-Streamity TMDBLanguage2 setting
+      4) Enigma2 GUI language
+      5) Fallback 'en'
+    """
+    ai_lang = str(get_setting("ai_epg_language", "auto") or "auto").strip().lower()
+    if ai_lang and ai_lang != "auto":
+        return ai_lang.split("-")[0].split("_")[0]
+
+    rat_lang = str(get_setting("ratings_language", "auto") or "auto").strip().lower()
+    if rat_lang and rat_lang != "auto":
+        return rat_lang.split("-")[0].split("_")[0]
+
+    try:
+        from ..plugin import cfg
+        tmdb_l = str(cfg.TMDBLanguage2.value or "").strip().lower()
+        if tmdb_l:
+            return tmdb_l.split("-")[0].split("_")[0]
+    except Exception:
+        pass
+
+    try:
+        from Components.Language import language
+        gui_l = str(language.getLanguage() or "").strip().lower()
+        if gui_l:
+            return gui_l.split("_")[0].split("-")[0]
+    except Exception:
+        pass
+
+    return "en"
 
 
 def _read_storage_mode_fast():

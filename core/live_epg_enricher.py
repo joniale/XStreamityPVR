@@ -22,6 +22,10 @@ except Exception:
     pass
 
 from .pvr_config import (
+    AI_PROVIDER_DISABLED,
+    AI_PROVIDER_GEMINI,
+    AI_PROVIDER_GROQ_70B,
+    AI_PROVIDER_GROQ_8B,
     DESC_SOURCE_FA,
     DESC_SOURCE_IMDB,
     DESC_SOURCE_RT,
@@ -35,13 +39,14 @@ from .pvr_config import (
     RATING_SOURCE_TMDB,
     USB_DIR,
     format_bytes,
+    get_ai_api_key,
     get_cache_root_dir,
+    get_effective_epg_language_code,
     get_setting,
 )
 from .ratings_manager import (
     _decode_tmdb_key,
     clean_iptv_title,
-    get_current_xstreamity_language_code,
     get_current_xstreamity_language_param,
     normalize_compare,
 )
@@ -54,10 +59,23 @@ except Exception:
 
 _UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
 
-CACHE_VERSION = 4
-LIVE_INFO_CACHE_MAX = 400
-LIVE_INFO_TTL_SHOW = 2 * 86400
+CACHE_VERSION = 6
+MAX_SHOWS_CAP = 500
+MAX_EPISODES_CAP = 1500
 LIVE_INFO_TTL_PARTIAL = 900
+
+_LANG_FULL_NAMES = {
+    "es": "Spanish (Español)",
+    "de": "German (Deutsch)",
+    "en": "English",
+    "fr": "French (Français)",
+    "it": "Italian (Italiano)",
+    "pt": "Portuguese (Português)",
+    "nl": "Dutch (Nederlands)",
+    "pl": "Polish (Polski)",
+    "tr": "Turkish (Türkçe)",
+    "ru": "Russian",
+}
 
 _RE_EPG_MOVIE_PREFIX = re.compile(
     r"^(?:cine(?:\s+\w+){0,3}|pel[ií]cula|estreno|spielfilm|film|movie|kinofilm|cinema|telefilme)\s*:\s*",
@@ -76,14 +94,19 @@ _RE_EPG_SPORTS_PREFIX = re.compile(
     re.IGNORECASE,
 )
 
+# Trilingual (EN / DE / ES) + compact episode extractors
 _EP_PATTERNS = [
-    re.compile(r"\bS(\d{1,2})\s*[.\-_x]?\s*E(\d{1,3})\b", re.IGNORECASE),
-    re.compile(r"\bT(\d{1,2})\s*[.\-_x]?\s*[EC](\d{1,3})\b", re.IGNORECASE),
-    re.compile(r"\b(\d{1,2})\s*[x×]\s*(\d{1,3})\b", re.IGNORECASE),
-    re.compile(r"\b(?:temporada|season|staffel)\s*(\d{1,2})\s*[,.\-]?\s*(?:episodio|cap[ií]tulo|cap\.?|ep\.?|folge)\s*(\d{1,3})\b", re.IGNORECASE),
+    re.compile(r"\bS(\d{1,2})\s*[.\-_x/]?\s*E(\d{1,3})\b", re.IGNORECASE),
+    re.compile(r"\bT(\d{1,2})\s*[.\-_x/]?\s*[EC](\d{1,3})\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:season|series|temporada|staffel|st\.?)\s*(\d{1,2})\s*[,.\-/|]?\s*"
+        r"(?:episode|ep\.?|episodio|cap[ií]tulo|cap\.?|folge|flg\.?)\s*(\d{1,3})\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"(?<!\d)(\d{1,2})\s*[x×]\s*(\d{1,3})(?!\d)", re.IGNORECASE),
 ]
 _RE_EP_ONLY = re.compile(
-    r"\b(?:episodio|cap[ií]tulo|cap\.?|ep\.?|folge)\s*(\d{1,4})\b",
+    r"\b(?:episode|ep\.?|episodio|cap[ií]tulo|cap\.?|folge|flg\.?|part|pt\.?|parte|teil)\s*(\d{1,4})\b",
     re.IGNORECASE,
 )
 _RE_XMLTV_NS = re.compile(r"^\s*(\d+)\s*\.\s*(\d+)\s*(?:\.\s*\d*(?:/\d+)?)?\s*$")
@@ -91,17 +114,43 @@ _RE_XMLTV_NS = re.compile(r"^\s*(\d+)\s*\.\s*(\d+)\s*(?:\.\s*\d*(?:/\d+)?)?\s*$"
 _RE_NEWS_KEYWORDS = re.compile(
     r"\b(?:telediario|informativo[s]?|noticias|tagesschau|tagesthemen|heute\s*journal|heute\b|nachtmagazin|"
     r"al rojo vivo|la hora de la 1|espejo p[uú]blico|el programa de|las ma[ñn]anas|zdf[- ]mittagsmagazin|"
-    r"ard[- ]morgenmagazin|morgenmagazin|el tiempo|wetter|sportstudio|el chiringuito|deporteplus)\b",
+    r"ard[- ]morgenmagazin|morgenmagazin|el tiempo|wetter|sportstudio|el chiringuito|deporteplus|bbc news|cnn|euronews)\b",
     re.IGNORECASE,
 )
 _RE_SPORTS_KEYWORDS = re.compile(
-    r"\b(?:f[uú]tbol|fu[sß]ball|bundesliga|champions league|la\s*liga|liga\s+(?:ea|hypermotion|endesa)|"
-    r"copa del rey|dfb[- ]pokal|grand prix|f[oó]rmula\s*1|motogp|roland garros|wimbledon|nba|acb)\b",
+    r"\b(?:f[uú]tbol|fu[sß]ball|bundesliga|champions league|premier league|la\s*liga|liga\s+(?:ea|hypermotion|endesa)|"
+    r"copa del rey|dfb[- ]pokal|grand prix|f[oó]rmula\s*1|formula\s*1|motogp|roland garros|wimbledon|nba|nfl|nhl|acb)\b",
     re.IGNORECASE,
 )
 
 
-def parse_live_epg_context(epg_title, epg_desc="", epg_genre="", ep_num_hint=""):
+def _extract_se_from_text(text):
+    """Extract (season, episode) cleanly from a single text string, filtering 16x9 / 4x3 false hits."""
+    if not text:
+        return None, None
+    for idx, pat in enumerate(_EP_PATTERNS):
+        for m in pat.finditer(text):
+            try:
+                s = int(m.group(1))
+                e = int(m.group(2))
+                if idx == 3 and (s, e) in ((16, 9), (4, 3), (16, 10)):
+                    continue
+                if 1 <= s <= 60 and 1 <= e <= 999:
+                    return s, e
+            except Exception:
+                continue
+    m_ep = _RE_EP_ONLY.search(text)
+    if m_ep:
+        try:
+            e = int(m_ep.group(1))
+            if 1 <= e <= 5000:
+                return None, e
+        except Exception:
+            pass
+    return None, None
+
+
+def parse_live_epg_context(epg_title, epg_desc="", epg_genre="", ep_num_hint="", ep_num_sys=""):
     raw_title = str(epg_title or "").strip()
     raw_desc = str(epg_desc or "").strip()
     raw_genre = str(epg_genre or "").strip()
@@ -137,41 +186,31 @@ def parse_live_epg_context(epg_title, epg_desc="", epg_genre="", ep_num_hint="")
         elif any(w in gl for w in ("doc", "doku")):
             kind = "documentary"
 
-    season = None
-    episode = None
-    combined_search = "{}\n{}\n{}".format(work_title, ep_num_hint or "", raw_desc[:400])
-    for pat in _EP_PATTERNS:
-        m = pat.search(combined_search)
-        if m:
-            try:
-                season = int(m.group(1))
-                episode = int(m.group(2))
-                if kind == "unknown":
-                    kind = "episode"
-                break
-            except Exception:
-                pass
+    # Strict priority: 1) Title text  2) Description text  3) XMLTV ep_num_hint
+    season, episode = _extract_se_from_text(work_title)
+    if season is None and episode is None:
+        season, episode = _extract_se_from_text(raw_desc[:500])
 
     if season is None and episode is None and ep_num_hint:
-        m_ns = _RE_XMLTV_NS.match(str(ep_num_hint))
-        if m_ns:
-            try:
-                season = int(m_ns.group(1)) + 1
-                episode = int(m_ns.group(2)) + 1
-                if kind == "unknown":
-                    kind = "episode"
-            except Exception:
-                pass
+        season, episode = _extract_se_from_text(str(ep_num_hint))
+        if season is None and episode is None:
+            m_ns = _RE_XMLTV_NS.match(str(ep_num_hint))
+            if m_ns:
+                try:
+                    a = int(m_ns.group(1))
+                    b = int(m_ns.group(2))
+                    sys_low = str(ep_num_sys or "").strip().lower()
+                    if sys_low == "xmltv_ns" or a == 0 or b == 0:
+                        season = a + 1
+                        episode = b + 1
+                    else:
+                        season = a
+                        episode = b
+                except Exception:
+                    pass
 
-    if episode is None:
-        m_ep = _RE_EP_ONLY.search(combined_search)
-        if m_ep:
-            try:
-                episode = int(m_ep.group(1))
-                if kind == "unknown":
-                    kind = "episode"
-            except Exception:
-                pass
+    if (season is not None or episode is not None) and kind == "unknown":
+        kind = "episode"
 
     show_title = work_title
     for pat in _EP_PATTERNS:
@@ -207,7 +246,7 @@ def parse_live_epg_context(epg_title, epg_desc="", epg_genre="", ep_num_hint="")
         director = dm.group(1).strip()[:120]
 
     cast = ""
-    cm = re.search(r"(?:reparto|int[eé]rpretes|actores|darsteller|mit)\s*:\s*([^\n]+)", raw_desc, re.IGNORECASE)
+    cm = re.search(r"(?:reparto|int[eé]rpretes|actores|darsteller|starring|cast|mit)\s*:\s*([^\n]+)", raw_desc, re.IGNORECASE)
     if cm:
         cast = cm.group(1).strip()[:220]
 
@@ -232,6 +271,10 @@ def parse_live_epg_context(epg_title, epg_desc="", epg_genre="", ep_num_hint="")
 
 
 def _is_alt_epg_better(orig_title, orig_desc, guide_hit):
+    """
+    Never let a shifted secondary TV guide overwrite an IPTV entry that already specifies
+    a different explicit episode code (e.g. S1E1 vs S1E2).
+    """
     if not guide_hit or not guide_hit.get("title"):
         return False
     ot = str(orig_title or "").strip()
@@ -242,6 +285,12 @@ def _is_alt_epg_better(orig_title, orig_desc, guide_hit):
 
     if not ot:
         return True
+
+    os_n, oe_n = _extract_se_from_text(ot + "\n" + od[:250])
+    if os_n is not None or oe_n is not None:
+        gs_n, ge_n = _extract_se_from_text(at + "\n" + ast + "\n" + ad[:250])
+        if (gs_n is not None and os_n is not None and gs_n != os_n) or (ge_n is not None and oe_n is not None and ge_n != oe_n):
+            return False
 
     not_n = normalize_compare(clean_iptv_title(ot))
     nat_n = normalize_compare(clean_iptv_title(at))
@@ -293,7 +342,8 @@ class LiveEPGEnricher:
         self._tmdb_key = _decode_tmdb_key()
         self._guide_repo = TVGuideRepository.get_instance()
         self._cache_path = self._resolve_cache_path()
-        self._cache = OrderedDict()
+        self._shows = OrderedDict()
+        self._episodes = OrderedDict()
         self._bg_lock = threading.Lock()
         self._bg_queue = []
         self._bg_worker_running = False
@@ -309,34 +359,82 @@ class LiveEPGEnricher:
                 self._cache_path = cur
                 self._load_cache()
 
+    def _retention_seconds(self):
+        days = int(get_setting("epg_cache_retention_days", 21) or 0)
+        return (days * 86400.0) if days > 0 else 0.0
+
+    def _prune_locked(self, now=None):
+        now = float(now or time.time())
+        ret_sec = self._retention_seconds()
+        changed = False
+
+        if ret_sec > 0:
+            exp_eps = [
+                k for k, v in self._episodes.items()
+                if (now - float(v.get("last_accessed", v.get("created_at", 0)) or 0)) >= ret_sec
+            ]
+            for k in exp_eps:
+                self._episodes.pop(k, None)
+                changed = True
+
+            exp_shows = [
+                k for k, v in self._shows.items()
+                if (now - float(v.get("last_accessed", v.get("created_at", 0)) or 0)) >= float(v.get("_ttl_override", ret_sec))
+            ]
+            for k in exp_shows:
+                self._shows.pop(k, None)
+                changed = True
+
+        orphans = [k for k, v in self._episodes.items() if v.get("show_key") not in self._shows]
+        for k in orphans:
+            self._episodes.pop(k, None)
+            changed = True
+
+        while len(self._episodes) > MAX_EPISODES_CAP:
+            oldest_k = min(self._episodes.keys(), key=lambda k: float(self._episodes[k].get("last_accessed", 0)))
+            self._episodes.pop(oldest_k, None)
+            changed = True
+        while len(self._shows) > MAX_SHOWS_CAP:
+            oldest_k = min(self._shows.keys(), key=lambda k: float(self._shows[k].get("last_accessed", 0)))
+            self._shows.pop(oldest_k, None)
+            changed = True
+
+        return changed
+
     def _load_cache(self):
         with self._lock:
+            self._shows = OrderedDict()
+            self._episodes = OrderedDict()
             if not os.path.isfile(self._cache_path):
-                self._cache = OrderedDict()
                 return
             try:
-                now = time.time()
                 with open(self._cache_path, "r", encoding="utf-8") as f:
                     raw = json.load(f)
-                if isinstance(raw, dict):
-                    self._cache = OrderedDict(
-                        (k, v) for k, v in raw.items()
-                        if isinstance(v, dict)
-                        and int(v.get("_v", 1)) >= CACHE_VERSION
-                        and (now - float(v.get("_cached_at", 0))) < float(v.get("_ttl", LIVE_INFO_TTL_SHOW))
-                    )
+                if isinstance(raw, dict) and int(raw.get("_v", 1)) >= CACHE_VERSION:
+                    shows = raw.get("shows", {})
+                    episodes = raw.get("episodes", {})
+                    if isinstance(shows, dict):
+                        self._shows = OrderedDict(shows)
+                    if isinstance(episodes, dict):
+                        self._episodes = OrderedDict(episodes)
+                    self._prune_locked()
             except Exception:
-                self._cache = OrderedDict()
+                self._shows = OrderedDict()
+                self._episodes = OrderedDict()
 
     def _save_cache(self):
         with self._lock:
             try:
-                while len(self._cache) > LIVE_INFO_CACHE_MAX:
-                    self._cache.popitem(last=False)
+                self._prune_locked()
                 os.makedirs(os.path.dirname(self._cache_path), exist_ok=True)
                 tmp = self._cache_path + ".tmp"
+                payload = {
+                    "_v": CACHE_VERSION,
+                    "shows": self._shows,
+                    "episodes": self._episodes,
+                }
                 with open(tmp, "w", encoding="utf-8") as f:
-                    json.dump(self._cache, f, ensure_ascii=False)
+                    json.dump(payload, f, ensure_ascii=False)
                 os.replace(tmp, self._cache_path)
             except Exception as e:
                 print("[XStreamityPVR][LiveEnricher] Cache save error:", e)
@@ -344,15 +442,25 @@ class LiveEPGEnricher:
     def get_cache_stats(self):
         self._sync_cache_path()
         with self._lock:
-            cnt = len(self._cache)
+            self._prune_locked()
+            s_cnt = len(self._shows)
+            e_cnt = len(self._episodes)
             sz = os.path.getsize(self._cache_path) if os.path.isfile(self._cache_path) else 0
-        return {"count": cnt, "size_bytes": sz, "size_fmt": format_bytes(sz), "path": self._cache_path}
+        return {
+            "shows_count": s_cnt,
+            "episodes_count": e_cnt,
+            "count": s_cnt + e_cnt,
+            "size_bytes": sz,
+            "size_fmt": format_bytes(sz),
+            "path": self._cache_path,
+        }
 
     def clear_cache(self):
         with self._bg_lock:
             self._bg_queue.clear()
         with self._lock:
-            self._cache.clear()
+            self._shows.clear()
+            self._episodes.clear()
             for root in (USB_DIR, HDD_CACHE_DIR, ETC_DIR):
                 for fn in ("live_info_cache.json", "live_info_cache.json.tmp"):
                     p = os.path.join(root, fn)
@@ -362,10 +470,61 @@ class LiveEPGEnricher:
                         except Exception:
                             pass
 
+    def purge_entry(self, context, current_info=None):
+        """
+        Purge cached Show & Episode records matching the currently displayed channel/EPG entry
+        so the next lookup rebuilds the database entry from scratch.
+        """
+        self._sync_cache_path()
+        lang_code = get_effective_epg_language_code()
+        candidate_show_keys = set()
+        candidate_ep_keys = set()
+
+        if isinstance(current_info, dict):
+            if current_info.get("_show_key"):
+                candidate_show_keys.add(current_info["_show_key"])
+            if current_info.get("_ep_key"):
+                candidate_ep_keys.add(current_info["_ep_key"])
+            for t in (current_info.get("display_title"), current_info.get("original_title"), current_info.get("epg_title")):
+                if t:
+                    norm = normalize_compare(clean_iptv_title(t))
+                    if norm:
+                        for bk in ("tv", "movie", "show"):
+                            candidate_show_keys.add("{}|{}|{}".format(lang_code, bk, norm))
+
+        if isinstance(context, dict):
+            epg_t = str(context.get("epg_title", "") or "").strip()
+            if epg_t:
+                parsed = parse_live_epg_context(epg_t, epg_desc=context.get("epg_desc", ""))
+                norm = normalize_compare(parsed["clean_title"])
+                if norm:
+                    for bk in ("tv", "movie", "show"):
+                        candidate_show_keys.add("{}|{}|{}".format(lang_code, bk, norm))
+
+        removed_shows = 0
+        removed_eps = 0
+        with self._lock:
+            for ek in list(candidate_ep_keys):
+                if ek in self._episodes:
+                    self._episodes.pop(ek, None)
+                    removed_eps += 1
+            for sk in list(candidate_show_keys):
+                if sk in self._shows:
+                    self._shows.pop(sk, None)
+                    removed_shows += 1
+                # Remove episodes belonging to a purged show
+                for ek in [k for k, v in self._episodes.items() if v.get("show_key") == sk]:
+                    self._episodes.pop(ek, None)
+                    removed_eps += 1
+
+        self._save_cache()
+        GLOBAL_HOST_BREAKER.clear_all()
+        return removed_shows, removed_eps
+
     def enqueue_background_precache(self, context):
         """
-        Silently pre-fetch and cache Extra EPG metadata in the background when a user
-        visits a channel (0 IPTV video connections, bounded LIFO queue, no UI impact).
+        Silently pre-fetch Extra EPG metadata when visiting a channel.
+        Uses Layer 1 only (allow_ai=False) so browsing never burns free AI API quotas.
         """
         if not bool(get_setting("live_info_bg_precache", True)):
             return
@@ -395,7 +554,7 @@ class LiveEPGEnricher:
                         return
                     ctx = self._bg_queue.pop()
                 try:
-                    res, complete = self.enrich_fast(ctx, force_refresh=False)
+                    res, complete = self.enrich_fast(ctx, force_refresh=False, allow_ai=False)
                     if res and not complete and res.get("kind") in ("movie", "series", "episode", "epg_only"):
                         self.enrich_slow_extras(res)
                 except Exception as e:
@@ -415,6 +574,135 @@ class LiveEPGEnricher:
             self._thread_local.http_session = sess
         return sess
 
+    # ------------------------------------------------------------------
+    # Layer 2: Priority AI EPG Assistant (Groq / Google Gemini)
+    # ------------------------------------------------------------------
+    def _consult_ai_epg(self, channel_name, epg_title, epg_desc, lang_code, cancel_event=None):
+        provider = str(get_setting("ai_epg_provider", AI_PROVIDER_DISABLED) or AI_PROVIDER_DISABLED)
+        if provider == AI_PROVIDER_DISABLED or (cancel_event and cancel_event.is_set()):
+            return None
+        api_key = get_ai_api_key()
+        if not api_key:
+            return None
+
+        target_lang = _LANG_FULL_NAMES.get(str(lang_code or "en").lower(), "English")
+        sys_prompt = (
+            "You are a TV EPG metadata expert. Given raw IPTV broadcast info, identify the exact movie, "
+            "TV series + exact season/episode, or TV show.\n"
+            "CRITICAL LANGUAGE REQUIREMENT: You MUST write 'synopsis' (and 'episode_title' if a localized title exists) "
+            "strictly in " + target_lang + "!\n"
+            "Return ONLY a strict valid JSON object with keys:\n"
+            "{\n"
+            '  "type": "movie" | "series" | "episode" | "show" | "sports" | "news",\n'
+            '  "show_title": "canonical title in ' + target_lang + ' or official title",\n'
+            '  "original_title": "original title (usually English)",\n'
+            '  "season": integer or null,\n'
+            '  "episode": integer or null,\n'
+            '  "episode_title": "exact episode title in ' + target_lang + ' or original if unknown",\n'
+            '  "year": "4-digit year or empty string",\n'
+            '  "imdb_id": "tt1234567 or empty string",\n'
+            '  "cast": "top actors comma separated or empty string",\n'
+            '  "director": "director name or empty string",\n'
+            '  "synopsis": "rich, accurate synopsis strictly written in ' + target_lang + ' for this exact episode/movie"\n'
+            "}\n"
+            "Pay strict attention to SxEy, Season/Episode, Staffel/Folge, Temporada/Episodio, and plot clues in the description "
+            "to ensure the EXACT episode number is identified (never guess Episode 2 if EPG says Episode 1)."
+        )
+        user_msg = "Target Output Language: {}\nChannel: {}\nEPG Title: {}\nEPG Description: {}".format(
+            target_lang, channel_name, epg_title, (epg_desc or "")[:900]
+        )
+
+        sess = self._get_session()
+        raw_text = ""
+
+        if provider in (AI_PROVIDER_GROQ_70B, AI_PROVIDER_GROQ_8B):
+            host = "api.groq.com"
+            if GLOBAL_HOST_BREAKER.is_blocked(host):
+                return None
+            model = "llama-3.3-70b-versatile" if provider == AI_PROVIDER_GROQ_70B else "llama-3.1-8b-instant"
+            try:
+                r = sess.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers={"Authorization": "Bearer " + api_key, "Content-Type": "application/json", "User-Agent": _UA},
+                    json={
+                        "model": model,
+                        "temperature": 0.1,
+                        "max_tokens": 550,
+                        "response_format": {"type": "json_object"},
+                        "messages": [
+                            {"role": "system", "content": sys_prompt},
+                            {"role": "user", "content": user_msg},
+                        ],
+                    },
+                    timeout=(2.5, 5.0),
+                    verify=False,
+                )
+                if r.status_code == 200:
+                    GLOBAL_HOST_BREAKER.mark_ok(host)
+                    data = r.json() or {}
+                    raw_text = (((data.get("choices") or [{}])[0]).get("message") or {}).get("content", "")
+                else:
+                    print("[XStreamityPVR][AI-Groq] HTTP {}: {}".format(r.status_code, r.text[:180]))
+                r.close()
+            except (requests.exceptions.ConnectTimeout, requests.exceptions.ConnectionError):
+                GLOBAL_HOST_BREAKER.mark_failed(host, immediate=True)
+                return None
+            except Exception as e:
+                print("[XStreamityPVR][AI-Groq] error:", e)
+                return None
+
+        elif provider == AI_PROVIDER_GEMINI:
+            host = "generativelanguage.googleapis.com"
+            if GLOBAL_HOST_BREAKER.is_blocked(host):
+                return None
+            try:
+                url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=" + quote(api_key)
+                r = sess.post(
+                    url,
+                    headers={"Content-Type": "application/json", "User-Agent": _UA},
+                    json={
+                        "contents": [{"parts": [{"text": sys_prompt + "\n\n" + user_msg}]}],
+                        "generationConfig": {
+                            "temperature": 0.1,
+                            "maxOutputTokens": 550,
+                            "responseMimeType": "application/json",
+                        },
+                    },
+                    timeout=(2.5, 5.0),
+                    verify=False,
+                )
+                if r.status_code == 200:
+                    GLOBAL_HOST_BREAKER.mark_ok(host)
+                    data = r.json() or {}
+                    parts = (((data.get("candidates") or [{}])[0]).get("content") or {}).get("parts") or []
+                    if parts:
+                        raw_text = parts[0].get("text", "")
+                else:
+                    print("[XStreamityPVR][AI-Gemini] HTTP {}: {}".format(r.status_code, r.text[:180]))
+                r.close()
+            except (requests.exceptions.ConnectTimeout, requests.exceptions.ConnectionError):
+                GLOBAL_HOST_BREAKER.mark_failed(host, immediate=True)
+                return None
+            except Exception as e:
+                print("[XStreamityPVR][AI-Gemini] error:", e)
+                return None
+
+        if not raw_text:
+            return None
+
+        try:
+            clean_json = re.sub(r"^```json\s*|\s*```$", "", raw_text.strip(), flags=re.I)
+            parsed = json.loads(clean_json)
+            if isinstance(parsed, dict) and parsed.get("show_title"):
+                parsed["_ai_provider"] = "Gemini" if provider == AI_PROVIDER_GEMINI else "Groq"
+                return parsed
+        except Exception as e:
+            print("[XStreamityPVR][AI] JSON parse error:", e)
+        return None
+
+    # ------------------------------------------------------------------
+    # Metadata Providers (TMDB / Cinemeta / IMDb / FilmAffinity / RT)
+    # ------------------------------------------------------------------
     def _tmdb_get(self, url, cancel_event=None):
         host = "api.themoviedb.org"
         if GLOBAL_HOST_BREAKER.is_blocked(host) or (cancel_event and cancel_event.is_set()):
@@ -488,44 +776,50 @@ class LiveEPGEnricher:
         except Exception:
             return ""
 
-    def _cinemeta_search(self, media_type, title, year="", cancel_event=None):
+    def _cinemeta_search(self, media_type, title, year="", imdb_id_hint="", cancel_event=None):
         host = "v3-cinemeta.strem.io"
-        if not title or GLOBAL_HOST_BREAKER.is_blocked(host) or (cancel_event and cancel_event.is_set()):
+        if GLOBAL_HOST_BREAKER.is_blocked(host) or (cancel_event and cancel_event.is_set()):
             return None
         ep = "series" if media_type == "tv" else "movie"
         sess = self._get_session()
-        try:
-            su = "https://v3-cinemeta.strem.io/catalog/{}/top/search={}.json".format(ep, quote(title))
-            r = sess.get(su, headers={"User-Agent": _UA}, timeout=(3.5, 5.5), verify=False)
-            if r.status_code != 200:
-                r.close()
+
+        imdb_id = str(imdb_id_hint or "").strip()
+        if not imdb_id.startswith("tt"):
+            imdb_id = ""
+            if not title:
                 return None
-            GLOBAL_HOST_BREAKER.mark_ok(host)
-            metas = (r.json() or {}).get("metas") or []
-            r.close()
-        except (requests.exceptions.ConnectTimeout, requests.exceptions.ConnectionError):
-            GLOBAL_HOST_BREAKER.mark_failed(host)
-            return None
-        except Exception:
-            return None
+            try:
+                su = "https://v3-cinemeta.strem.io/catalog/{}/top/search={}.json".format(ep, quote(title))
+                r = sess.get(su, headers={"User-Agent": _UA}, timeout=(3.5, 5.5), verify=False)
+                if r.status_code != 200:
+                    r.close()
+                    return None
+                GLOBAL_HOST_BREAKER.mark_ok(host)
+                metas = (r.json() or {}).get("metas") or []
+                r.close()
+            except (requests.exceptions.ConnectTimeout, requests.exceptions.ConnectionError):
+                GLOBAL_HOST_BREAKER.mark_failed(host)
+                return None
+            except Exception:
+                return None
 
-        best = None
-        best_score = 0.0
-        for m in metas[:10]:
-            m_name = str(m.get("name", "")).strip()
-            sim = difflib.SequenceMatcher(None, normalize_compare(title), normalize_compare(m_name)).ratio()
-            rel = str(m.get("releaseInfo", "") or "")
-            my = rel[:4] if len(rel) >= 4 and rel[:4].isdigit() else ""
-            ybonus = 0.25 if (year and my and abs(int(year) - int(my)) <= 1) else (-0.25 if (year and my and abs(int(year) - int(my)) > 3) else 0.0)
-            sc = sim + ybonus
-            if sim >= 0.65 and sc > best_score:
-                best_score = sc
-                best = m
+            best = None
+            best_score = 0.0
+            for m in metas[:10]:
+                m_name = str(m.get("name", "")).strip()
+                sim = difflib.SequenceMatcher(None, normalize_compare(title), normalize_compare(m_name)).ratio()
+                rel = str(m.get("releaseInfo", "") or "")
+                my = rel[:4] if len(rel) >= 4 and rel[:4].isdigit() else ""
+                ybonus = 0.25 if (year and my and abs(int(year) - int(my)) <= 1) else (-0.25 if (year and my and abs(int(year) - int(my)) > 3) else 0.0)
+                sc = sim + ybonus
+                if sim >= 0.65 and sc > best_score:
+                    best_score = sc
+                    best = m
 
-        if not best or not best.get("id"):
-            return None
+            if not best or not best.get("id"):
+                return None
+            imdb_id = str(best["id"])
 
-        imdb_id = str(best["id"])
         if cancel_event and cancel_event.is_set():
             return None
         try:
@@ -542,18 +836,42 @@ class LiveEPGEnricher:
         except Exception:
             return None
 
-    def _match_cinemeta_episode(self, meta, season=None, episode=None, episode_title="", raw_desc=""):
+    def _match_cinemeta_episode(self, meta, season=None, episode=None, episode_title="", raw_desc="", strict_se=False):
         videos = meta.get("videos") or []
         if not videos:
             return None
+
+        if episode_title and (not strict_se or (season is None and episode is None)):
+            best_v = None
+            best_sim = 0.0
+            for v in videos:
+                vn = str(v.get("name") or v.get("title") or "").strip()
+                if not vn:
+                    continue
+                sim = difflib.SequenceMatcher(None, normalize_compare(episode_title), normalize_compare(vn)).ratio()
+                if sim > best_sim and sim >= 0.78:
+                    best_sim = sim
+                    best_v = v
+            if best_v:
+                return best_v
+
         if season is not None and episode is not None:
             for v in videos:
                 if v.get("season") == int(season) and (v.get("number") == int(episode) or v.get("episode") == int(episode)):
                     return v
+
         if episode is not None and season is None:
-            for v in videos:
-                if v.get("number") == int(episode) or v.get("episode") == int(episode):
-                    return v
+            matches = [v for v in videos if v.get("number") == int(episode) or v.get("episode") == int(episode)]
+            if len(matches) == 1:
+                return matches[0]
+            if not strict_se and 1 <= int(episode) <= len(videos):
+                ordered = [v for v in videos if int(v.get("season") or 0) > 0]
+                ordered.sort(key=lambda v: (int(v.get("season") or 0), int(v.get("number") or v.get("episode") or 0)))
+                if 1 <= int(episode) <= len(ordered):
+                    return ordered[int(episode) - 1]
+            if matches:
+                return matches[0]
+
         if episode_title:
             best_v = None
             best_sim = 0.0
@@ -562,23 +880,28 @@ class LiveEPGEnricher:
                 if not vn:
                     continue
                 sim = difflib.SequenceMatcher(None, normalize_compare(episode_title), normalize_compare(vn)).ratio()
-                if sim > best_sim and sim >= 0.72:
+                if sim > best_sim and sim >= 0.68:
                     best_sim = sim
                     best_v = v
             if best_v:
                 return best_v
+
         if raw_desc and len(raw_desc) >= 25:
-            low_desc = normalize_compare(raw_desc[:220])
+            low_desc = normalize_compare(raw_desc[:250])
             for v in videos:
                 vn = normalize_compare(v.get("name") or v.get("title") or "")
                 if len(vn) >= 8 and vn in low_desc:
                     return v
         return None
 
-    def _fetch_tmdb_movie(self, title, year="", orig_title="", cancel_event=None):
+    def _tmdb_lang_param(self, lang_code):
+        mapping = {"es": "es-ES", "de": "de-DE", "en": "en-US", "fr": "fr-FR", "it": "it-IT", "pt": "pt-PT"}
+        return mapping.get(str(lang_code or "").lower(), get_current_xstreamity_language_param())
+
+    def _fetch_tmdb_movie(self, title, year="", orig_title="", lang_code="en", cancel_event=None):
         if GLOBAL_HOST_BREAKER.is_blocked("api.themoviedb.org"):
             return None
-        lang_param = get_current_xstreamity_language_param()
+        lang_param = self._tmdb_lang_param(lang_code)
         q = orig_title or title
         yr_q = "&primary_release_year={}".format(quote(year)) if year else ""
         su = "https://api.themoviedb.org/3/search/movie?api_key={}&query={}{}&language={}".format(
@@ -660,10 +983,10 @@ class LiveEPGEnricher:
             "tmdb_score": round(float(vote), 1) if vote else None,
         }
 
-    def _fetch_tmdb_tv_and_episode(self, show_title, parsed, cancel_event=None):
+    def _fetch_tmdb_tv_and_episode(self, show_title, parsed, lang_code="en", cancel_event=None):
         if GLOBAL_HOST_BREAKER.is_blocked("api.themoviedb.org"):
             return None
-        lang_param = get_current_xstreamity_language_param()
+        lang_param = self._tmdb_lang_param(lang_code)
         su = "https://api.themoviedb.org/3/search/tv?api_key={}&query={}&language={}".format(
             self._tmdb_key, quote(show_title), quote(lang_param)
         )
@@ -732,6 +1055,39 @@ class LiveEPGEnricher:
                     "still_url": "https://image.tmdb.org/t/p/w780{}".format(ed["still_path"]) if ed.get("still_path") else "",
                     "rating": round(float(ed["vote_average"]), 1) if ed.get("vote_average") else None,
                 }
+        elif parsed.get("episode_title") and not (cancel_event and cancel_event.is_set()):
+            seasons_meta = d.get("seasons") or []
+            ep_q = normalize_compare(parsed["episode_title"])
+            best_ep = None
+            best_sim = 0.0
+            for sm in seasons_meta[:12]:
+                sn = sm.get("season_number")
+                if not sn or int(sn) <= 0:
+                    continue
+                su_ep = "https://api.themoviedb.org/3/tv/{}/season/{}?api_key={}&language={}".format(
+                    tid, int(sn), self._tmdb_key, quote(lang_param)
+                )
+                s_obj = self._tmdb_get(su_ep, cancel_event=cancel_event)
+                for ep_row in ((s_obj or {}).get("episodes") or []):
+                    en = normalize_compare(ep_row.get("name") or "")
+                    if not en:
+                        continue
+                    sim = difflib.SequenceMatcher(None, ep_q, en).ratio()
+                    if sim > best_sim and sim >= 0.78:
+                        best_sim = sim
+                        best_ep = ep_row
+                if best_sim >= 0.92:
+                    break
+            if best_ep:
+                ep_data = {
+                    "season": best_ep.get("season_number"),
+                    "episode": best_ep.get("episode_number"),
+                    "title": str(best_ep.get("name") or "").strip(),
+                    "overview": str(best_ep.get("overview") or "").strip(),
+                    "airdate": str(best_ep.get("air_date") or "").strip(),
+                    "still_url": "https://image.tmdb.org/t/p/w780{}".format(best_ep["still_path"]) if best_ep.get("still_path") else "",
+                    "rating": round(float(best_ep["vote_average"]), 1) if best_ep.get("vote_average") else None,
+                }
 
         credits = d.get("credits") or {}
         cast = ", ".join(a.get("name", "") for a in (credits.get("cast") or [])[:10] if a.get("name"))
@@ -761,7 +1117,6 @@ class LiveEPGEnricher:
         }
 
     def _fetch_filmaffinity_fast(self, query_title, alt_title, year, media_type, fa_lang="es", cancel_event=None):
-        """Fast single-pass FilmAffinity fetcher using full browser Accept headers."""
         host = "www.filmaffinity.com"
         fa_lang = "es" if str(fa_lang).lower() == "es" else "en"
         if not query_title or GLOBAL_HOST_BREAKER.is_blocked(host) or (cancel_event and cancel_event.is_set()):
@@ -895,7 +1250,6 @@ class LiveEPGEnricher:
         }
 
     def _fetch_rt_fast_oneshot(self, query_title, alt_title, year, media_type, cancel_event=None):
-        """Non-blocking single-shot Rotten Tomatoes fetcher (no sleep retries)."""
         host = "www.rottentomatoes.com"
         if not query_title or GLOBAL_HOST_BREAKER.is_blocked(host) or (cancel_event and cancel_event.is_set()):
             return None
@@ -991,11 +1345,75 @@ class LiveEPGEnricher:
             "rt_desc": rt_desc,
         }
 
-    def enrich_fast(self, context, manual_query=None, cancel_event=None, force_refresh=False, status_cb=None):
+    # ------------------------------------------------------------------
+    # Hierarchical Cache Helpers (Show Master + Episode Specific)
+    # ------------------------------------------------------------------
+    def _build_keys(self, lang_code, kind, search_title, season=None, episode=None, episode_title=""):
+        base_kind = "tv" if kind in ("series", "episode") else ("movie" if kind == "movie" else "show")
+        show_key = "{}|{}|{}".format(lang_code, base_kind, normalize_compare(search_title))
+        ep_key = ""
+        if base_kind == "tv":
+            if season is not None or episode is not None:
+                ep_key = "{}|s{}_e{}".format(show_key, season if season is not None else 0, episode if episode is not None else 0)
+            elif episode_title:
+                ep_key = "{}|t_{}".format(show_key, normalize_compare(episode_title))
+        return show_key, ep_key
+
+    def _lookup_hierarchical_cache(self, show_key, ep_key, need_ai=False):
+        now = time.time()
+        ret_sec = self._retention_seconds()
+        with self._lock:
+            sh = self._shows.get(show_key)
+            if not sh:
+                return None, None
+            if ret_sec > 0 and (now - float(sh.get("last_accessed", 0) or 0)) >= float(sh.get("_ttl_override", ret_sec)):
+                return None, None
+            if need_ai and not sh.get("_ai_verified", False):
+                return None, None
+
+            sh["last_accessed"] = now
+
+            ep = None
+            if ep_key:
+                ep_rec = self._episodes.get(ep_key)
+                if ep_rec:
+                    if ret_sec <= 0 or (now - float(ep_rec.get("last_accessed", 0) or 0)) < ret_sec:
+                        if not need_ai or ep_rec.get("_ai_verified", False):
+                            ep_rec["last_accessed"] = now
+                            ep = dict(ep_rec)
+
+            return dict(sh), ep
+
+    def _merge_show_and_ep(self, show_rec, ep_rec, live_ctx):
+        out = dict(show_rec)
+        if ep_rec:
+            out["kind"] = "episode"
+            out["episode_code"] = ep_rec.get("episode_code", "")
+            out["episode_title"] = ep_rec.get("episode_title", "")
+            out["episode_overview"] = ep_rec.get("episode_overview", "")
+            out["episode_still_url"] = ep_rec.get("episode_still_url", "")
+            if ep_rec.get("ai_provider"):
+                out["ai_provider"] = ep_rec["ai_provider"]
+            if ep_rec.get("ai_text_used"):
+                out["ai_text_used"] = True
+            if out["episode_overview"]:
+                out["enriched_desc"] = out["episode_overview"]
+        out.update(live_ctx)
+        if not out.get("cover_url"):
+            out["cover_url"] = live_ctx.get("guide_icon") or live_ctx.get("picon_url") or ""
+        return out
+
+    # ------------------------------------------------------------------
+    # Two-Phase Enrichment Pipeline
+    # ------------------------------------------------------------------
+    def enrich_fast(self, context, manual_query=None, cancel_event=None, force_refresh=False, status_cb=None, allow_ai=True):
         """
-        Phase 1: Fast JSON-only lookup (TMDB + TVMaze + Cinemeta + IMDb suggestion + Wikipedia).
-        Also builds RPDB & Metahub fallback URLs from IMDb ID so posters/backdrops/logos work
-        even when a VPN blocks non-Cloudflare CDNs.
+        Phase 1:
+        1) Resolves EPG text (IPTV -> Xtream -> Alternative TV Guide without overwriting explicit SxEy).
+        2) Uses configured EPG language (ai_epg_language / ratings_language / TMDBLanguage2 / GUI lang).
+        3) If AI Assistant is enabled and allow_ai=True, queries AI FIRST (highest priority).
+        4) Falls back / complements with Layer 1 Trilingual Deterministic parser.
+        5) Checks Two-Level Hierarchical Cache (shows + episodes with independent sliding TTL).
         """
         self._sync_cache_path()
         if force_refresh:
@@ -1018,9 +1436,10 @@ class LiveEPGEnricher:
         guide_icon = ""
         guide_genre = ""
         guide_ep_num = ""
+        guide_ep_sys = ""
         source_badges = []
 
-        lang_code = get_current_xstreamity_language_code()
+        lang_code = get_effective_epg_language_code()
         region_hint = str(get_setting("tv_guide_region", "auto") or "auto")
         if region_hint == "auto":
             region_hint = infer_channel_region(channel_name, fallback_lang=lang_code)
@@ -1074,10 +1493,11 @@ class LiveEPGEnricher:
                         next_end_ts = guide_hit.get("next_end_ts", 0) or next_end_ts
                     epg_source = guide_hit.get("source", "TV Guide")
                     source_badges.append(epg_source)
-                if not epg_title or _is_alt_epg_better(epg_title, epg_desc, guide_hit) or normalize_compare(clean_iptv_title(epg_title)) == normalize_compare(clean_iptv_title(guide_hit.get("title", ""))):
+                if not epg_title or _is_alt_epg_better(epg_title, epg_desc, guide_hit):
                     guide_icon = guide_hit.get("icon", "")
                     guide_genre = guide_hit.get("genre", "")
                     guide_ep_num = guide_hit.get("ep_num", "")
+                    guide_ep_sys = guide_hit.get("ep_sys", "")
 
         if cancel_event and cancel_event.is_set():
             return None, True
@@ -1107,6 +1527,8 @@ class LiveEPGEnricher:
                 "cast": "",
                 "network": "",
                 "source_badges": ["No EPG"],
+                "ai_provider": "",
+                "ai_text_used": False,
                 "start_ts": start_ts,
                 "end_ts": end_ts,
                 "next_title": next_title,
@@ -1130,45 +1552,97 @@ class LiveEPGEnricher:
             epg_desc=epg_desc if not manual_query else "",
             epg_genre=guide_genre,
             ep_num_hint=guide_ep_num,
+            ep_num_sys=guide_ep_sys,
         )
-        search_title = parsed["clean_title"]
-        prefix_title = parsed.get("prefix_title", "")
 
-        cache_key = "{}|{}|{}|{}".format(
-            lang_code,
-            normalize_compare(search_title),
-            parsed.get("season") or "",
-            parsed.get("episode") or "",
+        ai_enabled = bool(allow_ai and str(get_setting("ai_epg_provider", AI_PROVIDER_DISABLED) or AI_PROVIDER_DISABLED) != AI_PROVIDER_DISABLED and get_ai_api_key())
+        live_ctx = {
+            "channel_name": channel_name,
+            "picon_url": picon_url or ch_logo_icon,
+            "guide_icon": guide_icon or ch_logo_icon,
+            "orig_epg_title": orig_epg_title,
+            "orig_epg_desc": orig_epg_desc,
+            "epg_title": epg_title,
+            "epg_desc": epg_desc,
+            "start_ts": start_ts,
+            "end_ts": end_ts,
+            "next_title": next_title,
+            "next_desc": next_desc,
+            "next_start_ts": next_start_ts,
+            "next_end_ts": next_end_ts,
+        }
+
+        search_title = parsed["clean_title"]
+        show_key, ep_key = self._build_keys(
+            lang_code, parsed["kind"], search_title, parsed.get("season"), parsed.get("episode"), parsed.get("episode_title")
         )
+        cached_show = None
         if not force_refresh:
-            with self._lock:
-                c_entry = self._cache.get(cache_key)
-                if c_entry and int(c_entry.get("_v", 1)) >= CACHE_VERSION:
-                    ttl = float(c_entry.get("_ttl", LIVE_INFO_TTL_SHOW) or LIVE_INFO_TTL_SHOW)
-                    if (time.time() - float(c_entry.get("_cached_at", 0))) < ttl:
-                        out = dict(c_entry)
-                        out.update({
-                            "channel_name": channel_name,
-                            "picon_url": picon_url or ch_logo_icon,
-                            "orig_epg_title": orig_epg_title,
-                            "orig_epg_desc": orig_epg_desc,
-                            "epg_title": epg_title,
-                            "epg_desc": epg_desc,
-                            "start_ts": start_ts,
-                            "end_ts": end_ts,
-                            "next_title": next_title,
-                            "next_desc": next_desc,
-                            "next_start_ts": next_start_ts,
-                            "next_end_ts": next_end_ts,
-                        })
-                        if not out.get("cover_url"):
-                            out["cover_url"] = guide_icon or picon_url or ch_logo_icon
-                        return out, True
+            c_show, c_ep = self._lookup_hierarchical_cache(show_key, ep_key, need_ai=ai_enabled)
+            if c_show and (not ep_key or c_ep):
+                self._save_cache()
+                return self._merge_show_and_ep(c_show, c_ep, live_ctx), True
+            if c_show and ep_key and not c_ep:
+                cached_show = c_show
+
+        ai_res = None
+        ai_provider_name = ""
+        if ai_enabled and not (cancel_event and cancel_event.is_set()):
+            if status_cb:
+                status_cb("Consulting AI Assistant ({})...".format(_LANG_FULL_NAMES.get(lang_code, lang_code)))
+            ai_res = self._consult_ai_epg(channel_name, query_for_parse, epg_desc, lang_code, cancel_event=cancel_event)
+            if ai_res:
+                ai_provider_name = str(ai_res.get("_ai_provider", "LLM"))
+                ai_type = str(ai_res.get("type", "")).lower()
+                if ai_type in ("movie", "series", "episode", "show", "sports", "news"):
+                    parsed["kind"] = ai_type
+                if ai_res.get("show_title"):
+                    parsed["clean_title"] = str(ai_res["show_title"]).strip()
+                    search_title = parsed["clean_title"]
+                if ai_res.get("original_title"):
+                    parsed["original_title"] = str(ai_res["original_title"]).strip()
+                if ai_res.get("season") is not None:
+                    try:
+                        parsed["season"] = int(ai_res["season"])
+                    except Exception:
+                        pass
+                if ai_res.get("episode") is not None:
+                    try:
+                        parsed["episode"] = int(ai_res["episode"])
+                    except Exception:
+                        pass
+                if ai_res.get("episode_title"):
+                    parsed["episode_title"] = str(ai_res["episode_title"]).strip()
+                if ai_res.get("year"):
+                    parsed["year"] = str(ai_res["year"]).strip()[:4]
+                if ai_res.get("cast") and not parsed["cast"]:
+                    parsed["cast"] = str(ai_res["cast"]).strip()
+                if ai_res.get("director") and not parsed["director"]:
+                    parsed["director"] = str(ai_res["director"]).strip()
+                source_badges.append("AI ({})".format(ai_provider_name))
+
+                show_key, ep_key = self._build_keys(
+                    lang_code, parsed["kind"], search_title, parsed.get("season"), parsed.get("episode"), parsed.get("episode_title")
+                )
+                if not force_refresh:
+                    c_show, c_ep = self._lookup_hierarchical_cache(show_key, ep_key, need_ai=False)
+                    if c_show and (not ep_key or c_ep):
+                        self._save_cache()
+                        return self._merge_show_and_ep(c_show, c_ep, live_ctx), True
+                    if c_show and ep_key and not c_ep:
+                        cached_show = c_show
+
+        if cancel_event and cancel_event.is_set():
+            return None, True
 
         if status_cb:
-            status_cb("Searching Cinemeta, TMDB, TVMaze & FilmAffinity...")
+            status_cb("Fetching verified posters, ratings & episode details...")
 
         kind = parsed["kind"]
+        prefix_title = parsed.get("prefix_title", "")
+        ai_imdb_hint = str((ai_res or {}).get("imdb_id") or "").strip()
+        strict_se = bool(ai_res or (parsed.get("season") is not None and parsed.get("episode") is not None))
+
         tmdb_movie = None
         tmdb_tv = None
         cm_movie = None
@@ -1180,27 +1654,27 @@ class LiveEPGEnricher:
 
         with ThreadPoolExecutor(max_workers=6) as pool:
             if kind in ("episode", "series"):
-                f_tt = pool.submit(self._fetch_tmdb_tv_and_episode, search_title, parsed, cancel_event)
-                f_ct = pool.submit(self._cinemeta_search, "tv", search_title, parsed["year"], cancel_event)
-                f_tmz = pool.submit(self._guide_repo.lookup_tvmaze, search_title, parsed["season"], parsed["episode"], parsed["episode_title"], cancel_event)
-                f_imp = pool.submit(self._fetch_imdb_suggestion_poster, search_title, "tv", parsed["year"], cancel_event)
+                f_tt = pool.submit(self._fetch_tmdb_tv_and_episode, parsed.get("original_title") or search_title, parsed, lang_code, cancel_event)
+                f_ct = pool.submit(self._cinemeta_search, "tv", parsed.get("original_title") or search_title, parsed["year"], ai_imdb_hint, cancel_event)
+                f_tmz = pool.submit(self._guide_repo.lookup_tvmaze, parsed.get("original_title") or search_title, parsed["season"], parsed["episode"], parsed["episode_title"], cancel_event)
+                f_imp = pool.submit(self._fetch_imdb_suggestion_poster, parsed.get("original_title") or search_title, "tv", parsed["year"], cancel_event)
                 tmdb_tv = f_tt.result()
                 cm_tv = f_ct.result()
                 tvmaze = f_tmz.result()
                 imdb_poster = f_imp.result() or ""
             elif kind == "movie":
-                f_tm = pool.submit(self._fetch_tmdb_movie, search_title, parsed["year"], parsed["original_title"], cancel_event)
-                f_cm = pool.submit(self._cinemeta_search, "movie", parsed["original_title"] or search_title, parsed["year"], cancel_event)
+                f_tm = pool.submit(self._fetch_tmdb_movie, search_title, parsed["year"], parsed["original_title"], lang_code, cancel_event)
+                f_cm = pool.submit(self._cinemeta_search, "movie", parsed["original_title"] or search_title, parsed["year"], ai_imdb_hint, cancel_event)
                 f_imp = pool.submit(self._fetch_imdb_suggestion_poster, parsed["original_title"] or search_title, "movie", parsed["year"], cancel_event)
                 tmdb_movie = f_tm.result()
                 cm_movie = f_cm.result()
                 imdb_poster = f_imp.result() or ""
-            elif kind in ("news", "sports", "documentary"):
+            elif kind in ("news", "sports", "documentary", "show"):
                 f_wk = pool.submit(self._guide_repo.lookup_wikipedia, search_title, wlang, cancel_event)
                 f_tmz = pool.submit(self._guide_repo.lookup_tvmaze, search_title, None, None, "", cancel_event)
-                f_ct = pool.submit(self._cinemeta_search, "tv", search_title, parsed["year"], cancel_event)
-                f_cm = pool.submit(self._cinemeta_search, "movie", search_title, parsed["year"], cancel_event) if kind == "documentary" else None
-                f_tt = pool.submit(self._fetch_tmdb_tv_and_episode, search_title, parsed, cancel_event)
+                f_ct = pool.submit(self._cinemeta_search, "tv", parsed.get("original_title") or search_title, parsed["year"], ai_imdb_hint, cancel_event)
+                f_cm = pool.submit(self._cinemeta_search, "movie", search_title, parsed["year"], ai_imdb_hint, cancel_event) if kind == "documentary" else None
+                f_tt = pool.submit(self._fetch_tmdb_tv_and_episode, search_title, parsed, lang_code, cancel_event)
                 wiki = f_wk.result()
                 tvmaze = f_tmz.result()
                 cm_tv = f_ct.result()
@@ -1209,10 +1683,10 @@ class LiveEPGEnricher:
                 if not wiki and wlang != "en":
                     wiki = self._guide_repo.lookup_wikipedia(search_title, lang="en", cancel_event=cancel_event)
             else:
-                f_tm = pool.submit(self._fetch_tmdb_movie, search_title, parsed["year"], parsed["original_title"], cancel_event)
-                f_cm = pool.submit(self._cinemeta_search, "movie", parsed["original_title"] or search_title, parsed["year"], cancel_event)
-                f_tt = pool.submit(self._fetch_tmdb_tv_and_episode, search_title, parsed, cancel_event)
-                f_ct = pool.submit(self._cinemeta_search, "tv", search_title, parsed["year"], cancel_event)
+                f_tm = pool.submit(self._fetch_tmdb_movie, search_title, parsed["year"], parsed["original_title"], lang_code, cancel_event)
+                f_cm = pool.submit(self._cinemeta_search, "movie", parsed["original_title"] or search_title, parsed["year"], ai_imdb_hint, cancel_event)
+                f_tt = pool.submit(self._fetch_tmdb_tv_and_episode, search_title, parsed, lang_code, cancel_event)
+                f_ct = pool.submit(self._cinemeta_search, "tv", parsed.get("original_title") or search_title, parsed["year"], ai_imdb_hint, cancel_event)
                 f_tmz = pool.submit(self._guide_repo.lookup_tvmaze, search_title, parsed["season"], parsed["episode"], parsed["episode_title"], cancel_event)
                 f_wk = pool.submit(self._guide_repo.lookup_wikipedia, search_title, wlang, cancel_event)
                 tmdb_movie = f_tm.result()
@@ -1224,8 +1698,8 @@ class LiveEPGEnricher:
 
         if not (tmdb_movie or cm_movie or tmdb_tv or cm_tv or tvmaze or wiki) and prefix_title and not (cancel_event and cancel_event.is_set()):
             with ThreadPoolExecutor(max_workers=4) as pool2:
-                f_ct2 = pool2.submit(self._cinemeta_search, "tv", prefix_title, parsed["year"], cancel_event)
-                f_tt2 = pool2.submit(self._fetch_tmdb_tv_and_episode, prefix_title, parsed, cancel_event)
+                f_ct2 = pool2.submit(self._cinemeta_search, "tv", prefix_title, parsed["year"], "", cancel_event)
+                f_tt2 = pool2.submit(self._fetch_tmdb_tv_and_episode, prefix_title, parsed, lang_code, cancel_event)
                 f_tmz2 = pool2.submit(self._guide_repo.lookup_tvmaze, prefix_title, parsed["season"], parsed["episode"], parsed["episode_title"], cancel_event)
                 f_wk2 = pool2.submit(self._guide_repo.lookup_wikipedia, prefix_title, wlang, cancel_event)
                 cm_tv = f_ct2.result()
@@ -1236,8 +1710,14 @@ class LiveEPGEnricher:
         if cancel_event and cancel_event.is_set():
             return None, True
 
+        ai_syn = str((ai_res or {}).get("synopsis") or "").strip()
+
         result = {
-            "_cache_key": cache_key,
+            "_show_key": show_key,
+            "_ep_key": ep_key,
+            "_ai_verified": bool(ai_res),
+            "ai_provider": ai_provider_name,
+            "ai_text_used": False,
             "_default_overview": "",
             "_prefix_title": prefix_title,
             "channel_name": channel_name,
@@ -1256,11 +1736,13 @@ class LiveEPGEnricher:
             "display_title": search_title,
             "original_title": parsed["original_title"],
             "kind": "epg_only",
+            "season": parsed.get("season"),
+            "episode": parsed.get("episode"),
             "episode_code": "",
-            "episode_title": "",
+            "episode_title": parsed.get("episode_title") or "",
             "episode_overview": "",
             "series_overview": "",
-            "enriched_desc": "",
+            "enriched_desc": ai_syn,
             "year": parsed["year"],
             "genres": guide_genre,
             "duration_text": "",
@@ -1285,7 +1767,7 @@ class LiveEPGEnricher:
             result["kind"] = "movie"
             src = tmdb_movie or {}
             cm = cm_movie or {}
-            imdb_id = str(src.get("imdb_id") or cm.get("id") or "").strip()
+            imdb_id = str(src.get("imdb_id") or cm.get("id") or ai_imdb_hint or "").strip()
             result["display_title"] = src.get("title") or cm.get("name") or search_title
             result["original_title"] = src.get("original_title") or result["original_title"]
             result["year"] = src.get("year") or str(cm.get("releaseInfo") or "")[:4] or result["year"]
@@ -1317,18 +1799,22 @@ class LiveEPGEnricher:
             except Exception:
                 pass
             result["_imdb_desc"] = cm.get("description", "") or ""
-            result["_default_overview"] = src.get("overview") or result["_imdb_desc"]
+            if ai_syn:
+                result["_default_overview"] = ai_syn
+                result["ai_text_used"] = True
+            else:
+                result["_default_overview"] = src.get("overview") or result["_imdb_desc"]
             result["enriched_desc"] = result["_default_overview"]
             if src:
                 result["source_badges"].append("TMDB")
             if cm:
                 result["source_badges"].append("IMDb/Cinemeta")
 
-        elif tmdb_tv or cm_tv or tvmaze:
+        elif tmdb_tv or cm_tv or tvmaze or (parsed["kind"] in ("series", "episode") and ai_res):
             src = tmdb_tv or {}
             cm = cm_tv or {}
             tvm = tvmaze or {}
-            imdb_id = str(src.get("imdb_id") or cm.get("id") or "").strip()
+            imdb_id = str(src.get("imdb_id") or cm.get("id") or ai_imdb_hint or "").strip()
             result["kind"] = "series"
             result["display_title"] = src.get("title") or cm.get("name") or tvm.get("show_title") or search_title
             result["original_title"] = src.get("original_title") or result["original_title"]
@@ -1340,32 +1826,58 @@ class LiveEPGEnricher:
             if imdb_id.startswith("tt"):
                 result["rpdb_poster"] = "https://api.ratingposterdb.com/t0-free-rpdb/imdb/poster-default/{}.jpg".format(imdb_id)
 
-            result["cover_url"] = src.get("poster_url") or tvm.get("poster_url") or cm.get("poster") or result["rpdb_poster"] or guide_icon or picon_url or ch_logo_icon
-            result["backdrop_url"] = src.get("backdrop_url") or cm.get("background") or (
-                "https://images.metahub.space/background/medium/{}/img".format(imdb_id) if imdb_id.startswith("tt") else result["cover_url"]
-            )
-            result["logo_url"] = src.get("logo_url") or cm.get("logo") or (
-                "https://images.metahub.space/logo/medium/{}/img".format(imdb_id) if imdb_id.startswith("tt") else ""
-            )
+            if cached_show:
+                result["cover_url"] = cached_show.get("cover_url") or src.get("poster_url") or result["rpdb_poster"]
+                result["backdrop_url"] = cached_show.get("backdrop_url") or ""
+                result["logo_url"] = cached_show.get("logo_url") or ""
+                result["ratings"] = dict(cached_show.get("ratings") or {})
+            else:
+                result["cover_url"] = src.get("poster_url") or tvm.get("poster_url") or cm.get("poster") or result["rpdb_poster"] or guide_icon or picon_url or ch_logo_icon
+                result["backdrop_url"] = src.get("backdrop_url") or cm.get("background") or (
+                    "https://images.metahub.space/background/medium/{}/img".format(imdb_id) if imdb_id.startswith("tt") else result["cover_url"]
+                )
+                result["logo_url"] = src.get("logo_url") or cm.get("logo") or (
+                    "https://images.metahub.space/logo/medium/{}/img".format(imdb_id) if imdb_id.startswith("tt") else ""
+                )
 
             ep_t = src.get("episode") or {}
             ep_c = self._match_cinemeta_episode(
                 cm, season=parsed["season"], episode=parsed["episode"],
-                episode_title=parsed["episode_title"], raw_desc=epg_desc,
+                episode_title=parsed["episode_title"], raw_desc=epg_desc, strict_se=strict_se,
             ) if cm else None
             ep_m = tvm.get("episode") or {}
 
-            if ep_t or ep_c or ep_m:
+            if ep_t or ep_c or ep_m or parsed["season"] is not None or parsed["episode"] is not None:
                 result["kind"] = "episode"
                 s_v = ep_t.get("season") or (ep_c.get("season") if ep_c else None) or ep_m.get("season") or parsed["season"]
                 e_v = ep_t.get("episode") or (ep_c.get("number") or ep_c.get("episode") if ep_c else None) or ep_m.get("episode") or parsed["episode"]
+                result["season"] = s_v
+                result["episode"] = e_v
                 if s_v is not None and e_v is not None:
                     result["episode_code"] = "S{:02d}E{:02d}".format(int(s_v), int(e_v))
                 elif e_v is not None:
                     result["episode_code"] = "Ep. {}".format(int(e_v))
-                result["episode_title"] = ep_t.get("title") or (ep_c.get("name") or ep_c.get("title") if ep_c else "") or ep_m.get("title") or parsed["episode_title"]
-                result["episode_overview"] = ep_t.get("overview") or (ep_c.get("overview") or ep_c.get("description") if ep_c else "") or ep_m.get("overview") or ""
+
+                # Prefer localized episode title from TMDB or AI, fallback to Cinemeta/TVMaze
+                result["episode_title"] = ep_t.get("title") or parsed["episode_title"] or (ep_c.get("name") or ep_c.get("title") if ep_c else "") or ep_m.get("title") or ""
+
+                # Prefer localized TMDB episode overview, else AI synopsis in configured language, else English Cinemeta/TVMaze
+                ep_c_ov = (ep_c.get("overview") or ep_c.get("description") if ep_c else "") or ""
+                ep_m_ov = ep_m.get("overview") or ""
+                if ep_t.get("overview"):
+                    result["episode_overview"] = ep_t["overview"]
+                elif ai_syn:
+                    result["episode_overview"] = ai_syn
+                    result["ai_text_used"] = True
+                else:
+                    result["episode_overview"] = ep_c_ov or ep_m_ov or ""
                 result["episode_still_url"] = ep_t.get("still_url") or ep_m.get("still_url") or (ep_c.get("thumbnail") if ep_c else "") or ""
+
+            show_key, ep_key = self._build_keys(
+                lang_code, result["kind"], result["display_title"], result.get("season"), result.get("episode"), result.get("episode_title")
+            )
+            result["_show_key"] = show_key
+            result["_ep_key"] = ep_key
 
             t_score = src.get("tmdb_score") or tvm.get("rating")
             if t_score:
@@ -1376,10 +1888,12 @@ class LiveEPGEnricher:
             except Exception:
                 pass
             result["_imdb_desc"] = cm.get("description", "") or ""
-            series_ov = src.get("overview") or result["_imdb_desc"] or tvm.get("summary") or ""
+            series_ov = src.get("overview") or (ai_syn if not result["episode_overview"] else "") or result["_imdb_desc"] or tvm.get("summary") or ""
             result["series_overview"] = series_ov
             result["_default_overview"] = series_ov
             result["enriched_desc"] = result["episode_overview"] or series_ov
+            if result["enriched_desc"] == ai_syn and ai_syn:
+                result["ai_text_used"] = True
             if src:
                 result["source_badges"].append("TMDB")
             if cm:
@@ -1390,15 +1904,29 @@ class LiveEPGEnricher:
         elif wiki:
             result["kind"] = "show"
             result["display_title"] = wiki.get("title") or search_title
-            result["enriched_desc"] = wiki.get("summary") or ""
+            if ai_syn:
+                result["enriched_desc"] = ai_syn
+                result["ai_text_used"] = True
+            else:
+                result["enriched_desc"] = wiki.get("summary") or ""
             if wiki.get("image"):
                 result["cover_url"] = wiki["image"]
                 result["backdrop_url"] = wiki.get("image_large") or wiki["image"]
             result["source_badges"].append(wiki.get("source", "Wikipedia"))
 
         else:
-            result["kind"] = "epg_only"
-            if guide_icon or ch_logo_icon:
+            if ai_res:
+                result["kind"] = "show"
+                if ai_syn:
+                    result["enriched_desc"] = ai_syn
+                    result["ai_text_used"] = True
+                if ai_imdb_hint.startswith("tt"):
+                    result["rpdb_poster"] = "https://api.ratingposterdb.com/t0-free-rpdb/imdb/poster-default/{}.jpg".format(ai_imdb_hint)
+                    result["cover_url"] = result["rpdb_poster"]
+                    result["backdrop_url"] = "https://images.metahub.space/background/medium/{}/img".format(ai_imdb_hint)
+            else:
+                result["kind"] = "epg_only"
+            if (guide_icon or ch_logo_icon) and not result.get("backdrop_url"):
                 result["backdrop_url"] = guide_icon or ch_logo_icon
             if not result["source_badges"]:
                 result["source_badges"].append("EPG Only")
@@ -1409,8 +1937,12 @@ class LiveEPGEnricher:
                 seen_b.append(b)
         result["source_badges"] = seen_b
 
+        if cached_show and cached_show.get("ratings"):
+            self._save_hierarchical(result, had_match=True)
+            return result, True
+
         if result["kind"] == "show":
-            self._save_to_cache(result, had_match=True)
+            self._save_hierarchical(result, had_match=True)
             return result, True
 
         return result, False
@@ -1433,7 +1965,7 @@ class LiveEPGEnricher:
         prefix_title = out.get("_prefix_title") or ""
         year = out.get("year") or ""
 
-        raw_lang = get_current_xstreamity_language_code()
+        raw_lang = get_effective_epg_language_code()
         fa_lang = "es" if raw_lang == "es" else "en"
         fetch_fa = bool(get_setting("ratings_fetch_fa", True))
         fetch_rt = bool(get_setting("ratings_fetch_rt", True)) and cur_kind in ("movie", "series", "episode")
@@ -1495,7 +2027,8 @@ class LiveEPGEnricher:
                 out["ratings"][RATING_SOURCE_RT_AUDIENCE] = "{}%".format(int(rt_res["rt_audience"]))
             out["_rt_desc"] = rt_res.get("rt_desc", "")
 
-        if not out.get("episode_overview") and cur_kind in ("movie", "series", "episode"):
+        # Keep AI text if AI specifically generated the localized text; otherwise follow desc_source
+        if not out.get("episode_overview") and not out.get("ai_text_used") and cur_kind in ("movie", "series", "episode"):
             d_src = str(get_setting("desc_source", DESC_SOURCE_TMDB) or DESC_SOURCE_TMDB)
             candidates = {
                 DESC_SOURCE_TMDB: out.get("_default_overview", ""),
@@ -1507,28 +2040,95 @@ class LiveEPGEnricher:
             if chosen:
                 out["enriched_desc"] = chosen
 
-        self._save_to_cache(out, had_match=(out.get("kind") != "epg_only"))
+        self._save_hierarchical(out, had_match=(out.get("kind") != "epg_only"))
         return out
 
-    def _save_to_cache(self, result, had_match=True):
-        cache_key = result.get("_cache_key")
-        if not cache_key:
+    def _save_hierarchical(self, result, had_match=True):
+        show_key = result.get("_show_key")
+        if not show_key:
             return
-        to_store = {k: v for k, v in result.items() if not k.startswith("_")}
+        ep_key = result.get("_ep_key") or ""
+        now = time.time()
         picon_u = result.get("picon_url", "")
-        has_art = any(to_store.get(k) for k in ("rpdb_poster", "episode_still_url", "fa_poster", "imdb_poster", "backdrop_url")) or (
-            bool(to_store.get("cover_url")) and to_store.get("cover_url") != picon_u
+        has_art = any(result.get(k) for k in ("rpdb_poster", "episode_still_url", "fa_poster", "imdb_poster", "backdrop_url")) or (
+            bool(result.get("cover_url")) and result.get("cover_url") != picon_u
         )
-        to_store["_v"] = CACHE_VERSION
-        to_store["_cached_at"] = time.time()
-        to_store["_ttl"] = LIVE_INFO_TTL_SHOW if (had_match and has_art) else LIVE_INFO_TTL_PARTIAL
+
+        show_rec = {
+            "show_key": show_key,
+            "kind": "series" if result.get("kind") == "episode" else result.get("kind", "show"),
+            "display_title": result.get("display_title", ""),
+            "original_title": result.get("original_title", ""),
+            "year": result.get("year", ""),
+            "genres": result.get("genres", ""),
+            "duration_text": result.get("duration_text", ""),
+            "certification": result.get("certification", ""),
+            "director": result.get("director", ""),
+            "cast": result.get("cast", ""),
+            "network": result.get("network", ""),
+            "series_overview": result.get("series_overview", ""),
+            "enriched_desc": result.get("enriched_desc", "") if not ep_key else result.get("series_overview", ""),
+            "ratings": dict(result.get("ratings") or {}),
+            "cover_url": result.get("cover_url", ""),
+            "rpdb_poster": result.get("rpdb_poster", ""),
+            "imdb_poster": result.get("imdb_poster", ""),
+            "fa_poster": result.get("fa_poster", ""),
+            "backdrop_url": result.get("backdrop_url", ""),
+            "logo_url": result.get("logo_url", ""),
+            "source_badges": list(result.get("source_badges") or []),
+            "ai_provider": result.get("ai_provider", ""),
+            "ai_text_used": bool(result.get("ai_text_used", False)) if not ep_key else False,
+            "_imdb_desc": result.get("_imdb_desc", ""),
+            "_fa_desc": result.get("_fa_desc", ""),
+            "_rt_desc": result.get("_rt_desc", ""),
+            "_default_overview": result.get("_default_overview", ""),
+            "_ai_verified": bool(result.get("_ai_verified", False)),
+            "created_at": now,
+            "last_accessed": now,
+        }
+        if not (had_match and has_art):
+            show_rec["_ttl_override"] = LIVE_INFO_TTL_PARTIAL
+
         with self._lock:
-            self._cache[cache_key] = to_store
+            existing_sh = self._shows.get(show_key)
+            if existing_sh:
+                show_rec["created_at"] = existing_sh.get("created_at", now)
+                if not show_rec["_ai_verified"] and existing_sh.get("_ai_verified"):
+                    show_rec["_ai_verified"] = True
+                    show_rec["ai_provider"] = show_rec["ai_provider"] or existing_sh.get("ai_provider", "")
+            self._shows[show_key] = show_rec
+
+            if ep_key:
+                ep_rec = {
+                    "ep_key": ep_key,
+                    "show_key": show_key,
+                    "season": result.get("season"),
+                    "episode": result.get("episode"),
+                    "episode_code": result.get("episode_code", ""),
+                    "episode_title": result.get("episode_title", ""),
+                    "episode_overview": result.get("episode_overview", ""),
+                    "episode_still_url": result.get("episode_still_url", ""),
+                    "ai_provider": result.get("ai_provider", ""),
+                    "ai_text_used": bool(result.get("ai_text_used", False)),
+                    "_ai_verified": bool(result.get("_ai_verified", False)),
+                    "created_at": now,
+                    "last_accessed": now,
+                }
+                existing_ep = self._episodes.get(ep_key)
+                if existing_ep:
+                    ep_rec["created_at"] = existing_ep.get("created_at", now)
+                self._episodes[ep_key] = ep_rec
+
         self._save_cache()
 
-    def enrich(self, context, manual_query=None, cancel_event=None, force_refresh=False, status_cb=None):
+    def enrich(self, context, manual_query=None, cancel_event=None, force_refresh=False, status_cb=None, allow_ai=True):
         res, complete = self.enrich_fast(
-            context, manual_query=manual_query, cancel_event=cancel_event, force_refresh=force_refresh, status_cb=status_cb
+            context,
+            manual_query=manual_query,
+            cancel_event=cancel_event,
+            force_refresh=force_refresh,
+            status_cb=status_cb,
+            allow_ai=allow_ai,
         )
         if res is None or complete:
             return res
