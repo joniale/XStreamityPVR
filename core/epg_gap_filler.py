@@ -20,11 +20,12 @@ from .tv_guide_providers import (
 )
 
 try:
-    from enigma import eEPGCache, eTimer
+    from enigma import eEPGCache, eServiceReference, eTimer
     from twisted.internet import reactor
     HAS_ENIGMA = True
 except ImportError:
     eEPGCache = None
+    eServiceReference = None
     eTimer = None
     reactor = None
     HAS_ENIGMA = False
@@ -130,7 +131,7 @@ class EPGGapFiller:
         self._lock = threading.RLock()
         self._ref_index = {}  # norm_name -> set(srefs)
         self._ref_index_ts = 0.0
-        self._pending_jobs = []  # list of (sref, list_of_event_dicts)
+        self._pending_jobs = []  # list of (sref_str, list_of_event_dicts)
         self._drain_timer = None
         self._draining = False
         self._batch_running = False
@@ -151,8 +152,7 @@ class EPGGapFiller:
             if key:
                 s = index.setdefault(key, set())
                 s.add(canon)
-                # Also keep raw_sref when it differs from canonical only if canonical had 0:0:0
-                if canon == raw_sref:
+                if canon != raw_sref:
                     s.add(raw_sref)
 
     def build_iptv_ref_index(self, force=False):
@@ -261,22 +261,31 @@ class EPGGapFiller:
                 refs.add(_canonicalize_iptv_sref(er))
         return list(refs)
 
-    def _inject_sref_on_main_thread(self, sref, candidate_events):
+    def _inject_sref_on_main_thread(self, sref_str, candidate_events):
         """
         MUST run on Enigma2 main thread.
         Reads existing events from eEPGCache first and ONLY inserts events that do NOT
         overlap any existing official event on that service_ref.
+        Uses eServiceReference instance to guarantee SWIG C++ compatibility.
         Returns (injected_count, preserved_count).
         """
-        if not HAS_ENIGMA or eEPGCache is None or not sref or not candidate_events:
+        if not HAS_ENIGMA or eEPGCache is None or eServiceReference is None or not sref_str or not candidate_events:
             return 0, 0
         epgcache = eEPGCache.getInstance()
         if epgcache is None:
             return 0, 0
 
+        try:
+            sref_obj = eServiceReference(str(sref_str).strip())
+        except Exception:
+            return 0, 0
+
         existing_intervals = []
         try:
-            raw_rows = epgcache.lookupEvent(["IBD", (sref, 0, -1, -1)]) or []
+            # Query standard Enigma2 4-tuple criteria
+            raw_rows = epgcache.lookupEvent(["IBD", (sref_str, -1, -1, -1)]) or []
+            if not raw_rows:
+                raw_rows = epgcache.lookupEvent(["IBD", (sref_obj, -1, -1, -1)]) or []
             for row in raw_rows:
                 if row and len(row) >= 3 and row[1] is not None and row[2]:
                     b = int(row[1])
@@ -314,7 +323,8 @@ class EPGGapFiller:
                 desc = str(ev.get("d", "") or "").strip()
                 cat_nr = int(_map_genre_nibble(ev.get("g", "")))
 
-                to_insert.append((s_ts, dur, title, sub, desc, cat_nr))
+                # Strict 6-element tuple: (start, duration, title, subtitle, description, category_id)
+                to_insert.append((int(s_ts), int(dur), str(title), str(sub), str(desc), int(cat_nr)))
                 accepted_intervals.append((s_ts, e_ts))
             except Exception:
                 continue
@@ -324,13 +334,16 @@ class EPGGapFiller:
 
         injected = 0
         try:
-            # Insert in chunks of 40 so each C++ call stays fast
+            # Pass eServiceReference instance directly as EPGImport OudeisImporter does
             for i in range(0, len(to_insert), 40):
                 chunk = tuple(to_insert[i : i + 40])
-                epgcache.importEvent(sref, chunk)
+                try:
+                    epgcache.importEvent(sref_obj, chunk)
+                except TypeError:
+                    epgcache.importEvent(sref_str, chunk)
                 injected += len(chunk)
         except Exception as e:
-            print("[XStreamityPVR][GapFiller] importEvent error on {}: {}".format(sref, e))
+            print("[XStreamityPVR][GapFiller] importEvent error on {}: {}".format(sref_str, e))
 
         return injected, preserved
 
@@ -370,8 +383,8 @@ class EPGGapFiller:
                     break
             finished_all = (len(self._pending_jobs) == 0)
 
-        for sref, events in batch:
-            inj, pres = self._inject_sref_on_main_thread(sref, events)
+        for sref_str, events in batch:
+            inj, pres = self._inject_sref_on_main_thread(sref_str, events)
             with self._lock:
                 self._batch_stats["channels"] += 1
                 self._batch_stats["injected"] += inj
@@ -420,7 +433,6 @@ class EPGGapFiller:
             return
 
         events = []
-        # 1. Single enriched current event (only if it has real start/end timestamps and orig EPG was empty)
         orig_title = str(enriched_result.get("orig_epg_title", "") or "").strip()
         s_ts = int(float(enriched_result.get("start_ts", 0) or 0))
         e_ts = int(float(enriched_result.get("end_ts", 0) or 0))
@@ -441,7 +453,7 @@ class EPGGapFiller:
         if ns > 0 and ne > ns and nt:
             events.append({"s": ns, "e": ne, "t": nt, "st": "", "d": nd, "g": genres})
 
-        # 2. Also grab full multi-day guide schedule for this channel if cached in TVGuideRepository
+        # Also grab full multi-day guide schedule for this channel if cached in TVGuideRepository
         try:
             lang = get_effective_epg_language_code()
             full_evs = TVGuideRepository.get_instance().get_channel_events(ch_name, fallback_lang=lang)
@@ -497,7 +509,6 @@ class EPGGapFiller:
                 jobs = []
                 for sref, names in sref_to_names.items():
                     best_evs = None
-                    # Prefer longest name variant first for accurate region inference
                     names_sorted = sorted(names, key=len, reverse=True)
                     for nm in names_sorted:
                         reg = reg_setting if reg_setting in ("es", "de") else infer_channel_region(nm, fallback_lang=lang)
