@@ -496,6 +496,7 @@ class TimerDaemon:
         now = time.time()
 
         # Once Enigma2 has finished loading epg.dat (~35s after boot), run automatic EPG gap-fill
+        # Skip if EPGImportHook already performed the startup gap-fill
         if not self._startup_gapfill_done and (time.monotonic() - self._started_at) >= 35.0:
             self._startup_gapfill_done = True
             self._last_gapfill_ts = time.monotonic()
