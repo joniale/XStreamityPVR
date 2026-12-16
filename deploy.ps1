@@ -122,7 +122,7 @@ Remove-Item $TempZip -Force -ErrorAction SilentlyContinue
 
 $RemoteCmd = "python3 -m zipfile -e /tmp/xspvr_sync.zip $RemotePath && rm -f /tmp/xspvr_sync.zip && python3 -m compileall -q $RemotePath"
 if ($Restart) {
-    $RemoteCmd += " && echo Restarting_Enigma2 && init 4 && sleep 3 && killall -9 enigma2 2>/dev/null; init 3"
+    $RemoteCmd += " && echo Restarting_Enigma2 && init 4 && sleep 3 && killall -9 enigma2 2>/dev/null; sleep 1 && init 3"
 }
 
 Write-Host "Extracting & compiling .pyc on receiver..." -ForegroundColor Cyan

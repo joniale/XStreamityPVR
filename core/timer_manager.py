@@ -469,6 +469,7 @@ class TimerDaemon:
         self._last_alt_epg_check = 0.0
         self._started_at = time.monotonic()
         self._startup_gapfill_done = False
+        self._last_gapfill_ts = time.monotonic()
 
     def start(self, session=None):
         if session is not None:
@@ -497,12 +498,30 @@ class TimerDaemon:
         # Once Enigma2 has finished loading epg.dat (~35s after boot), run automatic EPG gap-fill
         if not self._startup_gapfill_done and (time.monotonic() - self._started_at) >= 35.0:
             self._startup_gapfill_done = True
+            self._last_gapfill_ts = time.monotonic()
             try:
                 if get_setting("openvix_epg_gapfill_mode", EPG_GAPFILL_AUTO) == EPG_GAPFILL_AUTO:
+                    from .tv_guide_providers import TVGuideRepository
                     from .epg_gap_filler import EPGGapFiller
-                    EPGGapFiller.get_instance().fill_all_bouquet_gaps_async(respect_setting=True)
+                    triggered = TVGuideRepository.get_instance().schedule_background_refresh_if_due(force=False)
+                    if not triggered:
+                        EPGGapFiller.get_instance().fill_all_bouquet_gaps_async(respect_setting=True)
             except Exception as e:
                 print("[XStreamityPVR][TimerDaemon] Startup gap-fill error:", e)
+
+        # Regular periodic gap-fill every configured N hours (0 = boot & post-EPGImport only)
+        gap_hours = int(get_setting("gapfill_interval_hours", 6) or 0)
+        if self._startup_gapfill_done and gap_hours > 0 and (time.monotonic() - self._last_gapfill_ts) >= (gap_hours * 3600.0):
+            self._last_gapfill_ts = time.monotonic()
+            try:
+                if get_setting("openvix_epg_gapfill_mode", EPG_GAPFILL_AUTO) == EPG_GAPFILL_AUTO:
+                    from .tv_guide_providers import TVGuideRepository
+                    from .epg_gap_filler import EPGGapFiller
+                    triggered = TVGuideRepository.get_instance().schedule_background_refresh_if_due(force=False)
+                    if not triggered:
+                        EPGGapFiller.get_instance().fill_all_bouquet_gaps_async(respect_setting=True)
+            except Exception as e:
+                print("[XStreamityPVR][TimerDaemon] Periodic gap-fill error:", e)
 
         # Periodically evaluate AutoTimer rules every 15 minutes
         if now - self._last_autotimer_eval >= 900.0:

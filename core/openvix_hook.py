@@ -2,7 +2,7 @@
 import time
 from urllib.parse import unquote
 
-from enigma import eEPGCache, eServiceReference
+from enigma import eEPGCache, eServiceReference, eTimer
 from Screens.MessageBox import MessageBox
 from ServiceReference import ServiceReference
 import Tools.Notifications as Notifications
@@ -10,9 +10,11 @@ import Tools.Notifications as Notifications
 from .connection_manager import ConnectionManager
 from .live_pvr_helpers import handle_live_record_menu, open_live_extra_info_from_sref, start_buffer_record_play
 from .live_pvr_session import LivePVRSessionManager
-from .pvr_config import SAFE_MODE_ALWAYS, get_setting
+from .pvr_config import EPG_GAPFILL_AUTO, SAFE_MODE_ALWAYS, get_setting
 
 _INSTALLED = False
+_EPGIMPORT_HOOKED = False
+_POST_EPGI_TIMERS = []
 
 
 def extract_iptv_info_from_sref(sref):
@@ -151,8 +153,71 @@ def _patch_live_instances(rec_wrapper, epgsearch_wrapper, imdb_wrapper, provider
         print("[XStreamityPVR][OpenViXHook] Patch ChannelSelection note:", e)
 
 
+def _install_epgimport_post_hook():
+    """
+    Hook OpenViX EPGImport's doneImport() completion callback in RAM so that
+    whenever EPGImport finishes (scheduled, boot, or manual), XStreamityPVR
+    automatically fills only empty EPG slots across all days (0 IPTV connections).
+    """
+    global _EPGIMPORT_HOOKED
+    if _EPGIMPORT_HOOKED:
+        return
+    try:
+        from Plugins.Extensions.EPGImport import plugin as epgi_plugin
+        orig_done = getattr(epgi_plugin, "doneImport", None)
+        if orig_done is None:
+            return
+
+        def _schedule_post_epgimport_gapfill():
+            if get_setting("openvix_epg_gapfill_mode", EPG_GAPFILL_AUTO) != EPG_GAPFILL_AUTO:
+                return
+            t = eTimer()
+            _POST_EPGI_TIMERS.append(t)
+
+            def _fire():
+                try:
+                    if t in _POST_EPGI_TIMERS:
+                        _POST_EPGI_TIMERS.remove(t)
+                    t.stop()
+                except Exception:
+                    pass
+                try:
+                    from .epg_gap_filler import EPGGapFiller
+                    from .tv_guide_providers import TVGuideRepository
+                    repo = TVGuideRepository.get_instance()
+                    triggered = repo.schedule_background_refresh_if_due(force=False)
+                    if not triggered:
+                        EPGGapFiller.get_instance().fill_all_bouquet_gaps_async(respect_setting=True)
+                    print("[XStreamityPVR][EPGImportHook] Auto post-EPGImport multi-day gap-fill triggered (bg_refresh={}).".format(triggered))
+                except Exception as e:
+                    print("[XStreamityPVR][EPGImportHook] Post-gapfill error:", e)
+
+            t.callback.append(_fire)
+            t.start(3000, True)
+
+        def _hooked_doneImport(*args, **kwargs):
+            res = orig_done(*args, **kwargs)
+            reboot = args[0] if args else kwargs.get("reboot", False)
+            if not reboot:
+                _schedule_post_epgimport_gapfill()
+            return res
+
+        epgi_plugin.doneImport = _hooked_doneImport
+        epgi_inst = getattr(epgi_plugin, "epgimport", None)
+        if epgi_inst is not None and getattr(epgi_inst, "onDone", None) is orig_done:
+            epgi_inst.onDone = _hooked_doneImport
+
+        _EPGIMPORT_HOOKED = True
+        print("[XStreamityPVR][OpenViXHook] EPGImport post-import auto gap-fill hook installed.")
+    except ImportError:
+        pass
+    except Exception as e:
+        print("[XStreamityPVR][OpenViXHook] EPGImport hook note:", e)
+
+
 def install_openvix_hooks(session):
     global _INSTALLED
+    _install_epgimport_post_hook()
     if _INSTALLED:
         return
 
@@ -259,7 +324,6 @@ def install_openvix_hooks(session):
 
                     if sref is not None:
                         flags = getattr(sref, "flags", 0)
-                        # Only handle playable channels (ignore directories / markers)
                         if not (flags & (eServiceReference.flagDirectory | 7)):
                             open_live_extra_info_from_sref(sess, sref)
                             return

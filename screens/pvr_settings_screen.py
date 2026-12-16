@@ -141,7 +141,7 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         self.bgPrecacheCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("live_info_bg_precache", True))))
 
         gap_choices = [
-            (EPG_GAPFILL_AUTO, "Automatic + On-Demand (Fill empty slots only, never overwrite)"),
+            (EPG_GAPFILL_AUTO, "Automatic + Post-EPGImport + Periodic (Empty slots only)"),
             (EPG_GAPFILL_ONDEMAND, "On-Demand Only (When opening Extra Info / zapping)"),
             (EPG_GAPFILL_DISABLED, "Disabled (Never write to OpenViX eEPGCache)"),
         ]
@@ -149,6 +149,17 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         if cur_gap not in [c[0] for c in gap_choices]:
             cur_gap = EPG_GAPFILL_AUTO
         self.gapFillModeCfg = NoSave(ConfigSelection(default=cur_gap, choices=gap_choices))
+
+        gap_int_choices = [
+            ("6", "Every 6 hours + Boot + Post-EPGImport (Recommended)"),
+            ("12", "Every 12 hours + Boot + Post-EPGImport"),
+            ("24", "Every 24 hours + Boot + Post-EPGImport"),
+            ("0", "Boot & Post-EPGImport only"),
+        ]
+        cur_gint = str(int(self.pvr_cfg.get("gapfill_interval_hours", 6) or 0))
+        if cur_gint not in [c[0] for c in gap_int_choices]:
+            cur_gint = "6"
+        self.gapFillIntervalCfg = NoSave(ConfigSelection(default=cur_gint, choices=gap_int_choices))
 
         ret_choices = [
             ("7", "1 Week (7 days without re-airing)"),
@@ -256,14 +267,14 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         self.tvGuideRegionCfg = NoSave(ConfigSelection(default=cur_reg, choices=region_choices))
 
         refresh_choices = [
-            ("7", "Weekly (Every 7 days - Recommended)"),
+            ("1", "Daily (Every 24 hours - Recommended for multi-day)"),
             ("3", "Every 3 days"),
-            ("1", "Daily (Every 24 hours)"),
+            ("7", "Weekly (Every 7 days)"),
             ("0", "Manual only (Never auto-refresh)"),
         ]
-        cur_ref = str(int(self.pvr_cfg.get("alt_epg_refresh_days", 7) or 0))
+        cur_ref = str(int(self.pvr_cfg.get("alt_epg_refresh_days", 1) or 0))
         if cur_ref not in [c[0] for c in refresh_choices]:
-            cur_ref = "7"
+            cur_ref = "1"
         self.altEpgRefreshDaysCfg = NoSave(ConfigSelection(default=cur_ref, choices=refresh_choices))
         self.altEpgAutoBgCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("alt_epg_auto_bg", True))))
         self.liveInfoAutoScrollCfg = NoSave(ConfigSelectionNumber(0, 20, 2, default=int(self.pvr_cfg.get("live_info_autoscroll_sec", 6) or 0)))
@@ -326,6 +337,7 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         self.list = [
             getConfigListEntry("Backup & Restore (Export/Import Playlists, Keys & Plugins):", self.backupActionCfg),
             getConfigListEntry("OpenViX Central EPG Gap-Filler (Empty Slots Only):", self.gapFillModeCfg),
+            getConfigListEntry("OpenViX EPG Gap-Fill Periodic Schedule:", self.gapFillIntervalCfg),
             getConfigListEntry("Run OpenViX EPG Gap-Fill Now (0 IPTV conn):", self.gapFillNowCfg),
             getConfigListEntry("Cache, EPG & Picons Storage (avoid waking HDD):", self.cacheStorageCfg),
             getConfigListEntry("Background Pre-Cache Extra EPG on Channel Visit:", self.bgPrecacheCfg),
@@ -542,6 +554,7 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
 
     def save(self):
         self.pvr_cfg["openvix_epg_gapfill_mode"] = self.gapFillModeCfg.value
+        self.pvr_cfg["gapfill_interval_hours"] = int(self.gapFillIntervalCfg.value)
         self.pvr_cfg["cache_storage_mode"] = self.cacheStorageCfg.value
         self.pvr_cfg["live_info_bg_precache"] = bool(self.bgPrecacheCfg.value)
         self.pvr_cfg["epg_cache_retention_days"] = int(self.retentionCfg.value)
