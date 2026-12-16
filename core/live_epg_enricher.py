@@ -34,6 +34,7 @@ from .pvr_config import (
     DESC_SOURCE_IMDB,
     DESC_SOURCE_RT,
     DESC_SOURCE_TMDB,
+    EPG_GAPFILL_DISABLED,
     ETC_DIR,
     HDD_CACHE_DIR,
     RATING_SOURCE_FA,
@@ -699,6 +700,20 @@ class LiveEPGEnricher:
             sess.mount("https://", adapter)
             self._thread_local.http_session = sess
         return sess
+
+    def _trigger_gap_fill(self, result, ctx):
+        try:
+            if get_setting("openvix_epg_gapfill_mode", "auto") == EPG_GAPFILL_DISABLED:
+                return
+            if not result or str(result.get("orig_epg_title", "") or "").strip():
+                return
+            if result.get("epg_source") in (None, "none"):
+                return
+            from .epg_gap_filler import EPGGapFiller
+            extra_srefs = (ctx or {}).get("service_refs")
+            EPGGapFiller.get_instance().fill_from_live_enricher(result, extra_srefs=extra_srefs, respect_setting=True)
+        except Exception as e:
+            print("[XStreamityPVR][LiveEnricher] gap-fill note:", e)
 
     # ------------------------------------------------------------------
     # Layer 2: Priority AI EPG Assistant with Dynamic Groq Failover
@@ -2145,7 +2160,9 @@ class LiveEPGEnricher:
                 c_show, c_ep = self._lookup_hierarchical_cache(show_key, ep_key, require_complete=True)
             if c_show and (not ep_key or c_ep):
                 self._save_cache()
-                return self._merge_show_and_ep(c_show, c_ep, live_ctx), True
+                merged = self._merge_show_and_ep(c_show, c_ep, live_ctx)
+                self._trigger_gap_fill(merged, ctx)
+                return merged, True
             if c_show and ep_key and not c_ep:
                 cached_show = c_show
 
@@ -2249,6 +2266,8 @@ class LiveEPGEnricher:
             parsed, prov_data, live_ctx, lang_code, source_badges, ai_res=ai_res, cached_show=cached_show, guide_genre=guide_genre
         )
         result["_alias_key"] = alias_key
+
+        self._trigger_gap_fill(result, ctx)
 
         if cached_show and cached_show.get("ratings"):
             self._save_hierarchical(result, had_match=True)

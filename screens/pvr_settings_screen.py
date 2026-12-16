@@ -18,6 +18,7 @@ from Screens.ChoiceBox import ChoiceBox
 from Screens.MessageBox import MessageBox
 from Screens.Screen import Screen
 from Screens.VirtualKeyBoard import VirtualKeyBoard
+import Tools.Notifications as Notifications
 
 try:
     from Screens.LocationBox import LocationBox
@@ -38,6 +39,9 @@ from ..core.pvr_config import (
     DESC_SOURCE_IMDB,
     DESC_SOURCE_RT,
     DESC_SOURCE_TMDB,
+    EPG_GAPFILL_AUTO,
+    EPG_GAPFILL_DISABLED,
+    EPG_GAPFILL_ONDEMAND,
     PVR_ROOT_DIR,
     QUEUE_AUTOSTART_ASK,
     QUEUE_AUTOSTART_AUTO,
@@ -82,7 +86,7 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         self.pvr_cfg = load_pvr_settings()
 
         self["title"] = Label("PVR & Download Settings")
-        self["hint"] = Label("OK: edit/open Backup & Restore. [0]: Backup & Restore. YELLOW: Cache Cleanup. BLUE: Alt TV Guide. GREEN: Save.")
+        self["hint"] = Label("OK: edit/run action. [0]: Backup & Restore. YELLOW: Cache Cleanup. BLUE: Alt TV Guide. GREEN: Save.")
         self["HelpWindow"] = Pixmap()
         self["HelpWindow"].hide()
         self["key_red"] = Label("Cancel")
@@ -115,6 +119,7 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
 
     def _initConfig(self):
         self.backupActionCfg = NoSave(ConfigSelection(default="open", choices=[("open", "Press OK to Open Export / Import Tool")]))
+        self.gapFillNowCfg = NoSave(ConfigSelection(default="run", choices=[("run", "Press OK to Fill Empty OpenViX EPG Slots Now")]))
 
         rec_dir = str(self.pvr_cfg.get("record_dir", PVR_ROOT_DIR) or PVR_ROOT_DIR)
         dl_dir = str(self.pvr_cfg.get("download_dir", PVR_ROOT_DIR) or PVR_ROOT_DIR)
@@ -134,6 +139,16 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
             cur_cstorage = CACHE_STORAGE_USB
         self.cacheStorageCfg = NoSave(ConfigSelection(default=cur_cstorage, choices=cache_choices))
         self.bgPrecacheCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("live_info_bg_precache", True))))
+
+        gap_choices = [
+            (EPG_GAPFILL_AUTO, "Automatic + On-Demand (Fill empty slots only, never overwrite)"),
+            (EPG_GAPFILL_ONDEMAND, "On-Demand Only (When opening Extra Info / zapping)"),
+            (EPG_GAPFILL_DISABLED, "Disabled (Never write to OpenViX eEPGCache)"),
+        ]
+        cur_gap = str(self.pvr_cfg.get("openvix_epg_gapfill_mode", EPG_GAPFILL_AUTO))
+        if cur_gap not in [c[0] for c in gap_choices]:
+            cur_gap = EPG_GAPFILL_AUTO
+        self.gapFillModeCfg = NoSave(ConfigSelection(default=cur_gap, choices=gap_choices))
 
         ret_choices = [
             ("7", "1 Week (7 days without re-airing)"),
@@ -310,6 +325,8 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
 
         self.list = [
             getConfigListEntry("Backup & Restore (Export/Import Playlists, Keys & Plugins):", self.backupActionCfg),
+            getConfigListEntry("OpenViX Central EPG Gap-Filler (Empty Slots Only):", self.gapFillModeCfg),
+            getConfigListEntry("Run OpenViX EPG Gap-Fill Now (0 IPTV conn):", self.gapFillNowCfg),
             getConfigListEntry("Cache, EPG & Picons Storage (avoid waking HDD):", self.cacheStorageCfg),
             getConfigListEntry("Background Pre-Cache Extra EPG on Channel Visit:", self.bgPrecacheCfg),
             getConfigListEntry("Extra EPG Cache Retention (Shows & Episodes):", self.retentionCfg),
@@ -349,6 +366,46 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         from .backup_restore_screen import BackupRestoreScreen
         self.session.open(BackupRestoreScreen)
 
+    def runGapFillNow(self):
+        from ..core.epg_gap_filler import EPGGapFiller
+        from ..core.tv_guide_providers import TVGuideRepository
+
+        repo = TVGuideRepository.get_instance()
+        stats = repo.get_total_cache_stats()
+        if stats.get("count", 0) == 0:
+            self.session.open(
+                MessageBox,
+                "Alternative TV Guide cache is empty.\nPress BLUE ('Update Alt TV Guide Now') first, wait ~10s, then run Gap-Fill.",
+                MessageBox.TYPE_INFO,
+                timeout=6,
+            )
+            return
+
+        def _on_finished(res):
+            if res.get("busy"):
+                msg = "OpenViX EPG Gap-Fill is already running in background."
+            else:
+                msg = (
+                    "OpenViX Central EPG Gap-Fill Complete!\n\n"
+                    "• IPTV refs checked: {channels}\n"
+                    "• New events added to empty slots: {injected}\n"
+                    "• Existing official events preserved untouched: {preserved}"
+                ).format(
+                    channels=res.get("channels", 0),
+                    injected=res.get("injected", 0),
+                    preserved=res.get("preserved", 0),
+                )
+            Notifications.AddNotification(MessageBox, msg, MessageBox.TYPE_INFO, timeout=8)
+
+        EPGGapFiller.get_instance().fill_all_bouquet_gaps_async(on_done=_on_finished, respect_setting=False)
+        self.session.open(
+            MessageBox,
+            "Scanning IPTV bouquets and filling empty OpenViX EPG slots in background...\n"
+            "Official server/DVB EPG will NEVER be overwritten.",
+            MessageBox.TYPE_INFO,
+            timeout=4,
+        )
+
     def handleOk(self):
         curr = self["config"].getCurrent()
         if not curr:
@@ -356,6 +413,9 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         cfg_item = curr[1]
         if cfg_item is self.backupActionCfg:
             self.openBackupRestore()
+            return
+        if cfg_item is self.gapFillNowCfg:
+            self.runGapFillNow()
             return
         if isinstance(cfg_item, ConfigDirectory) and LocationBox is not None:
             init_dir = cfg_item.value
@@ -481,6 +541,7 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         )
 
     def save(self):
+        self.pvr_cfg["openvix_epg_gapfill_mode"] = self.gapFillModeCfg.value
         self.pvr_cfg["cache_storage_mode"] = self.cacheStorageCfg.value
         self.pvr_cfg["live_info_bg_precache"] = bool(self.bgPrecacheCfg.value)
         self.pvr_cfg["epg_cache_retention_days"] = int(self.retentionCfg.value)
@@ -509,7 +570,7 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         self.pvr_cfg["queue_autostart_mode"] = self.autostartCfg.value
         self.pvr_cfg["auto_remove_completed_queue"] = bool(self.autoRemoveDoneCfg.value)
         self.pvr_cfg["intercept_openvix_iptv_rec"] = bool(self.interceptOpenViXCfg.value)
-        self.liveCompCfg = self.liveCompCfg.value
+        self.pvr_cfg["live_record_compression"] = self.liveCompCfg.value
         self.pvr_cfg["release_delay_sec"] = float(self.releaseDelayCfg.value)
         self.pvr_cfg["buffer_countdown_sec"] = max(12, int(self.bufferSecCfg.value))
         self.pvr_cfg["max_record_minutes"] = int(self.maxRecMinCfg.value)

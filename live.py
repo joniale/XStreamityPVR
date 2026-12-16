@@ -1134,6 +1134,7 @@ class XStreamity_Live_Categories(Screen):
             ch_name = str(cur[0]).strip()
             stream_id = str(cur[4]).strip() if len(cur) > 4 else ""
             picon_url = str(cur[5]).strip() if len(cur) > 5 else ""
+            sref_str = str(cur[7]).strip() if len(cur) > 7 else ""
             idx = self["main_list"].getIndex()
             epg_title = ""
             epg_desc = ""
@@ -1163,6 +1164,7 @@ class XStreamity_Live_Categories(Screen):
                 "next_start_ts": end_ts,
                 "next_end_ts": 0.0,
                 "picon_url": picon_url,
+                "service_refs": [sref_str] if sref_str else [],
             })
         except Exception:
             pass
@@ -2126,7 +2128,7 @@ class XStreamity_Live_Categories(Screen):
                                     channel[20] = stop_ts
 
                                     break
-                    else:
+                    if not channel[10]:
                         self.eventslist = []
                         serviceref = channel[8]
 
@@ -2198,6 +2200,34 @@ class XStreamity_Live_Categories(Screen):
                                         elif alt_sched.get("end_ts"):
                                             ch[12] = str(time.strftime("%H:%M", time.localtime(alt_sched["end_ts"])))
                                             ch[20] = int(alt_sched["end_ts"])
+                            try:
+                                from .core.epg_gap_filler import EPGGapFiller
+                                from .core.pvr_config import EPG_GAPFILL_DISABLED, get_setting
+                                if get_setting("openvix_epg_gapfill_mode", "auto") != EPG_GAPFILL_DISABLED:
+                                    gf = EPGGapFiller.get_instance()
+                                    for ch in self.list2:
+                                        alt_sched = batch_map.get(ch[1])
+                                        if alt_sched and alt_sched.get("title"):
+                                            gf.fill_from_live_enricher(
+                                                {
+                                                    "channel_name": ch[1],
+                                                    "orig_epg_title": "",
+                                                    "epg_source": alt_sched.get("source", "TV Guide"),
+                                                    "display_title": alt_sched["title"],
+                                                    "epg_title": alt_sched["title"],
+                                                    "epg_desc": alt_sched.get("desc", ""),
+                                                    "start_ts": alt_sched.get("start_ts", 0),
+                                                    "end_ts": alt_sched.get("end_ts", 0),
+                                                    "next_title": alt_sched.get("next_title", ""),
+                                                    "next_desc": alt_sched.get("next_desc", ""),
+                                                    "next_start_ts": alt_sched.get("next_start_ts", 0),
+                                                    "next_end_ts": alt_sched.get("next_end_ts", 0),
+                                                },
+                                                extra_srefs=[ch[8]] if ch[8] else None,
+                                                respect_setting=True,
+                                            )
+                            except Exception:
+                                pass
                         elif repo.is_staging_active() and self._alt_epg_retry_count < 6:
                             self._alt_epg_retry_count += 1
                             self._alt_epg_retry_timer.start(2500, True)
@@ -2482,6 +2512,7 @@ class XStreamity_Live_Categories(Screen):
         stream_url = str(cur[3]).strip() if len(cur) > 3 else ""
         stream_id = str(cur[4]).strip() if len(cur) > 4 else ""
         picon_url = str(cur[5]).strip() if len(cur) > 5 else ""
+        sref_str = str(cur[7]).strip() if len(cur) > 7 else ""
         current_index = self["main_list"].getIndex()
 
         epg_title = ""
@@ -2531,6 +2562,7 @@ class XStreamity_Live_Categories(Screen):
             "next_start_ts": next_start,
             "next_end_ts": next_end,
             "picon_url": picon_url,
+            "service_refs": [sref_str] if sref_str else [],
             "xtream_short_epg_fn": build_xtream_short_epg_fetcher(glob.active_playlist, stream_id),
         }
         next_ctx = None

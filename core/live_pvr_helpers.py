@@ -512,6 +512,7 @@ def open_live_extra_info_from_sref(session, sref, on_done=None):
     except Exception:
         pass
 
+    sref_list = [ref_str] if ref_str else []
     now_ctx = {
         "channel_name": ch_name,
         "epg_title": now_title,
@@ -523,6 +524,7 @@ def open_live_extra_info_from_sref(session, sref, on_done=None):
         "next_start_ts": next_start,
         "next_end_ts": next_end,
         "picon_url": picon_path,
+        "service_refs": sref_list,
     }
     next_ctx = None
     if next_title:
@@ -533,6 +535,7 @@ def open_live_extra_info_from_sref(session, sref, on_done=None):
             "start_ts": next_start,
             "end_ts": next_end,
             "picon_url": picon_path,
+            "service_refs": sref_list,
         }
 
     if iptv_info and get_setting("intercept_openvix_iptv_rec", False):

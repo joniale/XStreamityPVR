@@ -13,6 +13,7 @@ from .download_queue import DownloadQueueManager
 from .live_pvr_session import LivePVRSessionManager
 from .pvr_config import (
     AUTOTIMERS_FILE,
+    EPG_GAPFILL_AUTO,
     TIMERS_FILE,
     USB_DIR,
     atomic_write_json,
@@ -466,6 +467,8 @@ class TimerDaemon:
         self._pending_conflict_timer_id = None
         self._last_autotimer_eval = 0.0
         self._last_alt_epg_check = 0.0
+        self._started_at = time.monotonic()
+        self._startup_gapfill_done = False
 
     def start(self, session=None):
         if session is not None:
@@ -473,6 +476,7 @@ class TimerDaemon:
         if self._running or self._timer is None:
             return
         self._running = True
+        self._started_at = time.monotonic()
         self._timer.callback.append(self.tick)
         self._timer.start(10000, False)
         print("[XStreamityPVR][TimerDaemon] Started background scheduler.")
@@ -489,6 +493,16 @@ class TimerDaemon:
         if not self._running:
             return
         now = time.time()
+
+        # Once Enigma2 has finished loading epg.dat (~35s after boot), run automatic EPG gap-fill
+        if not self._startup_gapfill_done and (time.monotonic() - self._started_at) >= 35.0:
+            self._startup_gapfill_done = True
+            try:
+                if get_setting("openvix_epg_gapfill_mode", EPG_GAPFILL_AUTO) == EPG_GAPFILL_AUTO:
+                    from .epg_gap_filler import EPGGapFiller
+                    EPGGapFiller.get_instance().fill_all_bouquet_gaps_async(respect_setting=True)
+            except Exception as e:
+                print("[XStreamityPVR][TimerDaemon] Startup gap-fill error:", e)
 
         # Periodically evaluate AutoTimer rules every 15 minutes
         if now - self._last_autotimer_eval >= 900.0:

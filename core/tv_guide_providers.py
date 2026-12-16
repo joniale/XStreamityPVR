@@ -24,7 +24,15 @@ try:
 except Exception:
     pass
 
-from .pvr_config import ETC_DIR, HDD_CACHE_DIR, USB_DIR, format_bytes, get_cache_root_dir, get_setting
+from .pvr_config import (
+    EPG_GAPFILL_AUTO,
+    ETC_DIR,
+    HDD_CACHE_DIR,
+    USB_DIR,
+    format_bytes,
+    get_cache_root_dir,
+    get_setting,
+)
 
 try:
     urllib3_cn.allowed_gai_family = lambda: socket.AF_INET
@@ -60,11 +68,19 @@ _CHANNEL_ALIASES = {
     # Spain
     "tve 1": "la 1",
     "tve1": "la 1",
+    "tve la 1": "la 1",
+    "tve la1": "la 1",
     "la1": "la 1",
     "la primera": "la 1",
     "tve 2": "la 2",
     "tve2": "la 2",
+    "tve la 2": "la 2",
+    "tve la2": "la 2",
     "la2": "la 2",
+    "tv3 catalunya": "tv3",
+    "tv3": "tv3",
+    "tve internacional europa": "tve internacional",
+    "tve internacional": "tve internacional",
     "a3": "antena 3",
     "antena3": "antena 3",
     "tele 5": "telecinco",
@@ -237,7 +253,7 @@ def infer_channel_region(channel_name, fallback_lang="en"):
     es_markers = {
         "la 1", "la 2", "antena 3", "cuatro", "telecinco", "lasexta", "24 horas",
         "tdp", "vamos", "fdf", "energy", "divinity", "bemad", "neox", "nova", "mega",
-        "atreseries", "clan", "paramount", "13tv", "dkiss", "ten",
+        "atreseries", "clan", "paramount", "13tv", "dkiss", "ten", "tv3",
     }
     if norm in de_markers or any(norm.startswith(m) for m in ("sky ", "ard ", "zdf", "rtl", "sat 1", "prosieben")):
         return "de"
@@ -625,16 +641,25 @@ class TVGuideRepository:
             self._staging_active.add(key)
 
         def _worker():
+            bundle = None
             try:
                 if key == "es_tdt":
-                    self._build_tdt_to_staging()
+                    bundle = self._build_tdt_to_staging()
                 elif key == "epgshare_es":
-                    self._build_epgshare_to_staging("es")
+                    bundle = self._build_epgshare_to_staging("es")
                 elif key == "epgshare_de":
-                    self._build_epgshare_to_staging("de")
+                    bundle = self._build_epgshare_to_staging("de")
             finally:
                 with self._lock:
                     self._staging_active.discard(key)
+                    still_active = len(self._staging_active) > 0
+            if bundle is not None and not still_active:
+                try:
+                    if get_setting("openvix_epg_gapfill_mode", EPG_GAPFILL_AUTO) == EPG_GAPFILL_AUTO:
+                        from .epg_gap_filler import EPGGapFiller
+                        EPGGapFiller.get_instance().fill_all_bouquet_gaps_async(respect_setting=True)
+                except Exception as e:
+                    print("[XStreamityPVR][TVGuide] post-staging gap-fill note:", e)
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -709,6 +734,34 @@ class TVGuideRepository:
                 if cand and icons.get(cand):
                     return icons[cand]
         return ""
+
+    def get_channel_events(self, channel_name, region_hint="auto", fallback_lang="en"):
+        """Non-blocking lookup returning the full cached event list for a channel."""
+        cfg_snap = self._get_cached_settings()
+        if cfg_snap["region"] == "disabled" or not channel_name:
+            return []
+        norm_ch = normalize_channel_name(channel_name)
+        if not norm_ch:
+            return []
+
+        reg = region_hint if region_hint in ("es", "de") else (
+            cfg_snap["region"] if cfg_snap["region"] in ("es", "de") else infer_channel_region(channel_name, fallback_lang=fallback_lang)
+        )
+        if reg == "es":
+            order = ("es_tdt", "epgshare_es")
+        elif reg == "de":
+            order = ("epgshare_de",)
+        else:
+            order = ("epgshare_de", "es_tdt", "epgshare_es")
+
+        for bkey in order:
+            bundle = self._get_bundle_nonblocking(bkey, allow_initial_sync=False)
+            if not bundle:
+                continue
+            entry = self._lookup_in_bundle(bundle, norm_ch, fuzzy=False)
+            if entry and entry[1]:
+                return entry[1]
+        return []
 
     def _lookup_in_bundle(self, bundle, norm_ch, fuzzy=False):
         if not bundle or not norm_ch:

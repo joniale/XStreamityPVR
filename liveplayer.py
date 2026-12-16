@@ -417,6 +417,7 @@ class XStreamity_StreamPlayer(
         channel_name = "Live IPTV"
         stream_id = ""
         picon_url = ""
+        service_ref = ""
         epg_title = ""
         epg_desc = ""
         start_ts = 0.0
@@ -428,6 +429,7 @@ class XStreamity_StreamPlayer(
             channel_name = str(cur_ch[0]).strip()
             stream_id = str(cur_ch[4]) if len(cur_ch) > 4 else ""
             picon_url = str(cur_ch[5]) if len(cur_ch) > 5 else ""
+            service_ref = str(cur_ch[7]).strip() if len(cur_ch) > 7 else ""
         except Exception:
             pass
         try:
@@ -441,12 +443,12 @@ class XStreamity_StreamPlayer(
                 end_ts = float(epg_row[10] or 0) if len(epg_row) > 10 and epg_row[10] else 0.0
         except Exception:
             pass
-        return channel_name, stream_id, picon_url, epg_title, epg_desc, start_ts, end_ts, next_title, next_desc
+        return channel_name, stream_id, picon_url, service_ref, epg_title, epg_desc, start_ts, end_ts, next_title, next_desc
 
     def _enqueueBgPrecache(self):
         try:
             from .core.live_epg_enricher import LiveEPGEnricher
-            channel_name, stream_id, picon_url, epg_title, epg_desc, start_ts, end_ts, next_title, next_desc = self._buildCurrentExtraContext()
+            channel_name, stream_id, picon_url, service_ref, epg_title, epg_desc, start_ts, end_ts, next_title, next_desc = self._buildCurrentExtraContext()
             pi = (glob.active_playlist or {}).get("playlist_info", {}) or {}
             pl_info = (glob.active_playlist or {}).get("player_info", {}) or {}
             LiveEPGEnricher.get_instance().enqueue_background_precache({
@@ -463,13 +465,15 @@ class XStreamity_StreamPlayer(
                 "next_start_ts": end_ts,
                 "next_end_ts": 0.0,
                 "picon_url": picon_url,
+                "service_refs": [service_ref] if service_ref else [],
             })
         except Exception:
             pass
 
     def openLiveExtraInfo(self):
-        channel_name, stream_id, picon_url, epg_title, epg_desc, start_ts, end_ts, next_title, next_desc = self._buildCurrentExtraContext()
+        channel_name, stream_id, picon_url, service_ref, epg_title, epg_desc, start_ts, end_ts, next_title, next_desc = self._buildCurrentExtraContext()
         from .core.live_pvr_helpers import build_xtream_short_epg_fetcher, open_live_extra_info
+        srefs = [service_ref] if service_ref else []
         now_ctx = {
             "channel_name": channel_name,
             "epg_title": epg_title,
@@ -481,6 +485,7 @@ class XStreamity_StreamPlayer(
             "next_start_ts": end_ts,
             "next_end_ts": 0.0,
             "picon_url": picon_url,
+            "service_refs": srefs,
             "xtream_short_epg_fn": build_xtream_short_epg_fetcher(glob.active_playlist, stream_id),
         }
         next_ctx = None
@@ -492,6 +497,7 @@ class XStreamity_StreamPlayer(
                 "start_ts": end_ts,
                 "end_ts": 0.0,
                 "picon_url": picon_url,
+                "service_refs": srefs,
             }
         open_live_extra_info(
             self.session,

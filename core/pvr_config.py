@@ -35,6 +35,10 @@ AI_PROVIDER_GROQ_GPT120B = "groq_gpt120b"
 AI_PROVIDER_GROQ_GPT20B = "groq_gpt20b"
 AI_PROVIDER_GEMINI = "gemini"
 
+EPG_GAPFILL_DISABLED = "disabled"
+EPG_GAPFILL_ONDEMAND = "on_demand"
+EPG_GAPFILL_AUTO = "auto"
+
 RATING_SOURCE_TMDB = "tmdb"
 RATING_SOURCE_IMDB = "imdb"
 RATING_SOURCE_RT_CRITIC = "rt_critic"
@@ -62,6 +66,7 @@ DEFAULT_PVR_SETTINGS = {
     "intercept_openvix_iptv_rec": False,
     "enable_openvix_live_info": False,
     "openvix_live_info_key": "yellow_infobar",
+    "openvix_epg_gapfill_mode": EPG_GAPFILL_AUTO,
     "cache_storage_mode": CACHE_STORAGE_USB,
     "live_info_bg_precache": True,
     "epg_cache_retention_days": 21,
