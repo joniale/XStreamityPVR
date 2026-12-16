@@ -446,9 +446,14 @@ class XStreamity_StreamPlayer(
     def _enqueueBgPrecache(self):
         try:
             from .core.live_epg_enricher import LiveEPGEnricher
-            channel_name, _sid, picon_url, epg_title, epg_desc, start_ts, end_ts, next_title, next_desc = self._buildCurrentExtraContext()
+            channel_name, stream_id, picon_url, epg_title, epg_desc, start_ts, end_ts, next_title, next_desc = self._buildCurrentExtraContext()
+            pi = (glob.active_playlist or {}).get("playlist_info", {}) or {}
+            pl_info = (glob.active_playlist or {}).get("player_info", {}) or {}
             LiveEPGEnricher.get_instance().enqueue_background_precache({
                 "channel_name": channel_name,
+                "stream_id": stream_id,
+                "player_api": str(pi.get("player_api", "") or ""),
+                "serveroffset": int(pl_info.get("serveroffset", 0) or 0),
                 "epg_title": epg_title,
                 "epg_desc": epg_desc,
                 "start_ts": start_ts,

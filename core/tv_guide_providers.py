@@ -127,13 +127,16 @@ _CHANNEL_ALIASES = {
     "mdr fernsehen": "mdr",
     "hr fernsehen": "hr",
     "rbb fernsehen": "rbb",
+    "sky cinema blockbuster": "sky cinema highlights",
+    "sky cinema feelgood": "sky cinema family",
+    "sky cinema premieren": "sky cinema premiere",
 }
 
 
 class HostBreaker:
     """Shared circuit-breaker so blocked/VPN-dropped hosts fail in 0 ms."""
 
-    def __init__(self, cooldown_sec=90.0, failure_threshold=2):
+    def __init__(self, cooldown_sec=600.0, failure_threshold=2):
         self._lock = threading.Lock()
         self._cooldown_sec = float(cooldown_sec)
         self._threshold = max(1, int(failure_threshold))
@@ -171,7 +174,7 @@ class HostBreaker:
             self._blocked_until.clear()
 
 
-GLOBAL_HOST_BREAKER = HostBreaker(cooldown_sec=90.0, failure_threshold=2)
+GLOBAL_HOST_BREAKER = HostBreaker(cooldown_sec=600.0, failure_threshold=2)
 
 
 def get_tvguide_cache_dir():

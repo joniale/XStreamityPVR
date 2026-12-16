@@ -206,12 +206,14 @@ class XStreamity_MainMenu(Screen):
                 [8, _("Recordings (HDD)")],
                 [6, _("Dummy Channel Mode (0 Connections / SSH)")],
                 [9, _("PVR Settings")],
+                [12, _("Backup & Restore (Export / Import)")],
                 [3, _("Add Playlist")],
                 [2, _("Main Settings")],
             ])
         else:
             self.list.extend([
                 [3, _("Add Playlist")],
+                [12, _("Backup & Restore (Export / Import)")],
                 [11, _("PVR Timers & AutoTimers")],
                 [7, _("Download Queue (PVR)")],
                 [8, _("Recordings (HDD)")],
@@ -257,6 +259,10 @@ class XStreamity_MainMenu(Screen):
     def pvrSettings(self):
         from .screens.pvr_settings_screen import PVRSettingsScreen
         self.session.openWithCallback(self.start, PVRSettingsScreen)
+
+    def backupRestore(self):
+        from .screens.backup_restore_screen import BackupRestoreScreen
+        self.session.openWithCallback(self.start, BackupRestoreScreen)
 
     def _pick_playlist_then(self, title, on_chosen):
         if glob.active_playlist and glob.active_playlist.get("playlist_info"):
@@ -305,6 +311,8 @@ class XStreamity_MainMenu(Screen):
                 self.epgSearch()
             elif index == 11:
                 self.timersScreen()
+            elif index == 12:
+                self.backupRestore()
 
     def quit(self, data=None):
         try:
@@ -425,6 +433,7 @@ def buildListEntry(index, title):
         9: "settings.png",
         10: "playlists.png",
         11: "settings.png",
+        12: "settings.png",
     }
 
     png = None

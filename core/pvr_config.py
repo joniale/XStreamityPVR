@@ -29,8 +29,10 @@ CACHE_STORAGE_HDD = "hdd"
 CACHE_STORAGE_FLASH = "flash"
 
 AI_PROVIDER_DISABLED = "disabled"
-AI_PROVIDER_GROQ_70B = "groq_70b"
-AI_PROVIDER_GROQ_8B = "groq_8b"
+AI_PROVIDER_GROQ_AUTO = "groq_auto"
+AI_PROVIDER_GROQ_QWEN = "groq_qwen"
+AI_PROVIDER_GROQ_GPT120B = "groq_gpt120b"
+AI_PROVIDER_GROQ_GPT20B = "groq_gpt20b"
 AI_PROVIDER_GEMINI = "gemini"
 
 RATING_SOURCE_TMDB = "tmdb"
@@ -63,7 +65,7 @@ DEFAULT_PVR_SETTINGS = {
     "cache_storage_mode": CACHE_STORAGE_USB,
     "live_info_bg_precache": True,
     "epg_cache_retention_days": 21,
-    "ai_epg_provider": AI_PROVIDER_DISABLED,
+    "ai_epg_provider": AI_PROVIDER_GROQ_AUTO,
     "ai_epg_language": "auto",
     "ai_api_key": "",
     "tv_guide_region": "auto",

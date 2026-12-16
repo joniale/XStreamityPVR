@@ -1132,6 +1132,7 @@ class XStreamity_Live_Categories(Screen):
         try:
             from .core.live_epg_enricher import LiveEPGEnricher
             ch_name = str(cur[0]).strip()
+            stream_id = str(cur[4]).strip() if len(cur) > 4 else ""
             picon_url = str(cur[5]).strip() if len(cur) > 5 else ""
             idx = self["main_list"].getIndex()
             epg_title = ""
@@ -1150,6 +1151,9 @@ class XStreamity_Live_Categories(Screen):
                 end_ts = float(row[10] or 0) if len(row) > 10 and row[10] else 0.0
             LiveEPGEnricher.get_instance().enqueue_background_precache({
                 "channel_name": ch_name,
+                "stream_id": stream_id,
+                "player_api": str(getattr(self, "player_api", "") or ""),
+                "serveroffset": int((glob.active_playlist.get("player_info", {}) or {}).get("serveroffset", 0) or 0),
                 "epg_title": epg_title,
                 "epg_desc": epg_desc,
                 "start_ts": start_ts,

@@ -88,7 +88,7 @@ class LiveExtraInfoScreen(Screen):
     """
     Two-phase progressive Live TV EPG & TV-Magazine Information Panel:
     - Shows clear AI badge tag whenever AI Assistant identified or generated info
-    - Respects configured EPG/AI language
+    - Runs AI and deterministic metadata in parallel with progressive UI updates
     - [1 / MENU] prompts confirmation to purge this channel/show entry and re-fetch from scratch
     - Works identically inside XStreamityPVR and OpenViX hooks
     """
@@ -160,6 +160,7 @@ class LiveExtraInfoScreen(Screen):
         self._pending_result = None
         self._pending_status = None
         self._pending_images = {}
+        self._started_art_sigs = {}
         self._current_info = None
         self._got_cover = False
         self._got_backdrop = False
@@ -364,11 +365,12 @@ class LiveExtraInfoScreen(Screen):
         req_id = self._req_id
         cancel_ev = self._cancel_event
 
-        if force_refresh:
-            with _HOST_LOCK:
-                _DIRECT_TIMEOUT_HOSTS.clear()
-
         ctx = self._active_ctx()
+        with self._lock:
+            self._pending_result = None
+            self._pending_status = None
+            self._pending_images.clear()
+            self._started_art_sigs = {}
         self._current_info = None
         self._got_cover = False
         self._got_backdrop = False
@@ -382,111 +384,149 @@ class LiveExtraInfoScreen(Screen):
                 if req_id == self._req_id:
                     self._pending_status = msg
 
-        def _worker():
-            info, is_complete = self._enricher.enrich_fast(
-                ctx,
-                manual_query=self._manual_query,
-                cancel_event=cancel_ev,
-                force_refresh=force_refresh,
-                status_cb=_status,
-                allow_ai=True,
-            )
-            if cancel_ev.is_set() or info is None:
+        def _partial(p_info):
+            if cancel_ev.is_set() or p_info is None:
                 return
             with self._lock:
                 if req_id == self._req_id:
-                    self._pending_result = info
-                    self._pending_status = "" if is_complete else "Loading artwork & FilmAffinity ratings..."
-
-            img_thread = threading.Thread(
+                    self._pending_result = p_info
+                    self._pending_status = "AI refining details..."
+            threading.Thread(
                 target=self._prepareImagesAsync,
-                args=(info, req_id, cancel_ev),
+                args=(p_info, req_id, cancel_ev),
                 daemon=True,
-            )
-            img_thread.start()
+            ).start()
 
-            if not is_complete and not cancel_ev.is_set():
-                updated = self._enricher.enrich_slow_extras(info, cancel_event=cancel_ev)
-                if cancel_ev.is_set() or updated is None:
+        def _worker():
+            try:
+                info, is_complete = self._enricher.enrich_fast(
+                    ctx,
+                    manual_query=self._manual_query,
+                    cancel_event=cancel_ev,
+                    force_refresh=force_refresh,
+                    status_cb=_status,
+                    allow_ai=True,
+                    partial_cb=_partial,
+                )
+                if cancel_ev.is_set() or info is None:
                     return
                 with self._lock:
                     if req_id == self._req_id:
-                        self._pending_result = updated
-                        self._pending_status = ""
-                if updated.get("fa_poster") and (not self._got_cover or not self._got_backdrop):
-                    self._prepareImagesAsync(updated, req_id, cancel_ev, fallback_url=updated["fa_poster"])
-            else:
-                with self._lock:
-                    if req_id == self._req_id:
-                        self._pending_status = ""
+                        self._pending_result = info
+                        self._pending_status = "" if is_complete else "Loading artwork & FilmAffinity ratings..."
+
+                img_thread = threading.Thread(
+                    target=self._prepareImagesAsync,
+                    args=(info, req_id, cancel_ev),
+                    daemon=True,
+                )
+                img_thread.start()
+
+                if not is_complete and not cancel_ev.is_set():
+                    updated = self._enricher.enrich_slow_extras(info, cancel_event=cancel_ev)
+                    if cancel_ev.is_set() or updated is None:
+                        return
+                    with self._lock:
+                        if req_id == self._req_id:
+                            self._pending_result = updated
+                            self._pending_status = ""
+                    if updated.get("fa_poster") and (not self._got_cover or not self._got_backdrop):
+                        self._prepareImagesAsync(updated, req_id, cancel_ev, fallback_url=updated["fa_poster"])
+                else:
+                    with self._lock:
+                        if req_id == self._req_id:
+                            self._pending_status = ""
+            except Exception as e:
+                print("[XStreamityPVR][LiveExtraInfo] worker error:", e)
+                if not cancel_ev.is_set():
+                    with self._lock:
+                        if req_id == self._req_id:
+                            self._pending_status = "Lookup note: {}".format(str(e)[:70])
 
         threading.Thread(target=_worker, daemon=True).start()
 
     def _download_and_decode_image(self, candidate_urls, cancel_ev, out_fmt="jpg"):
         sess = requests.Session()
         seen = set()
-        for u in candidate_urls:
-            if not u or cancel_ev.is_set():
-                continue
-            s = str(u).strip()
-            if not s or s in seen:
-                continue
-            seen.add(s)
-
-            raw = None
-            src_label = s
-
-            if os.path.isfile(s):
-                try:
-                    with open(s, "rb") as f:
-                        raw = f.read()
-                except Exception:
-                    raw = None
-            elif s.startswith(("http://", "https://")):
-                ua = _WIKI_UA if ("wikimedia.org" in s or "wikipedia.org" in s) else _UA
-                host = (urlparse(s).hostname or "").lower()
-                with _HOST_LOCK:
-                    skip_direct = (host in _DIRECT_TIMEOUT_HOSTS) and (host != "wsrv.nl")
-
-                if not skip_direct:
-                    try:
-                        r = sess.get(s, headers={"User-Agent": ua}, timeout=(2.2, 5.5), verify=False)
-                        if r.status_code == 200 and len(r.content) > 512:
-                            raw = r.content
-                        r.close()
-                    except (requests.exceptions.ConnectTimeout, requests.exceptions.ConnectionError):
-                        if host:
-                            with _HOST_LOCK:
-                                _DIRECT_TIMEOUT_HOSTS.add(host)
-                        raw = None
-                    except Exception:
-                        raw = None
-
-                if not raw and host != "wsrv.nl" and not cancel_ev.is_set():
-                    try:
-                        proxy_u = _build_wsrv_proxy_url(s, out_fmt=out_fmt)
-                        rp = sess.get(proxy_u, headers={"User-Agent": _UA}, timeout=(3.5, 6.5), verify=False)
-                        if rp.status_code == 200 and len(rp.content) > 512:
-                            raw = rp.content
-                        rp.close()
-                    except Exception:
-                        raw = None
-
-            if not raw or cancel_ev.is_set():
-                continue
-
-            try:
-                im = Image.open(io.BytesIO(raw))
-                im.load()
-                if im.size[0] < 8 or im.size[1] < 8:
-                    im.close()
+        try:
+            for u in candidate_urls:
+                if not u or cancel_ev.is_set():
                     continue
-                return im.convert("RGBA"), src_label
-            except Exception as e:
-                print("[XStreamityPVR][LiveExtraInfo] Image decode error {}: {}".format(s, e))
-                continue
+                s = str(u).strip()
+                if not s or s in seen:
+                    continue
+                seen.add(s)
+
+                raw = None
+                src_label = s
+
+                if os.path.isfile(s):
+                    try:
+                        with open(s, "rb") as f:
+                            raw = f.read()
+                    except Exception:
+                        raw = None
+                elif s.startswith(("http://", "https://")):
+                    ua = _WIKI_UA if ("wikimedia.org" in s or "wikipedia.org" in s) else _UA
+                    host = (urlparse(s).hostname or "").lower()
+                    with _HOST_LOCK:
+                        skip_direct = (host in _DIRECT_TIMEOUT_HOSTS) and (host != "wsrv.nl")
+
+                    if not skip_direct:
+                        try:
+                            r = sess.get(s, headers={"User-Agent": ua}, timeout=(1.2, 4.0), verify=False)
+                            if r.status_code == 200 and len(r.content) > 512:
+                                raw = r.content
+                            r.close()
+                        except (requests.exceptions.ConnectTimeout, requests.exceptions.ConnectionError):
+                            if host:
+                                with _HOST_LOCK:
+                                    _DIRECT_TIMEOUT_HOSTS.add(host)
+                            raw = None
+                        except Exception:
+                            raw = None
+
+                    if not raw and host != "wsrv.nl" and not cancel_ev.is_set():
+                        try:
+                            proxy_u = _build_wsrv_proxy_url(s, out_fmt=out_fmt)
+                            rp = sess.get(proxy_u, headers={"User-Agent": _UA}, timeout=(3.0, 5.5), verify=False)
+                            if rp.status_code == 200 and len(rp.content) > 512:
+                                raw = rp.content
+                            rp.close()
+                        except Exception:
+                            raw = None
+
+                if not raw or cancel_ev.is_set():
+                    continue
+
+                try:
+                    im = Image.open(io.BytesIO(raw))
+                    im.load()
+                    if im.size[0] < 8 or im.size[1] < 8:
+                        im.close()
+                        continue
+                    return im.convert("RGBA"), src_label
+                except Exception as e:
+                    print("[XStreamityPVR][LiveExtraInfo] Image decode error {}: {}".format(s, e))
+                    continue
+        finally:
+            try:
+                sess.close()
+            except Exception:
+                pass
 
         return None, ""
+
+    def _should_fetch_slot(self, slot, urls):
+        sig = tuple(str(u).strip() for u in urls if u)
+        if not sig:
+            return False
+        with self._lock:
+            prev = self._started_art_sigs.get(slot)
+            if prev == sig:
+                return False
+            self._started_art_sigs[slot] = sig
+            return True
 
     def _prepareImagesAsync(self, info, req_id, cancel_ev, fallback_url=None):
         try:
@@ -504,6 +544,8 @@ class LiveExtraInfoScreen(Screen):
                     self._pending_images[slot] = value
 
         def _proc_cover(urls):
+            if not self._should_fetch_slot("cover", urls):
+                return
             im, src_used = self._download_and_decode_image(urls, cancel_ev, out_fmt="jpg")
             if im is None or cancel_ev.is_set():
                 return
@@ -527,6 +569,8 @@ class LiveExtraInfoScreen(Screen):
                 print("[XStreamityPVR][LiveExtraInfo] Cover render error:", e)
 
         def _proc_backdrop(urls):
+            if not self._should_fetch_slot("backdrop", urls):
+                return
             im, _src_used = self._download_and_decode_image(urls, cancel_ev, out_fmt="jpg")
             if im is None or cancel_ev.is_set():
                 return
@@ -561,6 +605,8 @@ class LiveExtraInfoScreen(Screen):
                 print("[XStreamityPVR][LiveExtraInfo] Backdrop render error:", e)
 
         def _proc_logo(urls):
+            if not self._should_fetch_slot("logo", urls):
+                return
             im, _src_used = self._download_and_decode_image(urls, cancel_ev, out_fmt="png")
             if im is None or cancel_ev.is_set():
                 return
