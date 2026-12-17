@@ -119,7 +119,7 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
 
     def _initConfig(self):
         self.backupActionCfg = NoSave(ConfigSelection(default="open", choices=[("open", "Press OK to Open Export / Import Tool")]))
-        self.gapFillNowCfg = NoSave(ConfigSelection(default="run", choices=[("run", "Press OK to Fill Empty OpenViX EPG Slots Now")]))
+        self.gapFillNowCfg = NoSave(ConfigSelection(default="run", choices=[("run", "Press OK to Audit & Fill Empty OpenViX EPG Slots")]))
 
         rec_dir = str(self.pvr_cfg.get("record_dir", PVR_ROOT_DIR) or PVR_ROOT_DIR)
         dl_dir = str(self.pvr_cfg.get("download_dir", PVR_ROOT_DIR) or PVR_ROOT_DIR)
@@ -141,7 +141,7 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         self.bgPrecacheCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("live_info_bg_precache", True))))
 
         gap_choices = [
-            (EPG_GAPFILL_AUTO, "Automatic + Post-EPGImport + Periodic (Empty slots only)"),
+            (EPG_GAPFILL_AUTO, "Automatic (Audit bouquets + post-EPGImport + periodic)"),
             (EPG_GAPFILL_ONDEMAND, "On-Demand Only (When opening Extra Info / zapping)"),
             (EPG_GAPFILL_DISABLED, "Disabled (Never write to OpenViX eEPGCache)"),
         ]
@@ -160,6 +160,12 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         if cur_gint not in [c[0] for c in gap_int_choices]:
             cur_gint = "6"
         self.gapFillIntervalCfg = NoSave(ConfigSelection(default=cur_gint, choices=gap_int_choices))
+        self.gapFillSkipAdultCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("gapfill_skip_adult", True))))
+
+        self.useKoalaCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("gapfill_use_koala", True))))
+        self.useEpgShareCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("gapfill_use_epgshare", True))))
+        self.useEpgPwCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("gapfill_use_epgpw", True))))
+        self.useRytecCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("gapfill_use_rytec", True))))
 
         ret_choices = [
             ("7", "1 Week (7 days without re-airing)"),
@@ -256,9 +262,9 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
 
         region_choices = [
             ("auto", "Auto (Detect Spanish / German by channel)"),
-            ("es", "Spain (TDTChannels + EPGShare ES1)"),
-            ("de", "Germany (EPGShare DE1 / TVToday)"),
-            ("all", "All (Spain + Germany)"),
+            ("es", "Spain (Koala 15d + TDTChannels + EPGShare ES + EPG.pw)"),
+            ("de", "Germany / DACH (EPGShare DE/AT + EPG.pw)"),
+            ("all", "All Regions Combined"),
             ("disabled", "Disabled (Use native EPG only)"),
         ]
         cur_reg = str(self.pvr_cfg.get("tv_guide_region", "auto"))
@@ -267,7 +273,8 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         self.tvGuideRegionCfg = NoSave(ConfigSelection(default=cur_reg, choices=region_choices))
 
         refresh_choices = [
-            ("1", "Daily (Every 24 hours - Recommended for multi-day)"),
+            ("1", "Daily (Every 24 hours - Recommended)"),
+            ("2", "Every 2 days"),
             ("3", "Every 3 days"),
             ("7", "Weekly (Every 7 days)"),
             ("0", "Manual only (Never auto-refresh)"),
@@ -339,6 +346,11 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
             getConfigListEntry("OpenViX Central EPG Gap-Filler (Empty Slots Only):", self.gapFillModeCfg),
             getConfigListEntry("OpenViX EPG Gap-Fill Periodic Schedule:", self.gapFillIntervalCfg),
             getConfigListEntry("Run OpenViX EPG Gap-Fill Now (0 IPTV conn):", self.gapFillNowCfg),
+            getConfigListEntry("Skip +18 / Adult Categories in Gap-Fill Audit:", self.gapFillSkipAdultCfg),
+            getConfigListEntry("  Use Koala 15d EPG (Movistar+ / ES):", self.useKoalaCfg),
+            getConfigListEntry("  Use EPGShare01 (DE / AT / ES):", self.useEpgShareCfg),
+            getConfigListEntry("  Use EPG.pw (DE / ES):", self.useEpgPwCfg),
+            getConfigListEntry("  Use Rytec Local Feeds (/etc/epgimport/):", self.useRytecCfg),
             getConfigListEntry("Cache, EPG & Picons Storage (avoid waking HDD):", self.cacheStorageCfg),
             getConfigListEntry("Background Pre-Cache Extra EPG on Channel Visit:", self.bgPrecacheCfg),
             getConfigListEntry("Extra EPG Cache Retention (Shows & Episodes):", self.retentionCfg),
@@ -383,27 +395,22 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         from ..core.tv_guide_providers import TVGuideRepository
 
         repo = TVGuideRepository.get_instance()
+        triggered = repo.schedule_background_refresh_if_due(force=False)
         stats = repo.get_total_cache_stats()
-        if stats.get("count", 0) == 0:
-            self.session.open(
-                MessageBox,
-                "Alternative TV Guide cache is empty.\nPress BLUE ('Update Alt TV Guide Now') first, wait ~10s, then run Gap-Fill.",
-                MessageBox.TYPE_INFO,
-                timeout=6,
-            )
-            return
 
         def _on_finished(res):
             if res.get("busy"):
                 msg = "OpenViX EPG Gap-Fill is already running in background."
             else:
                 msg = (
-                    "OpenViX Central EPG Gap-Fill Complete!\n\n"
-                    "• IPTV refs checked: {channels}\n"
+                    "OpenViX Bouquet EPG Audit & Gap-Fill Complete!\n\n"
+                    "• Total bouquet channels checked: {channels}\n"
+                    "• Channels needing EPG / gap filling: {orphans}\n"
                     "• New events added to empty slots: {injected}\n"
                     "• Existing official events preserved untouched: {preserved}"
                 ).format(
                     channels=res.get("channels", 0),
+                    orphans=res.get("orphans", 0),
                     injected=res.get("injected", 0),
                     preserved=res.get("preserved", 0),
                 )
@@ -412,10 +419,10 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         EPGGapFiller.get_instance().fill_all_bouquet_gaps_async(on_done=_on_finished, respect_setting=False)
         self.session.open(
             MessageBox,
-            "Scanning IPTV bouquets and filling empty OpenViX EPG slots in background...\n"
-            "Official server/DVB EPG will NEVER be overwritten.",
+            "Auditing active bouquets and filling empty OpenViX EPG slots in background...\n\n"
+            "Official server/DVB EPG is checked first and will NEVER be overwritten.",
             MessageBox.TYPE_INFO,
-            timeout=4,
+            timeout=5,
         )
 
     def handleOk(self):
@@ -469,7 +476,7 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         repo = TVGuideRepository.get_instance()
         status = repo.get_cache_status()
         triggered = repo.schedule_background_refresh_if_due(force=True)
-        lines = ["Alternative TV Guide Cache Status (0 IPTV conn):\n"]
+        lines = ["Alternative TV Guide Multi-Source Cache Status (0 IPTV conn):\n"]
         for k, st in status.items():
             if st["exists"]:
                 lines.append("• {}: {} KB (age {:.1f}h)".format(k, st["size_kb"], st["age_hours"]))
@@ -555,6 +562,12 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
     def save(self):
         self.pvr_cfg["openvix_epg_gapfill_mode"] = self.gapFillModeCfg.value
         self.pvr_cfg["gapfill_interval_hours"] = int(self.gapFillIntervalCfg.value)
+        self.pvr_cfg["gapfill_skip_adult"] = bool(self.gapFillSkipAdultCfg.value)
+        self.pvr_cfg["gapfill_use_koala"] = bool(self.useKoalaCfg.value)
+        self.pvr_cfg["gapfill_use_epgshare"] = bool(self.useEpgShareCfg.value)
+        self.pvr_cfg["gapfill_use_epgpw"] = bool(self.useEpgPwCfg.value)
+        self.pvr_cfg["gapfill_use_rytec"] = bool(self.useRytecCfg.value)
+
         self.pvr_cfg["cache_storage_mode"] = self.cacheStorageCfg.value
         self.pvr_cfg["live_info_bg_precache"] = bool(self.bgPrecacheCfg.value)
         self.pvr_cfg["epg_cache_retention_days"] = int(self.retentionCfg.value)

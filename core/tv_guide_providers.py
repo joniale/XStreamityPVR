@@ -1,18 +1,19 @@
 # -*- coding: utf-8 -*-
 from bisect import bisect_right
 import difflib
-import io
+import gzip
 import json
+import lzma
 import os
 import re
 import shutil
 import socket
 import threading
 import time
+import unicodedata
 import xml.etree.ElementTree as ET
-import zlib
 from datetime import datetime, timezone
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -43,8 +44,13 @@ _UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like
 _WIKI_UA = "XStreamityPVR/1.0 (https://github.com/joniale/XStreamityPVR; Enigma2 OpenViX)"
 
 TDT_CHANNELS_JSON_URL = "https://www.tdtchannels.com/epg/TV.json"
+KOALA15_XML_URL = "http://tropical.jungle-team.online/epg/koala15.xml.xz"
+KOALA7_XML_URL = "http://tropical.jungle-team.online/epg/koala7.xml.gz"
 EPGSHARE_DE_URL = "https://epgshare01.online/epgshare01/epg_ripper_DE1.xml.gz"
+EPGSHARE_AT_URL = "https://epgshare01.online/epgshare01/epg_ripper_AT1.xml.gz"
 EPGSHARE_ES_URL = "https://epgshare01.online/epgshare01/epg_ripper_ES1.xml.gz"
+EPGPW_DE_URL = "https://epg.pw/xmltv/epg_DE.xml.gz"
+EPGPW_ES_URL = "https://epg.pw/xmltv/epg_ES.xml.gz"
 
 _RE_CHANNEL_PREFIX = re.compile(
     r"^(?:\[[^\]]+\]|\([^\)]+\)|[a-z]{2,4}\s*[\|\:\-\/]+\s*)+",
@@ -65,7 +71,7 @@ _RE_TRAILING_COUNTRY = re.compile(
 )
 
 _CHANNEL_ALIASES = {
-    # Spain
+    # Spain (Movistar+ / Koala / TDT / EPGShare / EPG.pw)
     "tve 1": "la 1",
     "tve1": "la 1",
     "tve la 1": "la 1",
@@ -78,7 +84,12 @@ _CHANNEL_ALIASES = {
     "tve la2": "la 2",
     "la2": "la 2",
     "tv3 catalunya": "tv3",
+    "tv3cat": "tv3",
     "tv3": "tv3",
+    "3cat": "tv3",
+    "canal sur andalucia": "canal sur",
+    "canal sur": "canal sur",
+    "aragon tv": "aragon tv",
     "tve internacional europa": "tve internacional",
     "tve internacional": "tve internacional",
     "a3": "antena 3",
@@ -96,12 +107,36 @@ _CHANNEL_ALIASES = {
     "vamos": "vamos",
     "m vamos": "vamos",
     "movistar vamos": "vamos",
+    "vamos por m+": "vamos",
+    "factoria de ficcion": "fdf",
+    "paramount channel": "paramount network",
+    "paramount": "paramount network",
+    "star channel": "star channel",
+    "fox": "star channel",
+    "warner": "warner tv",
+    "warner tv": "warner tv",
+    "tnt": "warner tv",
+    "axn movies": "axn movies",
+    "axn white": "axn movies",
+    "canal hollywood": "hollywood",
+    "hollywood": "hollywood",
+    "caza y pesca": "caza y pesca",
+    "m+ golf": "movistar golf",
+    "m golf": "movistar golf",
+    "golf por m+": "movistar golf",
+    "m+ golf 2": "movistar golf 2",
+    "m golf 2": "movistar golf 2",
+    "canal historia": "historia",
+    "historia": "historia",
+    "discovery channel": "discovery",
+    "discovery": "discovery",
+    "canal panda": "panda",
     "dmax": "dmax",
     "trece": "13tv",
     "13 tv": "13tv",
     "realmadrid": "rmtv",
     "real madrid": "rmtv",
-    # Germany
+    # Germany / Austria / Switzerland
     "ard": "das erste",
     "ard das erste": "das erste",
     "das erste": "das erste",
@@ -120,6 +155,8 @@ _CHANNEL_ALIASES = {
     "kabel 1": "kabel eins",
     "kabeleins": "kabel eins",
     "kabel eins": "kabel eins",
+    "kabel eins classics": "kabel eins classics",
+    "kabel eins doku": "kabel eins doku",
     "super rtl": "super rtl",
     "vox": "vox",
     "3sat": "3sat",
@@ -137,6 +174,8 @@ _CHANNEL_ALIASES = {
     "tele 5": "tele 5",
     "bayerisches fernsehen": "br",
     "br fernsehen": "br",
+    "br fernsehen sued": "br",
+    "br fernsehen nord": "br",
     "wdr fernsehen": "wdr",
     "ndr fernsehen": "ndr",
     "swr fernsehen": "swr",
@@ -146,6 +185,8 @@ _CHANNEL_ALIASES = {
     "sky cinema blockbuster": "sky cinema highlights",
     "sky cinema feelgood": "sky cinema family",
     "sky cinema premieren": "sky cinema premiere",
+    "sky sport f1": "sky sport f1",
+    "sky sport formula 1": "sky sport f1",
 }
 
 
@@ -202,13 +243,22 @@ def get_tvguide_cache_dir():
     return path
 
 
+def _strip_accents(text):
+    try:
+        s = unicodedata.normalize("NFKD", str(text))
+        return "".join(ch for ch in s if not unicodedata.combining(ch))
+    except Exception:
+        return str(text)
+
+
 def normalize_channel_name(name):
     if not name:
         return ""
     s = str(name).strip()
     s = _RE_CHANNEL_PREFIX.sub("", s)
     s = re.sub(r"\.(?:tv|de|es|uk|at|ch)\b", "", s, flags=re.IGNORECASE)
-    s = s.replace("#", "").replace("&", " ").replace(".", " ").replace("_", " ").replace("-", " ")
+    s = _strip_accents(s)
+    s = s.replace("#", "").replace("*", "").replace("&", " ").replace(".", " ").replace("_", " ").replace("-", " ")
     s = _RE_CHANNEL_QUALITY.sub(" ", s)
     s = re.sub(r"\([^\)]*\)|\[[^\]]*\]", " ", s)
     s = re.sub(r"\s+", " ", s).strip().lower()
@@ -253,9 +303,11 @@ def infer_channel_region(channel_name, fallback_lang="en"):
     es_markers = {
         "la 1", "la 2", "antena 3", "cuatro", "telecinco", "lasexta", "24 horas",
         "tdp", "vamos", "fdf", "energy", "divinity", "bemad", "neox", "nova", "mega",
-        "atreseries", "clan", "paramount", "13tv", "dkiss", "ten", "tv3",
+        "atreseries", "clan", "paramount network", "13tv", "dkiss", "ten", "tv3",
+        "star channel", "warner tv", "axn movies", "hollywood", "canal sur", "aragon tv",
+        "caza y pesca", "movistar golf", "historia", "panda",
     }
-    if norm in de_markers or any(norm.startswith(m) for m in ("sky ", "ard ", "zdf", "rtl", "sat 1", "prosieben")):
+    if norm in de_markers or any(norm.startswith(m) for m in ("sky ", "ard ", "zdf", "rtl", "sat 1", "prosieben", "kabel eins")):
         return "de"
     if norm in es_markers or any(norm.startswith(m) for m in ("movistar", "m ", "canal ", "dazn es")):
         return "es"
@@ -287,8 +339,9 @@ def _parse_xmltv_time(ts_str):
 
 class TVGuideRepository:
     """
-    3-Tier Alternative TV Guide Repository with O(1) RAM hash index + O(log N) bisect.
-    Preserves XMLTV episode-num 'system' attribute (xmltv_ns vs onscreen) to avoid off-by-1 errors.
+    Multi-Source Streaming Alternative TV Guide Repository with O(1) RAM index
+    + O(log N) bisect. Supports Koala 15d, TDTChannels, EPGShare01 (DE/AT/ES),
+    EPG.pw (DE/ES), and local /etc/epgimport Rytec feeds with HostBreaker safety.
     """
 
     _instance = None
@@ -307,7 +360,7 @@ class TVGuideRepository:
         self._staging_active = set()
         self._mem_indexes = {}
         self._thread_local = threading.local()
-        self._settings_cache = {"ts": 0.0, "ttl": 7 * 86400, "region": "auto", "auto_bg": True, "root": ""}
+        self._settings_cache = {"ts": 0.0, "ttl": 86400, "region": "auto", "auto_bg": True, "root": ""}
 
     def is_staging_active(self):
         with self._lock:
@@ -336,7 +389,7 @@ class TVGuideRepository:
         with self._lock:
             if (now - self._settings_cache["ts"]) < 15.0:
                 return self._settings_cache
-        days = int(get_setting("alt_epg_refresh_days", 7) or 0)
+        days = float(get_setting("alt_epg_refresh_days", 1) or 0)
         region = str(get_setting("tv_guide_region", "auto") or "auto")
         auto_bg = bool(get_setting("alt_epg_auto_bg", True))
         root = get_tvguide_cache_dir()
@@ -345,7 +398,7 @@ class TVGuideRepository:
                 self._mem_indexes.clear()
             snap = {
                 "ts": now,
-                "ttl": (days * 86400) if days > 0 else 0,
+                "ttl": int(days * 86400) if days > 0 else 0,
                 "region": region,
                 "auto_bg": auto_bg,
                 "root": root,
@@ -373,7 +426,7 @@ class TVGuideRepository:
             try:
                 for fn in os.listdir(d):
                     fp = os.path.join(d, fn)
-                    if os.path.isfile(fp):
+                    if os.path.isfile(fp) and not fn.endswith((".tmp", ".staging", ".dl")):
                         count += 1
                         total_b += os.path.getsize(fp)
             except OSError:
@@ -412,11 +465,15 @@ class TVGuideRepository:
         ch_icons = idx.pop("_channel_icons", {}) if isinstance(idx, dict) else {}
         fast_map = {}
         icon_map = {}
+        max_end = 0
 
         for k, evs in idx.items():
             if not isinstance(evs, list) or not evs:
                 continue
             starts = [float(e.get("s", 0)) for e in evs]
+            last_e = int(evs[-1].get("e", 0) or 0)
+            if last_e > max_end:
+                max_end = last_e
             entry = (k, evs, starts)
             self._index_key_variants(fast_map, k, entry)
             if isinstance(ch_icons, dict) and ch_icons.get(k):
@@ -430,11 +487,11 @@ class TVGuideRepository:
                 if isinstance(ch_icons, dict) and ch_icons.get(target_k):
                     self._index_key_variants(icon_map, ak, ch_icons[target_k])
 
-        return {"raw": idx, "fast": fast_map, "icons": icon_map}
+        return {"raw": idx, "fast": fast_map, "icons": icon_map, "max_end": max_end}
 
     def get_cache_status(self):
         out = {}
-        for key in ("es_tdt", "epgshare_es", "epgshare_de"):
+        for key in ("koala_es", "es_tdt", "epgshare_es", "epgpw_es", "epgshare_de", "epgshare_at", "epgpw_de"):
             fp = self._cache_filepath(key)
             if os.path.isfile(fp):
                 out[key] = {
@@ -466,27 +523,40 @@ class TVGuideRepository:
                 print("[XStreamityPVR][TVGuide] Cache read error {}: {}".format(key, e))
         return None, 0.0
 
-    def _is_stale(self, mtime, ttl):
+    def _is_stale(self, bundle, mtime, ttl):
         if ttl <= 0:
             return False
-        return (time.time() - float(mtime or 0)) >= ttl
+        now = time.time()
+        age = now - float(mtime or 0)
+        if age >= ttl:
+            return True
+        # Auto-refresh short-horizon feeds (e.g. 2-day guides) when < 24h remain and > 6h since last check
+        if bundle and age >= 21600.0:
+            max_end = float(bundle.get("max_end", 0) or 0)
+            if max_end > 0 and max_end < (now + 86400.0):
+                return True
+        return False
 
     def _build_tdt_to_staging(self):
         key = "es_tdt"
         fp = self._cache_filepath(key)
         staging = fp + ".staging"
         now = time.time()
+        host = urlparse(TDT_CHANNELS_JSON_URL).hostname or "www.tdtchannels.com"
+        if GLOBAL_HOST_BREAKER.is_blocked(host):
+            return None
         with self._get_source_lock(key):
             try:
                 sess = self._get_session()
-                r = sess.get(TDT_CHANNELS_JSON_URL, headers={"User-Agent": _UA}, timeout=(6, 15), verify=False)
+                r = sess.get(TDT_CHANNELS_JSON_URL, headers={"User-Agent": _UA}, timeout=(5, 18), verify=False)
                 r.raise_for_status()
+                GLOBAL_HOST_BREAKER.mark_ok(host)
                 raw_list = r.json() or []
                 r.close()
 
                 idx = {}
                 ch_icons = {}
-                cutoff = now - 6 * 3600
+                cutoff = now - 3600
                 for ch in raw_list:
                     if not isinstance(ch, dict):
                         continue
@@ -524,92 +594,151 @@ class TVGuideRepository:
                 with self._lock:
                     self._mem_indexes[key] = {"mtime": time.time(), "bundle": bundle}
                 return bundle
+            except (requests.exceptions.ConnectTimeout, requests.exceptions.ConnectionError) as e:
+                GLOBAL_HOST_BREAKER.mark_failed(host, immediate=True)
+                print("[XStreamityPVR][TVGuide] TDTChannels timeout/conn error:", e)
             except Exception as e:
                 print("[XStreamityPVR][TVGuide] TDTChannels staging error:", e)
-                if os.path.isfile(staging):
+            if os.path.isfile(staging):
+                try:
+                    os.remove(staging)
+                except Exception:
+                    pass
+            return None
+
+    def _stream_download_xmltv(self, urls):
+        """
+        Try candidate URLs sequentially, skipping HostBreaker-blocked hosts in 0 ms,
+        streaming directly to a USB/TMP staging file without loading large archives into RAM.
+        """
+        dl_tmp = os.path.join(get_tvguide_cache_dir(), "tmp_dl_{}.bin".format(threading.get_ident()))
+        sess = self._get_session()
+        for url in urls:
+            if not url:
+                continue
+            host = (urlparse(url).hostname or "").lower()
+            if host and GLOBAL_HOST_BREAKER.is_blocked(host):
+                continue
+            try:
+                r = sess.get(url, headers={"User-Agent": _UA}, stream=True, timeout=(4.5, 25.0), verify=False)
+                if r.status_code != 200:
+                    r.close()
+                    continue
+                GLOBAL_HOST_BREAKER.mark_ok(host)
+                with open(dl_tmp, "wb") as wf:
+                    for chunk in r.iter_content(chunk_size=65536):
+                        if chunk:
+                            wf.write(chunk)
+                r.close()
+                return dl_tmp, url
+            except (requests.exceptions.ConnectTimeout, requests.exceptions.ConnectionError) as e:
+                if host:
+                    GLOBAL_HOST_BREAKER.mark_failed(host, immediate=True)
+                print("[XStreamityPVR][TVGuide] Host blocked/timeout {} -> {}".format(host, type(e).__name__))
+            except Exception as e:
+                print("[XStreamityPVR][TVGuide] Download error {}: {}".format(url, e))
+                if os.path.isfile(dl_tmp):
                     try:
-                        os.remove(staging)
+                        os.remove(dl_tmp)
                     except Exception:
                         pass
-                return None
+        return None, ""
 
-    def _build_epgshare_to_staging(self, region):
-        key = "epgshare_" + region
-        url = EPGSHARE_DE_URL if region == "de" else EPGSHARE_ES_URL
+    def _open_decompressed_stream(self, path, url_hint=""):
+        low = (url_hint or path).lower().split("?")[0]
+        if low.endswith(".xz") or low.endswith(".lzma"):
+            return lzma.open(path, "rb")
+        if low.endswith(".gz"):
+            return gzip.open(path, "rb")
+        with open(path, "rb") as f:
+            magic = f.read(6)
+        if magic[:2] == b"\x1f\x8b":
+            return gzip.open(path, "rb")
+        if magic[:6] == b"\xfd7zXZ\x00":
+            return lzma.open(path, "rb")
+        return open(path, "rb")
+
+    def _build_xmltv_to_staging(self, key, urls):
         fp = self._cache_filepath(key)
         staging = fp + ".staging"
         now = time.time()
         with self._get_source_lock(key):
+            dl_path, used_url = self._stream_download_xmltv(urls)
+            if not dl_path:
+                return None
             try:
-                sess = self._get_session()
-                r = sess.get(url, headers={"User-Agent": _UA}, timeout=(8, 25), verify=False)
-                r.raise_for_status()
-                xml_bytes = zlib.decompress(r.content, 16 + zlib.MAX_WBITS)
-                r.close()
-
                 ch_names = {}
                 alias_map = {}
                 ch_icons = {}
                 idx = {}
-                cutoff = now - 6 * 3600
-                horizon = now + 7 * 86400
+                cutoff = now - 3600
+                horizon = now + 10 * 86400
 
-                for event, elem in ET.iterparse(io.BytesIO(xml_bytes), events=("end",)):
-                    tag = elem.tag
-                    if tag == "channel":
-                        cid = elem.attrib.get("id", "")
-                        dns = [
-                            (dn.text or "").strip()
-                            for dn in elem.findall("display-name")
-                            if dn is not None and (dn.text or "").strip()
-                        ]
-                        norms = []
-                        for dn in dns:
-                            nn = normalize_channel_name(dn)
-                            if nn and nn not in norms:
-                                norms.append(nn)
-                        cid_norm = normalize_channel_name(cid)
-                        if cid_norm and cid_norm not in norms:
-                            norms.append(cid_norm)
-                        ic_el = elem.find("icon")
-                        ch_icon = ic_el.attrib.get("src", "").strip() if ic_el is not None else ""
-                        if cid and norms:
-                            primary = norms[0]
-                            ch_names[cid] = primary
-                            if ch_icon and primary not in ch_icons:
-                                ch_icons[primary] = ch_icon
-                            for extra in norms[1:]:
-                                if extra != primary and extra not in alias_map:
-                                    alias_map[extra] = primary
-                        elem.clear()
-                    elif tag == "programme":
-                        s_ts = _parse_xmltv_time(elem.attrib.get("start", ""))
-                        e_ts = _parse_xmltv_time(elem.attrib.get("stop", ""))
-                        if e_ts > cutoff and s_ts <= horizon:
-                            cid = elem.attrib.get("channel", "")
-                            norm = ch_names.get(cid) or normalize_channel_name(cid)
-                            title = (elem.findtext("title") or "").strip()
-                            if norm and title:
-                                sub = (elem.findtext("sub-title") or "").strip()
-                                desc = (elem.findtext("desc") or "").replace("\\n", "\n").strip()
-                                cat = (elem.findtext("category") or "").strip()
-                                ep_el = elem.find("episode-num")
-                                ep_n = (ep_el.text or "").strip() if ep_el is not None else ""
-                                ep_sys = (ep_el.attrib.get("system", "") or "").strip().lower() if ep_el is not None else ""
-                                ic_el = elem.find("icon")
-                                icon = ic_el.attrib.get("src", "").strip() if ic_el is not None else ""
-                                idx.setdefault(norm, []).append({
-                                    "s": s_ts,
-                                    "e": e_ts,
-                                    "t": title,
-                                    "st": sub,
-                                    "d": desc,
-                                    "c": icon,
-                                    "g": cat,
-                                    "ep": ep_n,
-                                    "eps": ep_sys,
-                                })
-                        elem.clear()
+                with self._open_decompressed_stream(dl_path, used_url) as xml_stream:
+                    root = None
+                    for event, elem in ET.iterparse(xml_stream, events=("start", "end")):
+                        if root is None and event == "start":
+                            root = elem
+                            continue
+                        if event != "end":
+                            continue
+                        tag = elem.tag
+                        if tag == "channel":
+                            cid = elem.attrib.get("id", "")
+                            dns = [
+                                (dn.text or "").strip()
+                                for dn in elem.findall("display-name")
+                                if dn is not None and (dn.text or "").strip()
+                            ]
+                            norms = []
+                            for dn in dns:
+                                nn = normalize_channel_name(dn)
+                                if nn and nn not in norms:
+                                    norms.append(nn)
+                            cid_norm = normalize_channel_name(cid)
+                            if cid_norm and cid_norm not in norms:
+                                norms.append(cid_norm)
+                            ic_el = elem.find("icon")
+                            ch_icon = ic_el.attrib.get("src", "").strip() if ic_el is not None else ""
+                            if cid and norms:
+                                primary = norms[0]
+                                ch_names[cid] = primary
+                                if ch_icon and primary not in ch_icons:
+                                    ch_icons[primary] = ch_icon
+                                for extra in norms[1:]:
+                                    if extra != primary and extra not in alias_map:
+                                        alias_map[extra] = primary
+                            if root is not None:
+                                root.clear()
+                        elif tag == "programme":
+                            s_ts = _parse_xmltv_time(elem.attrib.get("start", ""))
+                            e_ts = _parse_xmltv_time(elem.attrib.get("stop", ""))
+                            if e_ts > cutoff and s_ts <= horizon and e_ts > s_ts:
+                                cid = elem.attrib.get("channel", "")
+                                norm = ch_names.get(cid) or normalize_channel_name(cid)
+                                title = (elem.findtext("title") or "").strip()
+                                if norm and title:
+                                    sub = (elem.findtext("sub-title") or "").strip()
+                                    desc = (elem.findtext("desc") or "").replace("\\n", "\n").strip()
+                                    cat = (elem.findtext("category") or "").strip()
+                                    ep_el = elem.find("episode-num")
+                                    ep_n = (ep_el.text or "").strip() if ep_el is not None else ""
+                                    ep_sys = (ep_el.attrib.get("system", "") or "").strip().lower() if ep_el is not None else ""
+                                    ic_el = elem.find("icon")
+                                    icon = ic_el.attrib.get("src", "").strip() if ic_el is not None else ""
+                                    idx.setdefault(norm, []).append({
+                                        "s": s_ts,
+                                        "e": e_ts,
+                                        "t": title,
+                                        "st": sub,
+                                        "d": desc,
+                                        "c": icon,
+                                        "g": cat,
+                                        "ep": ep_n,
+                                        "eps": ep_sys,
+                                    })
+                            if root is not None:
+                                root.clear()
 
                 for norm in idx:
                     idx[norm].sort(key=lambda x: x["s"])
@@ -624,15 +753,59 @@ class TVGuideRepository:
                 bundle = self._build_fast_index(idx)
                 with self._lock:
                     self._mem_indexes[key] = {"mtime": time.time(), "bundle": bundle}
+                print("[XStreamityPVR][TVGuide] Updated {} ({} channels) from {}".format(key, len(idx), used_url))
                 return bundle
             except Exception as e:
-                print("[XStreamityPVR][TVGuide] EPGShare {} staging error: {}".format(region, e))
+                print("[XStreamityPVR][TVGuide] XMLTV {} staging error: {}".format(key, e))
                 if os.path.isfile(staging):
                     try:
                         os.remove(staging)
                     except Exception:
                         pass
                 return None
+            finally:
+                if dl_path and os.path.isfile(dl_path):
+                    try:
+                        os.remove(dl_path)
+                    except Exception:
+                        pass
+
+    def _collect_local_rytec_urls(self, region):
+        urls = []
+        tokens = ("ryteces_",) if region == "es" else ("rytecde_",)
+        for sp in ("/etc/epgimport/rytec_directo.sources.xml", "/etc/epgimport/rytec.sources.xml"):
+            if not os.path.isfile(sp):
+                continue
+            try:
+                tree = ET.parse(sp)
+                for src in tree.findall(".//source"):
+                    cand_urls = [(u.text or "").strip() for u in src.findall("url") if u.text]
+                    if any(any(tok in u.lower() for tok in tokens) for u in cand_urls):
+                        for u in cand_urls:
+                            if u and u not in urls:
+                                urls.append(u)
+            except Exception:
+                continue
+        return urls
+
+    def _source_urls_for_key(self, key):
+        if key == "koala_es":
+            return [KOALA15_XML_URL, KOALA7_XML_URL]
+        if key == "epgshare_es":
+            return [EPGSHARE_ES_URL]
+        if key == "epgshare_de":
+            return [EPGSHARE_DE_URL]
+        if key == "epgshare_at":
+            return [EPGSHARE_AT_URL]
+        if key == "epgpw_es":
+            return [EPGPW_ES_URL]
+        if key == "epgpw_de":
+            return [EPGPW_DE_URL]
+        if key == "rytec_es":
+            return self._collect_local_rytec_urls("es")
+        if key == "rytec_de":
+            return self._collect_local_rytec_urls("de")
+        return []
 
     def _trigger_staging_bg(self, key):
         with self._lock:
@@ -645,10 +818,12 @@ class TVGuideRepository:
             try:
                 if key == "es_tdt":
                     bundle = self._build_tdt_to_staging()
-                elif key == "epgshare_es":
-                    bundle = self._build_epgshare_to_staging("es")
-                elif key == "epgshare_de":
-                    bundle = self._build_epgshare_to_staging("de")
+                elif key in ("rytec_de_multi",):
+                    pass
+                else:
+                    urls = self._source_urls_for_key(key)
+                    if urls:
+                        bundle = self._build_xmltv_to_staging(key, urls)
             finally:
                 with self._lock:
                     self._staging_active.discard(key)
@@ -667,22 +842,55 @@ class TVGuideRepository:
         cfg_snap = self._get_cached_settings()
         bundle, mtime = self._read_existing_cache(key)
         if bundle is not None:
-            if cfg_snap["auto_bg"] and self._is_stale(mtime, cfg_snap["ttl"]):
+            if cfg_snap["auto_bg"] and self._is_stale(bundle, mtime, cfg_snap["ttl"]):
                 self._trigger_staging_bg(key)
             return bundle
 
         if not allow_initial_sync:
-            if cfg_snap["auto_bg"]:
+            if cfg_snap["auto_bg"] and self._is_source_enabled(key):
                 self._trigger_staging_bg(key)
             return None
 
         if key == "es_tdt":
             return self._build_tdt_to_staging()
-        if key == "epgshare_es":
-            return self._build_epgshare_to_staging("es")
-        if key == "epgshare_de":
-            return self._build_epgshare_to_staging("de")
+        urls = self._source_urls_for_key(key)
+        if urls:
+            return self._build_xmltv_to_staging(key, urls)
         return None
+
+    def _is_source_enabled(self, key):
+        if key == "koala_es":
+            return bool(get_setting("gapfill_use_koala", True))
+        if key in ("epgshare_es", "epgshare_de", "epgshare_at"):
+            return bool(get_setting("gapfill_use_epgshare", True))
+        if key in ("epgpw_es", "epgpw_de"):
+            return bool(get_setting("gapfill_use_epgpw", True))
+        if key in ("rytec_es", "rytec_de"):
+            return bool(get_setting("gapfill_use_rytec", True))
+        return True
+
+    def _ordered_keys_for_region(self, reg):
+        keys = []
+        if reg in ("es", "all"):
+            if self._is_source_enabled("koala_es"):
+                keys.append(("koala_es", "Koala 15d TV Guide"))
+            keys.append(("es_tdt", "TDTChannels TV Guide"))
+            if self._is_source_enabled("epgshare_es"):
+                keys.append(("epgshare_es", "EPGShare01 (ES)"))
+            if self._is_source_enabled("epgpw_es"):
+                keys.append(("epgpw_es", "EPG.pw (ES)"))
+            if self._is_source_enabled("rytec_es"):
+                keys.append(("rytec_es", "Rytec (ES)"))
+        if reg in ("de", "all"):
+            if self._is_source_enabled("epgshare_de"):
+                keys.append(("epgshare_de", "EPGShare01 (DE)"))
+            if self._is_source_enabled("epgshare_at"):
+                keys.append(("epgshare_at", "EPGShare01 (AT)"))
+            if self._is_source_enabled("epgpw_de"):
+                keys.append(("epgpw_de", "EPG.pw (DE)"))
+            if self._is_source_enabled("rytec_de"):
+                keys.append(("rytec_de", "Rytec (DE)"))
+        return keys
 
     def schedule_background_refresh_if_due(self, force=False):
         cfg_snap = self._get_cached_settings()
@@ -692,16 +900,13 @@ class TVGuideRepository:
         if not force and not cfg_snap["auto_bg"]:
             return []
 
-        keys = []
-        if region in ("auto", "all", "es"):
-            keys.extend(["es_tdt", "epgshare_es"])
-        if region in ("auto", "all", "de"):
-            keys.append("epgshare_de")
+        reg_arg = "all" if region in ("auto", "all") else region
+        keys = [k for k, _lbl in self._ordered_keys_for_region(reg_arg)]
 
         triggered = []
         for k in keys:
             bundle, mtime = self._read_existing_cache(k)
-            if force or bundle is None or self._is_stale(mtime, cfg_snap["ttl"]):
+            if force or bundle is None or self._is_stale(bundle, mtime, cfg_snap["ttl"]):
                 self._trigger_staging_bg(k)
                 triggered.append(k)
         return triggered
@@ -718,14 +923,10 @@ class TVGuideRepository:
         reg = cfg_snap["region"]
         if reg not in ("es", "de"):
             reg = infer_channel_region(channel_name)
-        if reg == "es":
-            order = ("es_tdt", "epgshare_es")
-        elif reg == "de":
-            order = ("epgshare_de",)
-        else:
-            order = ("epgshare_de", "es_tdt", "epgshare_es")
+        if reg not in ("es", "de"):
+            reg = "all"
 
-        for bkey in order:
+        for bkey, _lbl in self._ordered_keys_for_region(reg):
             bundle = self._get_bundle_nonblocking(bkey, allow_initial_sync=False)
             if not bundle:
                 continue
@@ -736,7 +937,10 @@ class TVGuideRepository:
         return ""
 
     def get_channel_events(self, channel_name, region_hint="auto", fallback_lang="en"):
-        """Non-blocking lookup returning the full cached event list for a channel."""
+        """
+        Non-blocking lookup returning the best/richest future event list for a channel
+        across all enabled sources in that region (respecting future horizon).
+        """
         cfg_snap = self._get_cached_settings()
         if cfg_snap["region"] == "disabled" or not channel_name:
             return []
@@ -747,21 +951,28 @@ class TVGuideRepository:
         reg = region_hint if region_hint in ("es", "de") else (
             cfg_snap["region"] if cfg_snap["region"] in ("es", "de") else infer_channel_region(channel_name, fallback_lang=fallback_lang)
         )
-        if reg == "es":
-            order = ("es_tdt", "epgshare_es")
-        elif reg == "de":
-            order = ("epgshare_de",)
-        else:
-            order = ("epgshare_de", "es_tdt", "epgshare_es")
+        if reg not in ("es", "de"):
+            reg = "all"
 
-        for bkey in order:
+        now = time.time()
+        best_evs = []
+        best_future_cnt = 0
+
+        for bkey, _lbl in self._ordered_keys_for_region(reg):
             bundle = self._get_bundle_nonblocking(bkey, allow_initial_sync=False)
             if not bundle:
                 continue
             entry = self._lookup_in_bundle(bundle, norm_ch, fuzzy=False)
-            if entry and entry[1]:
-                return entry[1]
-        return []
+            if not entry or not entry[1]:
+                continue
+            evs = entry[1]
+            future_cnt = sum(1 for e in evs if float(e.get("e", 0) or 0) > now)
+            if future_cnt > best_future_cnt:
+                best_future_cnt = future_cnt
+                best_evs = evs
+                if future_cnt >= 25:
+                    break
+        return best_evs
 
     def _lookup_in_bundle(self, bundle, norm_ch, fuzzy=False):
         if not bundle or not norm_ch:
@@ -823,13 +1034,11 @@ class TVGuideRepository:
             return {}
 
         at_ts = float(at_ts or time.time())
-        bundles = {}
         reg_setting = cfg_snap["region"]
-        if reg_setting in ("auto", "all", "es"):
-            bundles["es_tdt"] = (self._get_bundle_nonblocking("es_tdt", allow_initial_sync=False), "TDTChannels TV Guide")
-            bundles["epgshare_es"] = (self._get_bundle_nonblocking("epgshare_es", allow_initial_sync=False), "EPGShare01 (ES)")
-        if reg_setting in ("auto", "all", "de"):
-            bundles["epgshare_de"] = (self._get_bundle_nonblocking("epgshare_de", allow_initial_sync=False), "EPGShare01 (DE)")
+        reg_arg = "all" if reg_setting in ("auto", "all") else reg_setting
+        bundles = {}
+        for bkey, lbl in self._ordered_keys_for_region(reg_arg):
+            bundles[bkey] = (self._get_bundle_nonblocking(bkey, allow_initial_sync=False), lbl)
 
         results = {}
         for ch_name in channel_names:
@@ -839,14 +1048,10 @@ class TVGuideRepository:
             if not norm_ch:
                 continue
             reg = reg_setting if reg_setting in ("es", "de") else infer_channel_region(ch_name)
-            if reg == "es":
-                order = ("es_tdt", "epgshare_es")
-            elif reg == "de":
-                order = ("epgshare_de",)
-            else:
-                order = ("epgshare_de", "es_tdt", "epgshare_es")
+            if reg not in ("es", "de"):
+                reg = "all"
 
-            for bkey in order:
+            for bkey, _lbl in self._ordered_keys_for_region(reg):
                 b_pair = bundles.get(bkey)
                 if not b_pair or not b_pair[0]:
                     continue
@@ -885,15 +1090,11 @@ class TVGuideRepository:
             return None
 
         reg = region_hint if region_hint in ("es", "de") else infer_channel_region(channel_name, fallback_lang=fallback_lang)
-        if reg == "es":
-            order = [("es_tdt", "TDTChannels TV Guide"), ("epgshare_es", "EPGShare01 (ES)")]
-        elif reg == "de":
-            order = [("epgshare_de", "EPGShare01 (DE)")]
-        else:
-            order = [("epgshare_de", "EPGShare01 (DE)"), ("es_tdt", "TDTChannels TV Guide"), ("epgshare_es", "EPGShare01 (ES)")]
+        if reg not in ("es", "de"):
+            reg = "all"
 
         best_result = None
-        for key, src_label in order:
+        for key, src_label in self._ordered_keys_for_region(reg):
             bundle = self._get_bundle_nonblocking(key, allow_initial_sync=allow_initial_sync)
             if not bundle:
                 continue

@@ -23,11 +23,12 @@ from .pvr_config import (
 )
 
 try:
-    from enigma import eTimer
+    from enigma import eEPGCache, eTimer
     import NavigationInstance
     import Tools.Notifications as Notifications
     HAS_ENIGMA = True
 except ImportError:
+    eEPGCache = None
     eTimer = None
     NavigationInstance = None
     Notifications = None
@@ -470,6 +471,32 @@ class TimerDaemon:
         self._started_at = time.monotonic()
         self._startup_gapfill_done = False
         self._last_gapfill_ts = time.monotonic()
+        self._last_epg_dat_mtime = self._read_epg_dat_mtime()
+        self._last_epg_dat_size = self._read_epg_dat_size()
+
+    def _get_epg_dat_path(self):
+        try:
+            from Components.config import config
+            p = getattr(config.misc, "epgcache_filename", None)
+            if p and hasattr(p, "value") and p.value:
+                return str(p.value)
+        except Exception:
+            pass
+        return "/media/usb/epg.dat" if os.path.isdir("/media/usb") else "/etc/enigma2/epg.dat"
+
+    def _read_epg_dat_mtime(self):
+        try:
+            p = self._get_epg_dat_path()
+            return os.path.getmtime(p) if os.path.isfile(p) else 0.0
+        except Exception:
+            return 0.0
+
+    def _read_epg_dat_size(self):
+        try:
+            p = self._get_epg_dat_path()
+            return os.path.getsize(p) if os.path.isfile(p) else 0
+        except Exception:
+            return 0
 
     def start(self, session=None):
         if session is not None:
@@ -478,6 +505,8 @@ class TimerDaemon:
             return
         self._running = True
         self._started_at = time.monotonic()
+        self._last_epg_dat_mtime = self._read_epg_dat_mtime()
+        self._last_epg_dat_size = self._read_epg_dat_size()
         self._timer.callback.append(self.tick)
         self._timer.start(10000, False)
         print("[XStreamityPVR][TimerDaemon] Started background scheduler.")
@@ -494,12 +523,35 @@ class TimerDaemon:
         if not self._running:
             return
         now = time.time()
+        now_m = time.monotonic()
+
+        # Multi-signal external overwrite / flush detector
+        try:
+            from .epg_gap_filler import EPGGapFiller
+            gf = EPGGapFiller.get_instance()
+            cur_mtime = self._read_epg_dat_mtime()
+            cur_size = self._read_epg_dat_size()
+
+            if not gf.is_self_injecting():
+                # External plugin updated or truncated epg.dat on disk
+                if (cur_mtime > self._last_epg_dat_mtime and (now_m - gf.get_last_run_monotonic()) > 20.0) or (
+                    self._last_epg_dat_size > 50000 and cur_size < 10000
+                ):
+                    self._last_epg_dat_mtime = cur_mtime
+                    self._last_epg_dat_size = cur_size
+                    print("[XStreamityPVR][TimerDaemon] External epg.dat change detected -> running gap-fill recovery...")
+                    if get_setting("openvix_epg_gapfill_mode", EPG_GAPFILL_AUTO) == EPG_GAPFILL_AUTO:
+                        gf.fill_all_bouquet_gaps_async(respect_setting=True)
+            else:
+                self._last_epg_dat_mtime = cur_mtime
+                self._last_epg_dat_size = cur_size
+        except Exception as e:
+            print("[XStreamityPVR][TimerDaemon] epg.dat monitor note:", e)
 
         # Once Enigma2 has finished loading epg.dat (~35s after boot), run automatic EPG gap-fill
-        # Skip if EPGImportHook already performed the startup gap-fill
-        if not self._startup_gapfill_done and (time.monotonic() - self._started_at) >= 35.0:
+        if not self._startup_gapfill_done and (now_m - self._started_at) >= 35.0:
             self._startup_gapfill_done = True
-            self._last_gapfill_ts = time.monotonic()
+            self._last_gapfill_ts = now_m
             try:
                 if get_setting("openvix_epg_gapfill_mode", EPG_GAPFILL_AUTO) == EPG_GAPFILL_AUTO:
                     from .tv_guide_providers import TVGuideRepository
@@ -512,8 +564,8 @@ class TimerDaemon:
 
         # Regular periodic gap-fill every configured N hours (0 = boot & post-EPGImport only)
         gap_hours = int(get_setting("gapfill_interval_hours", 6) or 0)
-        if self._startup_gapfill_done and gap_hours > 0 and (time.monotonic() - self._last_gapfill_ts) >= (gap_hours * 3600.0):
-            self._last_gapfill_ts = time.monotonic()
+        if self._startup_gapfill_done and gap_hours > 0 and (now_m - self._last_gapfill_ts) >= (gap_hours * 3600.0):
+            self._last_gapfill_ts = now_m
             try:
                 if get_setting("openvix_epg_gapfill_mode", EPG_GAPFILL_AUTO) == EPG_GAPFILL_AUTO:
                     from .tv_guide_providers import TVGuideRepository

@@ -34,7 +34,7 @@ def extract_iptv_info_from_sref(sref):
     lower = ref_str.lower()
     if "127.0.0.1" in lower and "/stream.ts" in lower:
         return None
-    if ":/" in ref_str and ("/media/" in ref_str or "/tmp/" in ref_str) and "http" not in lower:
+    if ":/" in ref_str and ("/media/" in lower or "/tmp/" in lower) and "http" not in lower:
         return None
 
     is_iptv = (
