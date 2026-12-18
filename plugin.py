@@ -615,6 +615,13 @@ def Plugins(**kwargs):
         fnc=open_live_extra_epg_ext,
         needsRestart=False,
     )
+    extra_epg_eventinfo = PluginDescriptor(
+        name=_("XStreamityPVR: Extra EPG Info"),
+        description=_("Show enriched TV Guide / TMDB / IMDb / Episode info for current TV channel"),
+        where=PluginDescriptor.WHERE_EVENTINFO,
+        fnc=open_live_extra_epg_ext,
+        needsRestart=False,
+    )
 
     boot_start = PluginDescriptor(name=pluginname, description=description, where=[PluginDescriptor.WHERE_AUTOSTART, PluginDescriptor.WHERE_SESSIONSTART], fnc=bootstart, needsRestart=True)
 
@@ -623,6 +630,7 @@ def Plugins(**kwargs):
 
     result.append(extensions_menu)
     result.append(extra_epg_ext)
+    result.append(extra_epg_eventinfo)
 
     if cfg.main.value:
         result.append(main_menu)

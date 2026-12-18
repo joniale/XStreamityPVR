@@ -247,17 +247,24 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         self.fetchRtCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("ratings_fetch_rt", True))))
         self.fetchFaCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("ratings_fetch_fa", True))))
 
-        self.enableOpenViXLiveInfoCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("enable_openvix_live_info", False))))
+        self.enableOpenViXLiveInfoCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("enable_openvix_live_info", True))))
         ovix_key_choices = [
-            ("yellow_infobar", "InfoBar YELLOW Button (Replaces EPGSearch)"),
-            ("yellow_long", "InfoBar Long-YELLOW Button (Replaces IMDb)"),
+            ("stop_live", "STOP Button on Live TV (Idle when no Timeshift - Recommended)"),
+            ("info_long", "Long-INFO Button on Live TV (Direct, bypasses plugin list)"),
+            ("epg_long", "Long-EPG Button on Live TV (Direct, bypasses plugin list)"),
+            ("subtitle_long", "Long-SUBTITLE Button on Live TV"),
+            ("help_long", "Long-HELP Button on Live TV"),
+            ("text_btn", "TEXT Button on Live TV (Replaces Teletext)"),
+            ("yellow_long", "Long-YELLOW Button on Live TV (Replaces IMDb)"),
+            ("yellow_infobar", "YELLOW Button on Live TV (Replaces EPGSearch)"),
             ("channel_providers", "Channel List YELLOW Button (Replaces Providers)"),
-            ("both_yellow", "Both InfoBar YELLOW & Channel List Providers"),
-            ("extensions_only", "Extensions Menu Only (No button override)"),
+            ("extensions_only", "Extensions / EventInfo Menu Only (No direct button)"),
         ]
-        cur_okey = str(self.pvr_cfg.get("openvix_live_info_key", "yellow_infobar"))
+        cur_okey = str(self.pvr_cfg.get("openvix_live_info_key", "stop_live"))
+        if cur_okey == "both_yellow":
+            cur_okey = "channel_providers"
         if cur_okey not in [c[0] for c in ovix_key_choices]:
-            cur_okey = "yellow_infobar"
+            cur_okey = "stop_live"
         self.openViXLiveKeyCfg = NoSave(ConfigSelection(default=cur_okey, choices=ovix_key_choices))
 
         region_choices = [
@@ -343,6 +350,8 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
 
         self.list = [
             getConfigListEntry("Backup & Restore (Export/Import Playlists, Keys & Plugins):", self.backupActionCfg),
+            getConfigListEntry("Enable 1-Button Extra EPG Info in OpenViX TV:", self.enableOpenViXLiveInfoCfg),
+            getConfigListEntry("OpenViX Extra EPG Info Hotkey (Direct 1-Press):", self.openViXLiveKeyCfg),
             getConfigListEntry("OpenViX Central EPG Gap-Filler (Empty Slots Only):", self.gapFillModeCfg),
             getConfigListEntry("OpenViX EPG Gap-Fill Periodic Schedule:", self.gapFillIntervalCfg),
             getConfigListEntry("Run OpenViX EPG Gap-Fill Now (0 IPTV conn):", self.gapFillNowCfg),
@@ -357,8 +366,6 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
             getConfigListEntry("AI EPG Assistant (Priority Parser when enabled):", self.aiProviderCfg),
             getConfigListEntry("AI & Extra EPG Language:", self.aiLangCfg),
             getConfigListEntry("AI API Key (OK to type or /etc/.../ai_key.txt):", self.aiApiKeyCfg),
-            getConfigListEntry("[Experimental] Enable Extra EPG Info in OpenViX TV:", self.enableOpenViXLiveInfoCfg),
-            getConfigListEntry("OpenViX Extra EPG Info Hotkey:", self.openViXLiveKeyCfg),
             getConfigListEntry("Alternative TV Guide Region (Missing/Rich EPG):", self.tvGuideRegionCfg),
             getConfigListEntry("Alternative TV Guide Refresh Frequency:", self.altEpgRefreshDaysCfg),
             getConfigListEntry("Auto-Update Alternative TV Guide in Background:", self.altEpgAutoBgCfg),
@@ -395,8 +402,7 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         from ..core.tv_guide_providers import TVGuideRepository
 
         repo = TVGuideRepository.get_instance()
-        triggered = repo.schedule_background_refresh_if_due(force=False)
-        stats = repo.get_total_cache_stats()
+        repo.schedule_background_refresh_if_due(force=False)
 
         def _on_finished(res):
             if res.get("busy"):
@@ -605,6 +611,11 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         self.pvr_cfg["conflict_default_action"] = self.conflictDefaultCfg.value
 
         save_pvr_settings(self.pvr_cfg)
+        try:
+            from ..core.openvix_hook import refresh_openvix_infobar_hotkeys
+            refresh_openvix_infobar_hotkeys()
+        except Exception:
+            pass
         self.close()
 
     def cancel(self):

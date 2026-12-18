@@ -2,6 +2,7 @@
 import time
 from urllib.parse import unquote
 
+from Components.ActionMap import ActionMap
 from enigma import eEPGCache, eServiceReference, eTimer
 from Screens.MessageBox import MessageBox
 from ServiceReference import ServiceReference
@@ -15,6 +16,19 @@ from .pvr_config import EPG_GAPFILL_AUTO, SAFE_MODE_ALWAYS, get_setting
 _INSTALLED = False
 _EPGIMPORT_HOOKED = False
 _POST_EPGI_TIMERS = []
+_LAST_TIMESHIFT_STOP_TS = 0.0
+_ROOT_SESSION = None
+
+_LIVE_INFO_KEY_TO_ACTION = {
+    "stop_live": "stop",
+    "info_long": "info_long",
+    "epg_long": "epg_long",
+    "subtitle_long": "subtitle_long",
+    "help_long": "displayHelp_long",
+    "text_btn": "text",
+    "yellow_long": "yellow_long",
+    "yellow_infobar": "yellow",
+}
 
 
 def extract_iptv_info_from_sref(sref):
@@ -136,8 +150,8 @@ def _patch_live_instances(rec_wrapper, epgsearch_wrapper, imdb_wrapper, provider
             _rebind_actionmap_key(ib, ("InstantRecordActions", "instantRecordActions"), "instantRecord", rec_wrapper)
             _rebind_actionmap_key(ib, ("InstantExtensionsActions", "InfobarExtensions"), "openEPGSearch", epgsearch_wrapper)
             _rebind_actionmap_key(ib, ("InstantExtensionsActions", "InfobarExtensions"), "openIMDB", imdb_wrapper)
+            _attach_infobar_hotkey_map(ib)
 
-            # Rebind channel list attached to InfoBar
             csel = getattr(ib, "servicelist", None)
             if csel is not None:
                 _rebind_actionmap_key(csel, ("ChannelSelectBaseActions",), "showProviders", providers_wrapper)
@@ -151,6 +165,74 @@ def _patch_live_instances(rec_wrapper, epgsearch_wrapper, imdb_wrapper, provider
             _rebind_actionmap_key(csel_inst, ("ChannelSelectBaseActions",), "showProviders", providers_wrapper)
     except Exception as e:
         print("[XStreamityPVR][OpenViXHook] Patch ChannelSelection note:", e)
+
+
+def _on_infobar_live_info_hotkey(ib, act_name):
+    if not get_setting("enable_openvix_live_info", True):
+        return 0
+    if act_name == "stop":
+        try:
+            if hasattr(ib, "timeshiftEnabled") and ib.timeshiftEnabled():
+                return 0
+        except Exception:
+            pass
+        if (time.monotonic() - _LAST_TIMESHIFT_STOP_TS) < 2.0:
+            return 0
+
+    sess = getattr(ib, "session", None) or _ROOT_SESSION
+    if sess is not None and getattr(sess, "current_dialog", None) is not ib:
+        return 0
+    try:
+        sref = sess.nav.getCurrentlyPlayingServiceReference() if sess else None
+        if sref is not None:
+            open_live_extra_info_from_sref(sess, sref)
+            return 1
+    except Exception as e:
+        print("[XStreamityPVR][OpenViXHook] InfoBar hotkey error ({}): {}".format(act_name, e))
+    return 0
+
+
+def _sync_infobar_hotkey_map(ib):
+    if ib is None or "XStreamityPVRHotkeyActions" not in ib:
+        return
+    am = ib["XStreamityPVRHotkeyActions"]
+    enabled = bool(get_setting("enable_openvix_live_info", True))
+    key_mode = str(get_setting("openvix_live_info_key", "stop_live") or "stop_live")
+    action_id = _LIVE_INFO_KEY_TO_ACTION.get(key_mode)
+
+    if enabled and action_id:
+        am.actions = {
+            action_id: lambda _ib=ib, _act=action_id: _on_infobar_live_info_hotkey(_ib, _act)
+        }
+        am.setEnabled(True)
+        if getattr(ib, "execing", False) and not getattr(am, "bound", False):
+            try:
+                am.execBegin()
+            except Exception:
+                pass
+        print("[XStreamityPVR][OpenViXHook] Active Live Info shortcut on InfoBar: '{}' (mode={}).".format(action_id, key_mode))
+    else:
+        am.actions = {}
+        am.setEnabled(False)
+
+
+def _attach_infobar_hotkey_map(ib):
+    if ib is None:
+        return
+    if "XStreamityPVRHotkeyActions" not in ib:
+        ib["XStreamityPVRHotkeyActions"] = ActionMap(["ButtonSetupActions"], {}, prio=-15)
+    _sync_infobar_hotkey_map(ib)
+
+
+def refresh_openvix_infobar_hotkeys():
+    """Update live InfoBar single-button Extra EPG Info shortcut immediately after saving Settings."""
+    try:
+        from Screens.InfoBar import InfoBar
+        ib = getattr(InfoBar, "instance", None)
+        if ib is not None:
+            _attach_infobar_hotkey_map(ib)
+    except Exception as e:
+        print("[XStreamityPVR][OpenViXHook] refresh_openvix_infobar_hotkeys note:", e)
 
 
 def _install_epgimport_post_hook():
@@ -216,22 +298,42 @@ def _install_epgimport_post_hook():
 
 
 def install_openvix_hooks(session):
-    global _INSTALLED
+    global _INSTALLED, _ROOT_SESSION, _LAST_TIMESHIFT_STOP_TS
+    _ROOT_SESSION = session
     _install_epgimport_post_hook()
     if _INSTALLED:
+        refresh_openvix_infobar_hotkeys()
         return
 
     try:
+        from Screens.InfoBar import InfoBar
         from Screens.InfoBarGenerics import InfoBarExtensions, InfoBarInstantRecord
         from Screens.ChannelSelection import ChannelSelectionBase
+        from Components.Timeshift import InfoBarTimeshift
         import RecordTimer as RTModule
 
+        orig_infobar_init = InfoBar.__init__
+        orig_stop_timeshift = InfoBarTimeshift.stopTimeshift
         orig_instant_record = InfoBarInstantRecord.instantRecord
         orig_do_activate = RTModule.RecordTimer.doActivate
         orig_entry_activate = RTModule.RecordTimerEntry.activate
         orig_show_epg_search = InfoBarExtensions.showEPGSearch
         orig_show_imdb = InfoBarExtensions.showIMDB
         orig_show_providers = ChannelSelectionBase.showProviders
+
+        def _hooked_infobar_init(self, *args, **kwargs):
+            orig_infobar_init(self, *args, **kwargs)
+            _attach_infobar_hotkey_map(self)
+
+        def _hooked_stop_timeshift(self, *args, **kwargs):
+            global _LAST_TIMESHIFT_STOP_TS
+            try:
+                ts = self.getTimeshift()
+                if ts and ts.isTimeshiftEnabled():
+                    _LAST_TIMESHIFT_STOP_TS = time.monotonic()
+            except Exception:
+                pass
+            return orig_stop_timeshift(self, *args, **kwargs)
 
         def _hooked_instant_record(self, serviceRef=None):
             if not get_setting("intercept_openvix_iptv_rec", False):
@@ -287,7 +389,7 @@ def install_openvix_hooks(session):
             )
 
         def _hooked_show_epg_search(self, *args, **kwargs):
-            if get_setting("enable_openvix_live_info", False) and get_setting("openvix_live_info_key", "yellow_infobar") in ("yellow_infobar", "both_yellow"):
+            if get_setting("enable_openvix_live_info", True) and get_setting("openvix_live_info_key", "stop_live") == "yellow_infobar":
                 sess = getattr(self, "session", None) or session
                 try:
                     sref = sess.nav.getCurrentlyPlayingServiceReference()
@@ -299,7 +401,7 @@ def install_openvix_hooks(session):
             return orig_show_epg_search(self, *args, **kwargs)
 
         def _hooked_show_imdb(self, *args, **kwargs):
-            if get_setting("enable_openvix_live_info", False) and get_setting("openvix_live_info_key", "yellow_infobar") == "yellow_long":
+            if get_setting("enable_openvix_live_info", True) and get_setting("openvix_live_info_key", "stop_live") == "yellow_long":
                 sess = getattr(self, "session", None) or session
                 try:
                     sref = sess.nav.getCurrentlyPlayingServiceReference()
@@ -311,7 +413,7 @@ def install_openvix_hooks(session):
             return orig_show_imdb(self, *args, **kwargs)
 
         def _hooked_show_providers(self, *args, **kwargs):
-            if get_setting("enable_openvix_live_info", False) and get_setting("openvix_live_info_key", "yellow_infobar") in ("channel_providers", "both_yellow"):
+            if get_setting("enable_openvix_live_info", True) and get_setting("openvix_live_info_key", "stop_live") == "channel_providers":
                 sess = getattr(self, "session", None) or session
                 try:
                     sref = None
@@ -489,6 +591,8 @@ def install_openvix_hooks(session):
                     return handled
             return orig_entry_activate(entry_self)
 
+        InfoBar.__init__ = _hooked_infobar_init
+        InfoBarTimeshift.stopTimeshift = _hooked_stop_timeshift
         InfoBarInstantRecord.instantRecord = _hooked_instant_record
         InfoBarExtensions.showEPGSearch = _hooked_show_epg_search
         InfoBarExtensions.showIMDB = _hooked_show_imdb
