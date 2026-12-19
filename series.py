@@ -1096,7 +1096,7 @@ class XStreamity_Series_Categories(Screen):
                             favourite = True
                             break
                 else:
-                    glob.active_playlist["player_info"]["vodfavourites"] = []
+                    glob.active_playlist["player_info"]["seriesfavourites"] = []
 
                 next_url = "{}&action=get_series_info&series_id={}".format(str(self.player_api), str(series_id))
 
@@ -1457,13 +1457,8 @@ class XStreamity_Series_Categories(Screen):
         self.main_list = []
 
         # 0 index, 1 name, 2 series_id, 3 cover, 4 plot, 5 cast, 6 director, 7 genre, 8 releaseDate, 9 rating, 10 last_modified, 11 next_url, 12 tmdb, 13 hidden, 14 year, 15 backdrop, 16 favourite
-        from .core.pvr_config import get_setting
-        from .core.ratings_manager import RatingsManager
-        rm = RatingsManager.get_instance()
-        r_src = str(get_setting("rating_source", "tmdb") or "tmdb")
         visible = [x for x in self.list2 if not x[13]]
-        rec_map = rm.get_records_for_uids(["series:" + str(x[2]) for x in visible])
-        self.main_list = [buildSeriesTitlesList(x[0], rm.format_title_with_rating(x[1], rec_map.get("series:" + str(x[2])), r_src), x[2], x[3], x[4], x[5], x[6], x[7], x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], x[16], self._px_more, self._px_fav) for x in visible]
+        self.main_list = [buildSeriesTitlesList(x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], x[16], self._px_more, self._px_fav) for x in visible]
         self["main_list"].setList(self.main_list)
 
         self.showVod()
@@ -3903,7 +3898,7 @@ class XStreamity_Series_Categories(Screen):
             else:
                 self["facts"].setText(summary)
 
-    def _applyRatingSortNow(self, activelist, descending=True, sortlist=None, advance_sort=True):
+    def _applyRatingSortNow(self, activelist, descending=True, sortlist=None, advance_sort=True, focus_uid=None):
         from .core.pvr_config import get_setting
         from .core.ratings_manager import RatingsManager
         rm = RatingsManager.get_instance()
@@ -3918,9 +3913,18 @@ class XStreamity_Series_Categories(Screen):
             self.sortText = _("Sort: Rating Lo") if descending else _("Sort: A-Z")
         self["key_yellow"].setText(self.sortText)
         glob.nextlist[-1]["sort"] = self.sortText
-        if self["main_list"].getCurrent():
-            self["main_list"].setIndex(0)
+        glob.nextlist[-1]["index"] = 0
+        glob.currentchannellistindex = 0
         self.buildLists()
+        if focus_uid:
+            target_id = str(focus_uid).split(":", 1)[-1]
+            for idx, row in enumerate(self.main_list):
+                if len(row) > 4 and str(row[4]) == target_id:
+                    glob.nextlist[-1]["index"] = idx
+                    glob.currentchannellistindex = idx
+                    self["main_list"].setIndex(idx)
+                    self.selectionChanged()
+                    break
 
     def _handleRatingSort(self, activelist, descending=True, sortlist=None):
         from .core.ratings_manager import RatingsManager
@@ -3976,7 +3980,7 @@ class XStreamity_Series_Categories(Screen):
     def _afterCompareScreen(self, cmp_res, activelist, descending, sortlist):
         if cmp_res and cmp_res.get("applied"):
             desc_dir = cmp_res.get("sort_dir", "desc") == "desc"
-            self._applyRatingSortNow(activelist, descending=desc_dir, sortlist=None, advance_sort=False)
+            self._applyRatingSortNow(activelist, descending=desc_dir, sortlist=None, advance_sort=False, focus_uid=cmp_res.get("selected_uid"))
         else:
             self._applyRatingSortNow(activelist, descending=descending, sortlist=sortlist, advance_sort=True)
 

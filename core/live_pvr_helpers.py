@@ -1,9 +1,6 @@
 # -*- coding: utf-8 -*-
-import base64
 import time
-from datetime import datetime, timedelta
 
-import requests
 from Screens.ChoiceBox import ChoiceBox
 from Screens.MessageBox import MessageBox
 from ServiceReference import ServiceReference
@@ -249,7 +246,7 @@ def _stop_busy_and_play(answer, on_allowed):
 # ----------------------------------------------------------------------
 
 def build_xtream_short_epg_fetcher(playlist, stream_id):
-    """Return a zero-video-connection callable fetching Xtream get_short_epg."""
+    """Return a zero-video-connection callable delegating to the shared fetch_xtream_short_epg."""
     pi = (playlist or {}).get("playlist_info", {}) or {}
     pl_info = (playlist or {}).get("player_info", {}) or {}
     player_api = str(pi.get("player_api", "")).strip()
@@ -258,86 +255,8 @@ def build_xtream_short_epg_fetcher(playlist, stream_id):
     shift = int(pl_info.get("serveroffset", 0) or 0)
 
     def _fetch():
-        url = "{}&action=get_short_epg&stream_id={}&limit=3".format(player_api, stream_id)
-        try:
-            r = requests.get(
-                url,
-                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/145.0.0.0"},
-                timeout=(4, 6),
-                verify=False,
-            )
-            if r.status_code != 200:
-                r.close()
-                return None
-            listings = (r.json() or {}).get("epg_listings") or []
-            r.close()
-        except Exception:
-            return None
-
-        parsed = []
-        fmts = ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H-%M-%S", "%Y-%m-%d-%H:%M:%S")
-        for row in listings:
-            try:
-                t_raw = row.get("title", "")
-                d_raw = row.get("description", "")
-                title = base64.b64decode(t_raw).decode("utf-8", "ignore").strip() if t_raw else ""
-                desc = base64.b64decode(d_raw).decode("utf-8", "ignore").strip() if d_raw else ""
-                s_str = row.get("start", "")
-                e_str = row.get("end", row.get("stop", ""))
-                s_dt = None
-                e_dt = None
-                for fmt in fmts:
-                    if not s_dt and s_str:
-                        try:
-                            s_dt = datetime.strptime(s_str, fmt) + timedelta(hours=shift)
-                        except Exception:
-                            pass
-                    if not e_dt and e_str:
-                        try:
-                            e_dt = datetime.strptime(e_str, fmt) + timedelta(hours=shift)
-                        except Exception:
-                            pass
-                if s_dt and e_dt and title:
-                    parsed.append({
-                        "title": title,
-                        "desc": desc,
-                        "start_ts": s_dt.timestamp(),
-                        "end_ts": e_dt.timestamp(),
-                    })
-            except Exception:
-                continue
-
-        if not parsed:
-            return None
-        now = time.time()
-        cur = None
-        nxt = None
-        for i, ev in enumerate(parsed):
-            if ev["start_ts"] <= now < ev["end_ts"]:
-                cur = ev
-                if i + 1 < len(parsed):
-                    nxt = parsed[i + 1]
-                break
-            if ev["end_ts"] > now and cur is None:
-                cur = ev
-                if i + 1 < len(parsed):
-                    nxt = parsed[i + 1]
-                break
-        if not cur:
-            cur = parsed[0]
-            if len(parsed) > 1:
-                nxt = parsed[1]
-
-        return {
-            "title": cur["title"],
-            "desc": cur["desc"],
-            "start_ts": cur["start_ts"],
-            "end_ts": cur["end_ts"],
-            "next_title": nxt["title"] if nxt else "",
-            "next_desc": nxt["desc"] if nxt else "",
-            "next_start_ts": nxt["start_ts"] if nxt else 0.0,
-            "next_end_ts": nxt["end_ts"] if nxt else 0.0,
-        }
+        from .live_epg_enricher import fetch_xtream_short_epg
+        return fetch_xtream_short_epg(player_api, stream_id, serveroffset=shift, timeout=(4.0, 6.0))
 
     return _fetch
 

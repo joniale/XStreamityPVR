@@ -65,7 +65,7 @@ class RatingsCompareScreen(Screen):
         <widget name="detail_desc" position="90,740" size="1740,145" font="Regular;24" foregroundColor="#c9d1d9" backgroundColor="#00161b22" valign="top" transparent="1" zPosition="2" />
 
         <eLabel position="90,895" size="1740,2" backgroundColor="#0030363d" zPosition="2" />
-        <widget name="shortcut_bar" position="90,906" size="1740,36" font="Regular;22" foregroundColor="#8b949e" backgroundColor="#00161b22" transparent="1" zPosition="2" />
+        <widget name="shortcut_bar" position="90,906" size="1740,36" font="Regular;21" foregroundColor="#8b949e" backgroundColor="#00161b22" transparent="1" zPosition="2" />
 
         <widget name="key_red" position="90,952" size="280,55" font="Regular;26" foregroundColor="#ff7b72" backgroundColor="#00161b22" valign="center" transparent="1" zPosition="2" />
         <widget name="key_green" position="390,952" size="560,55" font="Regular;26" foregroundColor="#3fb950" backgroundColor="#00161b22" valign="center" transparent="1" zPosition="2" />
@@ -111,7 +111,7 @@ class RatingsCompareScreen(Screen):
         self["detail_desc_hdr"] = Label("")
         self["detail_desc"] = Label("")
         self["shortcut_bar"] = Label(
-            "Sort Keys: [1] IMDb  [2] RT-Crit  [3] RT-Aud  [4] FilmAffinity  [5] TMDB   |   [0] Cycle Desc Source   |   [REC/6] Fetch Menu"
+            "OK: Jump to Item  |  [1] IMDb  [2] RT-Crit  [3] RT-Aud  [4] FA  [5] TMDB  |  [0] Desc Source  |  [REC/6] Fetch Menu"
         )
 
         self["key_red"] = Label("Back")
@@ -124,7 +124,8 @@ class RatingsCompareScreen(Screen):
             {
                 "cancel": self.closeWithoutApply,
                 "red": self.closeWithoutApply,
-                "ok": self.applyAndClose,
+                "ok": self.selectAndJumpToItem,
+                "OK": self.selectAndJumpToItem,
                 "green": self.applyAndClose,
                 "yellow": self.cycleSortSource,
                 "blue": self.toggleSortDirection,
@@ -198,9 +199,9 @@ class RatingsCompareScreen(Screen):
             uid = it["uid"]
             rec = self._records.get(uid)
             clean_title = strip_rating_prefix(it.get("title", ""))
-            yr = (rec.get("year") if rec else "") or it.get("year", "")
+            yr = str((rec.get("year") if rec else "") or it.get("year", "") or "").strip()
             disp = "#{:03d} {}".format(pos, clean_title)
-            if yr and "({})".format(yr) not in disp:
+            if yr and yr not in disp:
                 disp = "{} ({})".format(disp, yr)
             if len(disp) > 58:
                 disp = disp[:55] + "..."
@@ -230,9 +231,9 @@ class RatingsCompareScreen(Screen):
         rec = self._records.get(uid)
         item = next((x for x in self.media_items if x["uid"] == uid), None)
         title = strip_rating_prefix((item or {}).get("title", "") or sel[0])
-        yr = (rec.get("year") if rec else "") or (item or {}).get("year", "")
+        yr = str((rec.get("year") if rec else "") or (item or {}).get("year", "") or "").strip()
         summary = self.mgr.format_compact_summary(rec) if rec else "Not downloaded yet (press REC/6 to fetch)"
-        yr_str = " ({})".format(yr) if (yr and "({})".format(yr) not in title) else ""
+        yr_str = " ({})".format(yr) if (yr and yr not in title) else ""
         self["detail_title"].setText("{}{}   |   {}".format(title, yr_str, summary or "No scores available"))
 
         desc_txt, used_lbl = self.mgr.get_description(rec, self.desc_source, fallback=True)
@@ -334,6 +335,20 @@ class RatingsCompareScreen(Screen):
     def _onFetchDone(self, result=None):
         self.reloadFromCache()
 
+    def selectAndJumpToItem(self):
+        sel = self["compare_list"].getCurrent()
+        selected_uid = sel[6] if (sel and len(sel) > 6) else None
+        set_setting("rating_source", self.sort_source)
+        set_setting("desc_source", self.desc_source)
+        set_setting("ratings_sort_dir", "desc" if self.sort_desc else "asc")
+        self.close({
+            "applied": True,
+            "rating_source": self.sort_source,
+            "desc_source": self.desc_source,
+            "sort_dir": "desc" if self.sort_desc else "asc",
+            "selected_uid": selected_uid,
+        })
+
     def applyAndClose(self):
         set_setting("rating_source", self.sort_source)
         set_setting("desc_source", self.desc_source)
@@ -343,6 +358,7 @@ class RatingsCompareScreen(Screen):
             "rating_source": self.sort_source,
             "desc_source": self.desc_source,
             "sort_dir": "desc" if self.sort_desc else "asc",
+            "selected_uid": None,
         })
 
     def closeWithoutApply(self):

@@ -287,9 +287,14 @@ class XStreamityCueSheetSupport:
         self.is_closing = False
         self.started = False
         self.resume_point = ""
-        if not os.path.exists("/etc/enigma2/xstreamitypvr/resumepoints.pkl"):
-            with open("/etc/enigma2/xstreamitypvr/resumepoints.pkl", "w"):
-                pass
+        if not os.path.exists("/etc/enigma2/xstreamitypvr/resumepoints.pkl") or os.path.getsize("/etc/enigma2/xstreamitypvr/resumepoints.pkl") == 0:
+            try:
+                import pickle
+                os.makedirs("/etc/enigma2/xstreamitypvr", exist_ok=True)
+                with open("/etc/enigma2/xstreamitypvr/resumepoints.pkl", "wb") as _rf:
+                    pickle.dump({}, _rf, pickle.HIGHEST_PROTOCOL)
+            except Exception as _re:
+                print(_re)
 
         self.__event_tracker = ServiceEventTracker(screen=self, eventmap={
             iPlayableService.evUpdatedInfo: self.__serviceStarted,

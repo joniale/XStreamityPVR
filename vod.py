@@ -1112,15 +1112,9 @@ class XStreamity_Vod_Categories(Screen):
         else:
             filtered_list = [x for x in self.list2 if not x[10]]
 
-        from .core.pvr_config import get_setting
-        from .core.ratings_manager import RatingsManager
-        rm = RatingsManager.get_instance()
-        r_src = str(get_setting("rating_source", "tmdb") or "tmdb")
-        rec_map = rm.get_records_for_uids(["vod:" + str(x[2]) for x in filtered_list])
-
         self.main_list = [
             buildVodStreamList(
-                x[0], rm.format_title_with_rating(x[1], rec_map.get("vod:" + str(x[2])), r_src), x[2], x[3], x[4], x[5], x[6], x[7], x[8], x[10], x[11], x[12], x[13],
+                x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], x[8], x[10], x[11], x[12], x[13],
                 watched_set, self._px_play, self._px_play2, self._px_fav, self._px_watched
             )
             for x in filtered_list
@@ -3384,7 +3378,7 @@ class XStreamity_Vod_Categories(Screen):
             else:
                 self["facts"].setText(summary)
 
-    def _applyRatingSortNow(self, activelist, descending=True, sortlist=None, advance_sort=True):
+    def _applyRatingSortNow(self, activelist, descending=True, sortlist=None, advance_sort=True, focus_uid=None):
         from .core.pvr_config import get_setting
         from .core.ratings_manager import RatingsManager
         rm = RatingsManager.get_instance()
@@ -3399,9 +3393,18 @@ class XStreamity_Vod_Categories(Screen):
             self.sortText = _("Sort: Rating Lo") if descending else _("Sort: A-Z")
         self["key_yellow"].setText(self.sortText)
         glob.nextlist[-1]["sort"] = self.sortText
-        if self["main_list"].getCurrent():
-            self["main_list"].setIndex(0)
+        glob.nextlist[-1]["index"] = 0
+        glob.currentchannellistindex = 0
         self.buildLists()
+        if focus_uid:
+            target_id = str(focus_uid).split(":", 1)[-1]
+            for idx, row in enumerate(self.main_list):
+                if len(row) > 4 and str(row[4]) == target_id:
+                    glob.nextlist[-1]["index"] = idx
+                    glob.currentchannellistindex = idx
+                    self["main_list"].setIndex(idx)
+                    self.selectionChanged()
+                    break
 
     def _handleRatingSort(self, activelist, descending=True, sortlist=None):
         from .core.ratings_manager import RatingsManager
@@ -3457,7 +3460,7 @@ class XStreamity_Vod_Categories(Screen):
     def _afterCompareScreen(self, cmp_res, activelist, descending, sortlist):
         if cmp_res and cmp_res.get("applied"):
             desc_dir = cmp_res.get("sort_dir", "desc") == "desc"
-            self._applyRatingSortNow(activelist, descending=desc_dir, sortlist=None, advance_sort=False)
+            self._applyRatingSortNow(activelist, descending=desc_dir, sortlist=None, advance_sort=False, focus_uid=cmp_res.get("selected_uid"))
         else:
             self._applyRatingSortNow(activelist, descending=descending, sortlist=sortlist, advance_sort=True)
 

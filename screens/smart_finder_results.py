@@ -82,6 +82,13 @@ _TAG_SHORT_MAP = {
 }
 _TAG_SHORT_MAP.update(_GENRE_LABEL_MAP)
 
+_RATING_SHORT_NAMES = {
+    RATING_SOURCE_IMDB: "IMDb",
+    RATING_SOURCE_TMDB: "TMDB",
+    RATING_SOURCE_FA: "FA",
+    RATING_SOURCE_RT_CRITIC: "RT-C",
+}
+
 _POSTER_WORKERS = 6
 
 _SKIN_LIVE = """
@@ -97,14 +104,14 @@ _SKIN_LIVE = """
 
         <widget source="results_list" render="Listbox" position="96,166" size="1728,688" foregroundColor="#00e6edf3" backgroundColor="#00161b22" foregroundColorSelected="#00ffffff" backgroundColorSelected="#001f4d7a" scrollbarMode="showOnDemand" enableWrapAround="1" transparent="0" zPosition="2">
             <convert type="TemplatedMultiContent">{"template": [
-                MultiContentEntryPixmapAlphaBlend(pos=(14, 4), size=(66, 92), png=0, flags=BT_SCALE|BT_KEEP_ASPECT_RATIO),
-                MultiContentEntryText(pos=(96, 6), size=(1156, 36), font=0, color=0x00f0f6fc, color_sel=0x00ffffff, flags=RT_HALIGN_LEFT|RT_VALIGN_CENTER, text=1),
-                MultiContentEntryText(pos=(96, 6), size=(1156, 36), font=0, color=0x009fb3c8, color_sel=0x00e6edf3, flags=RT_HALIGN_LEFT|RT_VALIGN_CENTER, text=2),
-                MultiContentEntryText(pos=(1260, 6), size=(448, 36), font=1, color=0x003fb950, color_sel=0x007ee787, flags=RT_HALIGN_RIGHT|RT_VALIGN_CENTER, text=3),
-                MultiContentEntryText(pos=(1260, 6), size=(448, 36), font=1, color=0x0058a6ff, color_sel=0x00a5d6ff, flags=RT_HALIGN_RIGHT|RT_VALIGN_CENTER, text=4),
-                MultiContentEntryProgress(pos=(96, 52), size=(130, 14), percent=-5, borderWidth=1, foreColor=0x002ea043, foreColorSelected=0x003fb950, backColor=0x0021262d, backColorSelected=0x00161b22),
-                MultiContentEntryText(pos=(240, 44), size=(1468, 34), font=1, color=0x0079c0ff, color_sel=0x00ffffff, flags=RT_HALIGN_LEFT|RT_VALIGN_CENTER, text=6),
-                MultiContentEntryText(pos=(240, 44), size=(1468, 34), font=1, color=0x00d29922, color_sel=0x00ffd33d, flags=RT_HALIGN_LEFT|RT_VALIGN_CENTER, text=7),
+                MultiContentEntryPixmapAlphaBlend(pos=(14, 10), size=(132, 80), png=0, flags=BT_SCALE|BT_KEEP_ASPECT_RATIO),
+                MultiContentEntryText(pos=(162, 10), size=(1090, 38), font=0, color=0x00f0f6fc, color_sel=0x00ffffff, flags=RT_HALIGN_LEFT|RT_VALIGN_CENTER, text=1),
+                MultiContentEntryText(pos=(162, 10), size=(1090, 38), font=0, color=0x009fb3c8, color_sel=0x00e6edf3, flags=RT_HALIGN_LEFT|RT_VALIGN_CENTER, text=2),
+                MultiContentEntryText(pos=(1260, 10), size=(448, 38), font=1, color=0x003fb950, color_sel=0x007ee787, flags=RT_HALIGN_RIGHT|RT_VALIGN_CENTER, text=3),
+                MultiContentEntryText(pos=(1260, 10), size=(448, 38), font=1, color=0x0058a6ff, color_sel=0x00a5d6ff, flags=RT_HALIGN_RIGHT|RT_VALIGN_CENTER, text=4),
+                MultiContentEntryProgress(pos=(162, 56), size=(130, 14), percent=-5, borderWidth=1, foreColor=0x002ea043, foreColorSelected=0x003fb950, backColor=0x0021262d, backColorSelected=0x00161b22),
+                MultiContentEntryText(pos=(306, 48), size=(1402, 34), font=1, color=0x0079c0ff, color_sel=0x00ffffff, flags=RT_HALIGN_LEFT|RT_VALIGN_CENTER, text=6),
+                MultiContentEntryText(pos=(306, 48), size=(1402, 34), font=1, color=0x00d29922, color_sel=0x00ffd33d, flags=RT_HALIGN_LEFT|RT_VALIGN_CENTER, text=7),
                 ],
                 "fonts": [gFont("Regular", 23), gFont("Regular", 19)],
                 "itemHeight": 100,
@@ -229,10 +236,10 @@ def _find_epg_json_path(pl_name):
 
 class SmartFinderResultsScreen(Screen):
     """
-    Step 3: Compact 2-Row Results List with unified USB MediaCache posters & picons,
+    Step 3: Compact 2-Row Results List with unified USB MediaCache posters & larger landscape Live picons,
     6-worker parallel thumbnail downloader (visible-first + HostBreaker + TMDB fallback),
-    dedicated clean skin without progress bar for VOD/Series, hierarchical scope support
-    (category / series / season), cursor-preserving refresh, and short-TTL search cache.
+    LiveExtraInfoScreen reuse for VOD & Series full details, transparent fallback rating labels,
+    hierarchical scope support (category / series / season), cursor-preserving refresh, and short-TTL cache.
     """
 
     def __init__(self, session, mode, scopes, criteria_states, playlist=None, use_ai=True, origin="xstreamity"):
@@ -283,7 +290,7 @@ class SmartFinderResultsScreen(Screen):
             self["key_yellow"] = Label("Window: NOW")
         else:
             self["hint_line"] = Label(
-                "OK: Play/Seasons  |  INFO/6: Details  |  [4/MENU] Sort  |  [0] Refresh  |  REC/5: Queue Download"
+                "OK: Play/Seasons  |  INFO/6: Extra Info  |  [4/MENU] Sort  |  [0] Refresh  |  REC/5: Queue Download"
             )
             self["key_yellow"] = Label("Sort: Best Match")
 
@@ -985,17 +992,23 @@ class SmartFinderResultsScreen(Screen):
                             gkeys.add(g["key"])
 
                 score = rm.get_normalized_10(rec, r_src) if rec else None
+                rating_src = _RATING_SHORT_NAMES.get(r_src, r_src.upper()) if score is not None else ""
+                rating_is_fallback = False
                 if score is None and rec:
                     for sk in (RATING_SOURCE_IMDB, RATING_SOURCE_TMDB, RATING_SOURCE_FA, RATING_SOURCE_RT_CRITIC):
                         sv = rm.get_normalized_10(rec, sk)
                         if sv is not None:
                             score = sv
+                            rating_src = _RATING_SHORT_NAMES.get(sk, sk.upper())
+                            rating_is_fallback = True
                             break
                 if score is None and ch.get("rating"):
                     try:
                         val = float(ch.get("rating"))
                         if val > 0:
                             score = round(val, 1)
+                            rating_src = "IPTV"
+                            rating_is_fallback = True
                     except Exception:
                         pass
 
@@ -1059,6 +1072,8 @@ class SmartFinderResultsScreen(Screen):
                     "cover_url": cover_urls[0] if cover_urls else "",
                     "cover_urls": cover_urls,
                     "rating": score,
+                    "rating_src": rating_src,
+                    "rating_is_fallback": rating_is_fallback,
                     "summary": rm.format_compact_summary(rec) if rec else "",
                     "is_full": is_full,
                     "matched_keys": matched_keys,
@@ -1193,11 +1208,12 @@ class SmartFinderResultsScreen(Screen):
         ]
         if not missing:
             return
+        batch = missing[:400]
         with self._lock:
             if self._cover_worker_running:
                 return
             self._cover_worker_running = True
-            self._covers_pending_count = len(missing)
+            self._covers_pending_count = len(batch)
             self._covers_fetched_ok = 0
             self._covers_failed = 0
 
@@ -1261,7 +1277,7 @@ class SmartFinderResultsScreen(Screen):
         def _supervisor():
             try:
                 with ThreadPoolExecutor(max_workers=_POSTER_WORKERS) as pool:
-                    futures = [pool.submit(_fetch_one, it) for it in missing[:400]]
+                    futures = [pool.submit(_fetch_one, it) for it in batch]
                     for fut in futures:
                         if self._cancel_event.is_set():
                             break
@@ -1417,9 +1433,13 @@ class SmartFinderResultsScreen(Screen):
 
             for it in pool[:400]:
                 px = self._get_pixmap(it.get("picon", ""))
-                rat_s = "  ★ {:.1f}".format(it["rating"]) if it.get("rating") else ""
+                if it.get("rating"):
+                    fb_note = " ({})".format(it["rating_src"]) if (it.get("rating_is_fallback") and it.get("rating_src")) else ""
+                    rat_s = "  ★ {:.1f}{}".format(it["rating"], fb_note)
+                else:
+                    rat_s = ""
                 yr_val = str(it.get("year") or "").strip()
-                yr_s = " ({})".format(yr_val) if (yr_val and "({})".format(yr_val) not in it["title"]) else ""
+                yr_s = " ({})".format(yr_val) if (yr_val and yr_val not in it["title"]) else ""
                 ss_tag = " [S{}]".format(",".join(it["selected_seasons"])) if it.get("selected_seasons") else ""
                 row1 = "[{}]  {}{}{}{}".format(it["ch_name"][:24], it["title"][:56], yr_s, ss_tag, rat_s)
                 time_future = yr_val
@@ -1502,19 +1522,38 @@ class SmartFinderResultsScreen(Screen):
                 is_iptv=is_xst_iptv,
                 dvb_sref=None if is_xst_iptv else eServiceReference(it["sref"]),
             )
-        else:
-            msg = (
-                "{title} ({year})\nFolder: {folder}\n"
-                "Matched: {tags}\nRatings: {summary}\n\n{desc}"
-            ).format(
-                title=it["title"],
-                year=it.get("year") or "--",
-                folder=it.get("ch_name", ""),
-                tags=_fmt_tag_list(it.get("matched_keys")),
-                summary=it.get("summary") or ("{:.1f}".format(it["rating"]) if it.get("rating") else "--"),
-                desc=(it.get("desc") or "No synopsis available.")[:420],
-            )
-            self.session.open(MessageBox, msg, MessageBox.TYPE_INFO, timeout=20)
+            return
+
+        # Reuse the full TV-magazine LiveExtraInfoScreen for VOD & Series
+        from .live_extra_info import LiveExtraInfoScreen
+        is_vod = (self.mode == "vod")
+        cat_name = str(it.get("ch_name") or ("VOD" if is_vod else "Series")).strip()
+        yr = str(it.get("year") or "").strip()
+        title_q = str(it.get("title") or "").strip()
+        epg_t = "{} ({})".format(title_q, yr) if (yr and yr not in title_q) else title_q
+        now_ctx = {
+            "channel_name": "{}  •  {}".format("VOD Movie" if is_vod else "TV Series", cat_name),
+            "epg_title": epg_t,
+            "epg_desc": str(it.get("desc") or "").strip(),
+            "start_ts": 0,
+            "end_ts": 0,
+            "picon_url": str(it.get("cover_url") or ""),
+            "media_kind_hint": "movie" if is_vod else "series",
+            "tmdb_id_hint": str(it.get("tmdb_id") or ""),
+            "imdb_id_hint": str(it.get("imdb_id") or ""),
+            "year_hint": yr,
+            "disable_tv_guide": True,
+            "disable_gap_fill": True,
+            "hide_next_epg": True,
+            "custom_slot_badge": "VOD MOVIE" if is_vod else "TV SERIES",
+            "custom_key_green": "Queue Download" if is_vod else "Seasons / Queue",
+        }
+        self.session.open(
+            LiveExtraInfoScreen,
+            now_ctx,
+            next_context=None,
+            on_record_callback=lambda _info, _is_next: self.queueCurrent(),
+        )
 
     def queueCurrent(self):
         it = self._current_item()

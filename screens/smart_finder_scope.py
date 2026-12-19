@@ -10,6 +10,7 @@ from Screens.MessageBox import MessageBox
 from Screens.Screen import Screen
 from enigma import eTimer
 
+from .. import xstreamity_globals as glob
 from ..core.pvr_config import get_setting
 from ..plugin import hdr
 
@@ -32,6 +33,8 @@ class _TreeNode:
 class SmartFinderScopeScreen(Screen):
     """
     Step 1: Hierarchical Indented Scope Selector.
+    - Auto-loads Xtream categories on a background thread when opened directly from
+      Main Menu (before menu.py populates playlist["data"]).
     - Supports nested Xtream categories (parent_id) when present.
     - Supports lazy expansion inside TV Series:
         Category -> Series (e.g. Dr. Who) -> Seasons (Season 1, Season 2, ...)
@@ -52,8 +55,8 @@ class SmartFinderScopeScreen(Screen):
         <eLabel position="70,50" size="1780,980" backgroundColor="#00161b22" zPosition="0" />
         <eLabel position="70,50" size="1780,6" backgroundColor="#1f6feb" zPosition="1" />
 
-        <widget name="title" position="110,75" size="1150,60" font="Regular;40" foregroundColor="#f0f6fc" backgroundColor="#00161b22" transparent="1" zPosition="2" />
-        <widget name="mode_badge" position="1270,75" size="540,60" font="Regular;28" foregroundColor="#3fb950" backgroundColor="#00161b22" halign="right" valign="center" transparent="1" zPosition="2" />
+        <widget name="title" position="110,75" size="1120,60" font="Regular;40" foregroundColor="#f0f6fc" backgroundColor="#00161b22" transparent="1" zPosition="2" />
+        <widget name="mode_badge" position="1240,75" size="520,60" font="Regular;28" foregroundColor="#3fb950" backgroundColor="#00161b22" halign="right" valign="center" transparent="1" zPosition="2" />
 
         <widget name="subtitle" position="110,145" size="1700,45" font="Regular;24" foregroundColor="#8b949e" backgroundColor="#00161b22" transparent="1" zPosition="2" />
         <eLabel position="110,200" size="1700,2" backgroundColor="#0030363d" zPosition="2" />
@@ -64,7 +67,7 @@ class SmartFinderScopeScreen(Screen):
         <widget name="key_red" position="110,930" size="300,55" font="Regular;28" foregroundColor="#ff7b72" backgroundColor="#00161b22" valign="center" transparent="1" zPosition="2" />
         <widget name="key_green" position="430,930" size="460,55" font="Regular;28" foregroundColor="#3fb950" backgroundColor="#00161b22" valign="center" transparent="1" zPosition="2" />
         <widget name="key_yellow" position="910,930" size="420,55" font="Regular;28" foregroundColor="#d29922" backgroundColor="#00161b22" valign="center" transparent="1" zPosition="2" />
-        <widget name="key_blue" position="1350,930" size="460,55" font="Regular;28" foregroundColor="#58a6ff" backgroundColor="#00161b22" halign="right" valign="center" transparent="1" zPosition="2" />
+        <widget name="key_blue" position="1350,930" size="410,55" font="Regular;28" foregroundColor="#58a6ff" backgroundColor="#00161b22" halign="right" valign="center" transparent="1" zPosition="2" />
     </screen>
     """
 
@@ -91,10 +94,12 @@ class SmartFinderScopeScreen(Screen):
         self._visible_ids = []
 
         self._loading = False
+        self._loading_cats = False
+        self._cancel_event = threading.Event()
         self._load_lock = threading.Lock()
         self._load_result = None
         self._poll_timer = eTimer()
-        self._poll_timer.callback.append(self._pollExpandResult)
+        self._poll_timer.callback.append(self._pollAsyncResult)
 
         orig_lbl = "OpenViX Bouquets" if self.origin == "openvix" else "XStreamityPVR"
         self["title"] = Label("Smart Content Finder - Scope ({})".format(orig_lbl))
@@ -134,10 +139,15 @@ class SmartFinderScopeScreen(Screen):
         self.onClose.append(self._cleanup)
 
     def _cleanup(self):
+        self._cancel_event.set()
         try:
             self._poll_timer.stop()
         except Exception:
             pass
+
+    def _mode_badge_text(self):
+        mode_lbls = {"live": "Live TV EPG", "vod": "VOD Movies", "series": "TV Series"}
+        return "MODE: {}".format(mode_lbls.get(self.mode, "").upper())
 
     def _move(self, direction):
         ml = self["items_list"]
@@ -203,15 +213,67 @@ class SmartFinderScopeScreen(Screen):
         for rid in self._roots:
             _assign_depth(rid, 0)
 
+    def _apply_initial_category_selection(self):
+        if self.initial_category_id and self.initial_category_id not in ("", "0", "-1", "-2"):
+            target_nid = "cat:" + self.initial_category_id
+            if target_nid in self._nodes:
+                self._set_subtree_selected(target_nid, True)
+
+    def _focus_initial_category(self):
+        if self.initial_category_id and ("cat:" + self.initial_category_id) in self._visible_ids:
+            idx = self._visible_ids.index("cat:" + self.initial_category_id)
+            self["items_list"].moveToIndex(idx)
+
+    def _startCategoriesFetch(self, mode, cat_key, api_action, hidden_key):
+        pi = self.playlist.get("playlist_info") or {}
+        player_api = str(pi.get("player_api", "")).strip()
+        if not player_api:
+            self._loading = False
+            self._loading_cats = False
+            self["mode_badge"].setText(self._mode_badge_text())
+            return
+
+        self._loading = True
+        self._loading_cats = True
+        self["mode_badge"].setText("Loading folders...")
+
+        def _worker():
+            cats_data = []
+            err = None
+            try:
+                r = requests.get(
+                    "{}&action={}".format(player_api, api_action),
+                    headers=hdr,
+                    timeout=(8, 20),
+                    verify=False,
+                )
+                r.raise_for_status()
+                raw = r.json()
+                r.close()
+                if isinstance(raw, list):
+                    cats_data = raw
+            except Exception as e:
+                err = str(e)
+
+            if self._cancel_event.is_set():
+                return
+            with self._load_lock:
+                self._load_result = ("init_cats", mode, cat_key, hidden_key, cats_data, err)
+
+        threading.Thread(target=_worker, daemon=True).start()
+        self._poll_timer.start(150, False)
+
     def _loadScopes(self):
         mode_lbls = {"live": "Live TV EPG", "vod": "VOD Movies", "series": "TV Series"}
-        self["mode_badge"].setText("MODE: {}".format(mode_lbls.get(self.mode, "").upper()))
+        self["mode_badge"].setText(self._mode_badge_text())
         if not self.lock_mode:
             self["key_blue"].setText("Mode: {}".format(mode_lbls.get(self.mode, "")))
 
         self._nodes = {}
         self._roots = []
+        self._loading_cats = False
 
+        need_fetch = None
         if self.mode == "live" and self.origin == "openvix":
             self._all_node = _TreeNode("__all__", "[ ALL OPENVIX LIVE BOUQUETS ]", "all", {"all": "__all__"}, depth=0)
             from ..core.epg_gap_filler import EPGGapFiller
@@ -231,34 +293,41 @@ class SmartFinderScopeScreen(Screen):
             pl_info = self.playlist.get("player_info") or {}
             hidden = set(str(x) for x in (pl_info.get("livehidden") or []))
             cats = (self.playlist.get("data") or {}).get("live_categories") or []
-            self._add_xtream_categories_tree(cats, hidden, allow_series_expand=False)
+            if cats:
+                self._add_xtream_categories_tree(cats, hidden, allow_series_expand=False)
+            else:
+                need_fetch = ("live", "live_categories", "get_live_categories", "livehidden")
 
         elif self.mode == "vod":
             self._all_node = _TreeNode("__all__", "[ ALL VOD MOVIES / ALL FOLDERS ]", "all", {"cat_id": "0"}, depth=0)
             pl_info = self.playlist.get("player_info") or {}
             hidden = set(str(x) for x in (pl_info.get("vodhidden") or []))
             cats = (self.playlist.get("data") or {}).get("vod_categories") or []
-            self._add_xtream_categories_tree(cats, hidden, allow_series_expand=False)
+            if cats:
+                self._add_xtream_categories_tree(cats, hidden, allow_series_expand=False)
+            else:
+                need_fetch = ("vod", "vod_categories", "get_vod_categories", "vodhidden")
 
         else:
             self._all_node = _TreeNode("__all__", "[ ALL TV SERIES / ALL FOLDERS ]", "all", {"cat_id": "0"}, depth=0)
             pl_info = self.playlist.get("player_info") or {}
             hidden = set(str(x) for x in (pl_info.get("serieshidden") or []))
             cats = (self.playlist.get("data") or {}).get("series_categories") or []
-            self._add_xtream_categories_tree(cats, hidden, allow_series_expand=True)
+            if cats:
+                self._add_xtream_categories_tree(cats, hidden, allow_series_expand=True)
+            else:
+                need_fetch = ("series", "series_categories", "get_series_categories", "serieshidden")
 
         self._nodes["__all__"] = self._all_node
+        self._apply_initial_category_selection()
 
-        # Pre-select the caller's highlighted category if provided
-        if self.initial_category_id and self.initial_category_id not in ("", "0", "-1", "-2"):
-            target_nid = "cat:" + self.initial_category_id
-            if target_nid in self._nodes:
-                self._set_subtree_selected(target_nid, True)
+        if need_fetch is not None:
+            self._startCategoriesFetch(*need_fetch)
+            self.refreshList()
+            return
 
         self.refreshList()
-        if self.initial_category_id and ("cat:" + self.initial_category_id) in self._visible_ids:
-            idx = self._visible_ids.index("cat:" + self.initial_category_id)
-            self["items_list"].moveToIndex(idx)
+        self._focus_initial_category()
 
     # ------------------------------------------------------------------
     # Tree Selection Semantics (Parent -> All Children, Partial [-])
@@ -304,7 +373,7 @@ class SmartFinderScopeScreen(Screen):
         if self._loading:
             return
         sel = self["items_list"].getCurrent()
-        if not sel:
+        if not sel or sel[1] == "__loading__":
             return
         nid = sel[1]
         node = self._nodes.get(nid)
@@ -328,7 +397,7 @@ class SmartFinderScopeScreen(Screen):
         if self._loading:
             return
         sel = self["items_list"].getCurrent()
-        if not sel:
+        if not sel or sel[1] == "__loading__":
             return
         nid = sel[1]
         node = self._nodes.get(nid)
@@ -398,13 +467,15 @@ class SmartFinderScopeScreen(Screen):
             except Exception as e:
                 err = str(e)
 
+            if self._cancel_event.is_set():
+                return
             with self._load_lock:
-                self._load_result = (node.id, children_data, err)
+                self._load_result = ("expand", node.id, children_data, err)
 
         threading.Thread(target=_worker, daemon=True).start()
         self._poll_timer.start(150, False)
 
-    def _pollExpandResult(self):
+    def _pollAsyncResult(self):
         with self._load_lock:
             res = self._load_result
             if res is None:
@@ -416,10 +487,39 @@ class SmartFinderScopeScreen(Screen):
         except Exception:
             pass
         self._loading = False
-        mode_lbls = {"live": "Live TV EPG", "vod": "VOD Movies", "series": "TV Series"}
-        self["mode_badge"].setText("MODE: {}".format(mode_lbls.get(self.mode, "").upper()))
+        self._loading_cats = False
+        self["mode_badge"].setText(self._mode_badge_text())
 
-        parent_nid, children_data, err = res
+        kind = res[0]
+        if kind == "init_cats":
+            _k, mode, cat_key, hidden_key, cats_data, err = res
+            if mode != self.mode:
+                return
+            if err:
+                self.refreshList()
+                self.session.open(MessageBox, "Could not load folders from server:\n{}".format(err), MessageBox.TYPE_ERROR, timeout=5)
+                return
+
+            # Cache fetched categories into active playlist so subsequent visits are instant
+            self.playlist.setdefault("data", {})[cat_key] = cats_data
+            try:
+                cur_pl = getattr(glob, "active_playlist", None) or {}
+                pl_url = str((self.playlist.get("playlist_info") or {}).get("full_url", "") or "")
+                cur_url = str((cur_pl.get("playlist_info") or {}).get("full_url", "") or "")
+                if pl_url and cur_url == pl_url:
+                    cur_pl.setdefault("data", {})[cat_key] = cats_data
+            except Exception:
+                pass
+
+            pl_info = self.playlist.get("player_info") or {}
+            hidden = set(str(x) for x in (pl_info.get(hidden_key) or []))
+            self._add_xtream_categories_tree(cats_data, hidden, allow_series_expand=(mode == "series"))
+            self._apply_initial_category_selection()
+            self.refreshList()
+            self._focus_initial_category()
+            return
+
+        _k, parent_nid, children_data, err = res
         if err:
             self.session.open(MessageBox, "Could not load subfolders:\n{}".format(err), MessageBox.TYPE_ERROR, timeout=5)
             return
@@ -496,6 +596,9 @@ class SmartFinderScopeScreen(Screen):
                 arrow = ""
             rows.append(("{}{}{} {}{}".format(indent, branch, mark, arrow, node.name), nid))
 
+        if self._loading_cats and not self._roots:
+            rows.append(("    Loading folders from server (0 video connections)...", "__loading__"))
+
         self["items_list"].setList(rows)
         if target_nid in self._visible_ids:
             self["items_list"].moveToIndex(self._visible_ids.index(target_nid))
@@ -506,7 +609,7 @@ class SmartFinderScopeScreen(Screen):
         if self._loading:
             return
         sel = self["items_list"].getCurrent()
-        if not sel:
+        if not sel or sel[1] == "__loading__":
             return
         nid = sel[1]
         if nid == "__all__":

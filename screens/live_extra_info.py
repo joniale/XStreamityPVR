@@ -58,7 +58,7 @@ def _wrap_text_to_lines(text, max_chars_per_line=82):
 
 class LiveExtraInfoScreen(Screen):
     """
-    Two-phase progressive Live TV EPG & TV-Magazine Information Panel:
+    Two-phase progressive Live TV / VOD / Series Information Panel:
     - Uses unified USB MediaCacheManager (posters, heavily compressed 640x360 JPEG backdrops, logos)
     - Reuses posters already cached by VOD, Series, Ratings or Smart Finder (0 ms, 0 network)
     - Respects 800 MB USB minimum free space guard (never auto-deletes)
@@ -76,11 +76,11 @@ class LiveExtraInfoScreen(Screen):
         <widget name="slot_badge" position="100,118" size="560,36" font="Regular;24" foregroundColor="#3fb950" backgroundColor="#100d1117" transparent="1" zPosition="3" />
         <widget name="progress" position="680,128" size="420,14" backgroundColor="#0021262d" foregroundColor="#2ea043" zPosition="3" />
         <widget name="ai_badge" position="1115,120" size="250,34" font="Regular;22" foregroundColor="#d2a8ff" backgroundColor="#100d1117" halign="right" transparent="1" zPosition="3" />
-        <widget name="status_label" position="100,158" size="1020,30" font="Regular;21" foregroundColor="#d29922" backgroundColor="#100d1117" transparent="1" zPosition="3" />
+        <widget name="status_label" position="100,158" size="820,30" font="Regular;21" foregroundColor="#d29922" backgroundColor="#100d1117" transparent="1" zPosition="3" />
 
         <!-- Top-Right Logo & Source Badges -->
         <widget name="logo_img" position="1380,62" size="440,120" zPosition="3" transparent="1" alphatest="blend" />
-        <widget name="badges_label" position="1160,186" size="660,30" font="Regular;20" foregroundColor="#8b949e" backgroundColor="#100d1117" halign="right" transparent="1" zPosition="3" />
+        <widget name="badges_label" position="920,186" size="900,30" font="Regular;18" foregroundColor="#8b949e" backgroundColor="#100d1117" halign="right" transparent="1" zPosition="3" />
 
         <eLabel position="100,224" size="1720,2" backgroundColor="#0030363d" zPosition="3" />
 
@@ -94,7 +94,7 @@ class LiveExtraInfoScreen(Screen):
         <widget name="subtitle_label" position="516,302" size="1304,38" font="Regular;27" foregroundColor="#ffd33d" backgroundColor="#100d1117" transparent="1" zPosition="3" />
         <widget name="ratings_label" position="516,346" size="1304,36" font="Regular;25" foregroundColor="#3fb950" backgroundColor="#100d1117" transparent="1" zPosition="3" />
         <widget name="facts_label" position="516,386" size="1304,34" font="Regular;23" foregroundColor="#8b949e" backgroundColor="#100d1117" transparent="1" zPosition="3" />
-        <widget name="credits_label" position="516,424" size="1304,34" font="Regular;22" foregroundColor="#79c0ff" backgroundColor="#100d1117" transparent="1" zPosition="3" />
+        <widget name="credits_label" position="516,424" size="1304,34" font="Regular;21" foregroundColor="#79c0ff" backgroundColor="#100d1117" transparent="1" zPosition="3" />
 
         <eLabel position="516,466" size="1304,2" backgroundColor="#0030363d" zPosition="3" />
         <widget name="desc_header" position="516,474" size="900,32" font="Regular;22" foregroundColor="#d29922" backgroundColor="#100d1117" transparent="1" zPosition="3" />
@@ -156,7 +156,7 @@ class LiveExtraInfoScreen(Screen):
         self["progress"].hide()
 
         self["channel_label"] = Label(self.now_context.get("channel_name", "Live TV"))
-        self["slot_badge"] = Label("NOW AIRING")
+        self["slot_badge"] = Label(self._default_slot_badge(self.now_context))
         self["ai_badge"] = Label("")
         self["status_label"] = Label("")
         self["badges_label"] = Label("")
@@ -176,7 +176,8 @@ class LiveExtraInfoScreen(Screen):
         )
 
         self["key_red"] = Label("Close")
-        self["key_green"] = Label("Record / Timer" if self.on_record_callback else "")
+        default_green = str(self.now_context.get("custom_key_green") or ("Record / Timer" if self.on_record_callback else ""))
+        self["key_green"] = Label(default_green)
         self["key_yellow"] = Label("View: Enriched")
         self["key_blue"] = Label("Manual Search")
 
@@ -207,6 +208,12 @@ class LiveExtraInfoScreen(Screen):
         self.onLayoutFinish.append(self._onReady)
         self.onClose.append(self._onCloseCleanup)
 
+    def _default_slot_badge(self, ctx):
+        custom = str((ctx or {}).get("custom_slot_badge") or "").strip()
+        if custom:
+            return custom
+        return "UP NEXT" if self._showing_next else "NOW AIRING"
+
     def _load_mask2_alpha(self):
         try:
             mp = os.path.join(skin_directory, "common", "mask2.png")
@@ -224,7 +231,8 @@ class LiveExtraInfoScreen(Screen):
         return None
 
     def _onReady(self):
-        self.setTitle("Live TV Extra EPG Info")
+        custom_badge = str(self.now_context.get("custom_slot_badge") or "").strip()
+        self.setTitle("Extra Info ({})".format(custom_badge) if custom_badge else "Live TV Extra EPG Info")
         self._loadDefaultArt()
         self._startLookup()
         self._poll_timer.start(200, False)
@@ -292,7 +300,7 @@ class LiveExtraInfoScreen(Screen):
 
         self["channel_label"].setText(ch)
         self["ai_badge"].setText("")
-        tag = "UP NEXT" if self._showing_next else "NOW AIRING"
+        tag = self._default_slot_badge(ctx)
         if s_ts > 0 and e_ts > s_ts:
             t1 = datetime.fromtimestamp(s_ts).strftime("%H:%M")
             t2 = datetime.fromtimestamp(e_ts).strftime("%H:%M")
@@ -314,11 +322,17 @@ class LiveExtraInfoScreen(Screen):
         self["facts_label"].setText("")
         self["credits_label"].setText("")
         self["badges_label"].setText("Loading...")
-        self["status_label"].setText("Checking USB cache, AI, Cinemeta, TMDB, TVMaze & TV Guides...")
+        self["status_label"].setText("Checking USB cache, TMDB, Cinemeta, TVMaze & FilmAffinity...")
         self._setTextLines(epg_d or "Searching program information...")
         self._updateNextFooter(ctx)
 
     def _updateNextFooter(self, info):
+        if self._active_ctx().get("hide_next_epg"):
+            green_lbl = str(self.now_context.get("custom_key_green") or "Queue")
+            self["next_label"].setText(
+                "Catalog Extra Info  •  GREEN: {}  •  YELLOW: Switch View  •  BLUE: Manual Search".format(green_lbl)
+            )
+            return
         nt = str(info.get("next_title", "") or "").strip()
         ns = float(info.get("next_start_ts", 0) or 0)
         ne = float(info.get("next_end_ts", 0) or 0)
@@ -382,7 +396,7 @@ class LiveExtraInfoScreen(Screen):
                     cancel_event=cancel_ev,
                     force_refresh=force_refresh,
                     status_cb=_status,
-                    allow_ai=True,
+                    allow_ai=not bool(ctx.get("disable_tv_guide")),
                     partial_cb=_partial,
                 )
                 if cancel_ev.is_set() or info is None:
@@ -439,12 +453,13 @@ class LiveExtraInfoScreen(Screen):
             resamp = Image.ANTIALIAS
             bilinear = Image.BILINEAR
 
-        kind_raw = str(info.get("kind") or "live").lower()
+        ctx = self._active_ctx()
+        kind_raw = str(info.get("kind") or ctx.get("media_kind_hint") or "live").lower()
         media_type = "movie" if kind_raw == "movie" else ("tv" if kind_raw in ("series", "episode") else "live")
-        tmdb_id = str(info.get("tmdb_id") or "")
-        imdb_id = str(info.get("imdb_id") or "")
+        tmdb_id = str(info.get("tmdb_id") or ctx.get("tmdb_id_hint") or "")
+        imdb_id = str(info.get("imdb_id") or ctx.get("imdb_id_hint") or "")
         title = str(info.get("display_title") or info.get("epg_title") or "")
-        year = str(info.get("year") or "")
+        year = str(info.get("year") or ctx.get("year_hint") or "")
         folder = str(info.get("channel_name") or "")
 
         def _publish(slot, value):
@@ -520,7 +535,7 @@ class LiveExtraInfoScreen(Screen):
                 imdb_id=imdb_id,
                 title=title,
                 year=year,
-                section="live_extra",
+                section="live_extra" if not ctx.get("disable_tv_guide") else ("movies" if media_type == "movie" else "series"),
                 folder=folder,
                 cancel_event=cancel_ev,
                 use_proxy=True,
@@ -543,7 +558,7 @@ class LiveExtraInfoScreen(Screen):
                 imdb_id=imdb_id,
                 title=title,
                 year=year,
-                section="live_extra",
+                section="live_extra" if not ctx.get("disable_tv_guide") else ("movies" if media_type == "movie" else "series"),
                 folder=folder,
                 blur_backdrop=True,
                 cancel_event=cancel_ev,
@@ -567,7 +582,7 @@ class LiveExtraInfoScreen(Screen):
                 imdb_id=imdb_id,
                 title=title,
                 year=year,
-                section="live_extra",
+                section="live_extra" if not ctx.get("disable_tv_guide") else ("movies" if media_type == "movie" else "series"),
                 folder=folder,
                 cancel_event=cancel_ev,
                 use_proxy=True,
@@ -685,7 +700,8 @@ class LiveExtraInfoScreen(Screen):
         if not info:
             return
 
-        if not self._showing_next and not self.next_context and info.get("next_title"):
+        ctx = self._active_ctx()
+        if not ctx.get("hide_next_epg") and not self._showing_next and not self.next_context and info.get("next_title"):
             self.next_context = {
                 "channel_name": info.get("channel_name", ""),
                 "epg_title": info.get("next_title", ""),
@@ -706,11 +722,11 @@ class LiveExtraInfoScreen(Screen):
         ai_tag = "[AI: {}]".format(ai_prov or "LLM") if is_ai else ""
         self["ai_badge"].setText(ai_tag)
 
-        self["badges_label"].setText("  |  ".join(badges_list))
+        self["badges_label"].setText(" | ".join(badges_list))
 
         s_ts = float(info.get("start_ts", 0) or 0)
         e_ts = float(info.get("end_ts", 0) or 0)
-        tag = "UP NEXT" if self._showing_next else "NOW AIRING"
+        tag = self._default_slot_badge(ctx)
         if s_ts > 0 and e_ts > s_ts:
             t1 = datetime.fromtimestamp(s_ts).strftime("%H:%M")
             t2 = datetime.fromtimestamp(e_ts).strftime("%H:%M")
@@ -757,16 +773,19 @@ class LiveExtraInfoScreen(Screen):
             cred_parts.append("Dir: {}".format(info["director"]))
         if info.get("cast"):
             cred_parts.append("Cast: {}".format(info["cast"]))
-        self["credits_label"].setText("   |   ".join(cred_parts)[:140])
+        cred_line = "   |   ".join(cred_parts)
+        if len(cred_line) > 112:
+            cred_line = cred_line[:109].rstrip() + "..."
+        self["credits_label"].setText(cred_line)
 
         ai_txt_suffix = "  {}".format(ai_tag) if (info.get("ai_text_used") and ai_tag) else ""
 
         if self._view_mode == "epg":
-            self["key_yellow"].setText("View: Original EPG")
+            self["key_yellow"].setText("View: Original Info" if ctx.get("hide_next_epg") else "View: Original EPG")
             self["title_label"].setText(info.get("orig_epg_title") or info.get("epg_title") or info.get("channel_name", ""))
-            self["subtitle_label"].setText("Raw Broadcast / EPG Data")
-            self["desc_header"].setText("Broadcast EPG Description")
-            body = info.get("orig_epg_desc") or info.get("epg_desc") or "No EPG description available."
+            self["subtitle_label"].setText("Raw Catalog Metadata" if ctx.get("hide_next_epg") else "Raw Broadcast / EPG Data")
+            self["desc_header"].setText("Original Description")
+            body = info.get("orig_epg_desc") or info.get("epg_desc") or "No description available."
         elif self._view_mode == "series" and info.get("series_overview"):
             self["key_yellow"].setText("View: Series Overview")
             self["title_label"].setText(info.get("display_title") or "")
@@ -792,10 +811,10 @@ class LiveExtraInfoScreen(Screen):
             else:
                 self["desc_header"].setText("Program Information" + ai_txt_suffix)
 
-            body = info.get("enriched_desc") or info.get("epg_desc") or "No description available for this broadcast."
+            body = info.get("enriched_desc") or info.get("epg_desc") or "No description available."
             if info.get("enriched_desc") and info.get("epg_desc") and info["enriched_desc"] != info["epg_desc"]:
                 if len(info["epg_desc"]) > 30 and info["epg_desc"][:30].lower() not in info["enriched_desc"].lower():
-                    body = "{}\n\n[TV Guide / EPG]: {}".format(info["enriched_desc"], info["epg_desc"])
+                    body = "{}\n\n[Source]: {}".format(info["enriched_desc"], info["epg_desc"])
 
         self._setTextLines(body)
 
@@ -885,9 +904,9 @@ class LiveExtraInfoScreen(Screen):
             title = str(ctx.get("epg_title", "") or ch).strip()
 
         msg = (
-            "Purge cached Extra EPG & artwork (poster/backdrop/logo) for this entry and re-fetch from scratch?\n\n"
-            "Channel: {}\n"
-            "Program: {}"
+            "Purge cached Extra Info & artwork (poster/backdrop/logo) for this entry and re-fetch from scratch?\n\n"
+            "Source: {}\n"
+            "Title: {}"
         ).format(ch, title)
 
         self.session.openWithCallback(
@@ -927,6 +946,8 @@ class LiveExtraInfoScreen(Screen):
         self._startLookup()
 
     def showNextProgram(self):
+        if self._active_ctx().get("hide_next_epg"):
+            return
         if self._showing_next:
             return
         if not self.next_context or not self.next_context.get("epg_title"):

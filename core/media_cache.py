@@ -78,8 +78,9 @@ def _safe_file_stem(key):
 
 
 def _to_rgb_on_bg(im, bg_color=(13, 17, 23)):
+    # Always return a fresh image copy so callers can safely close it without closing `im`.
     if im.mode == "RGB":
-        return im
+        return im.copy()
     if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
         rgba = im.convert("RGBA")
         bg = Image.new("RGB", rgba.size, bg_color)
@@ -478,57 +479,57 @@ class MediaCacheManager:
     def _encode_image(self, raw_bytes, kind, blur_backdrop=False):
         im = Image.open(io.BytesIO(raw_bytes))
         im.load()
-        if im.size[0] < 8 or im.size[1] < 8:
-            im.close()
-            return None, None, ""
+        try:
+            if im.size[0] < 8 or im.size[1] < 8:
+                return None, None, ""
 
-        if kind == "backdrop":
-            im = _to_rgb_on_bg(im, (13, 17, 23))
-            bw, bh = BACKDROP_MAX_SIZE
-            ratio = max(bw / float(max(1, im.size[0])), bh / float(max(1, im.size[1])))
-            nw = max(bw, int(round(im.size[0] * ratio)))
-            nh = max(bh, int(round(im.size[1] * ratio)))
-            im = im.resize((nw, nh), _RESAMP_BILINEAR)
-            left = (nw - bw) // 2
-            top = (nh - bh) // 2
-            im = im.crop((left, top, left + bw, top + bh))
-            if blur_backdrop:
-                im = im.filter(ImageFilter.GaussianBlur(radius=3))
-                im = ImageEnhance.Brightness(im).enhance(0.45)
-            buf = io.BytesIO()
-            im.save(buf, "JPEG", quality=BACKDROP_JPEG_QUALITY, optimize=True)
-            im.close()
-            return buf.getvalue(), None, ".jpg"
+            if kind == "backdrop":
+                bd = _to_rgb_on_bg(im, (13, 17, 23))
+                bw, bh = BACKDROP_MAX_SIZE
+                ratio = max(bw / float(max(1, bd.size[0])), bh / float(max(1, bd.size[1])))
+                nw = max(bw, int(round(bd.size[0] * ratio)))
+                nh = max(bh, int(round(bd.size[1] * ratio)))
+                bd = bd.resize((nw, nh), _RESAMP_BILINEAR)
+                left = (nw - bw) // 2
+                top = (nh - bh) // 2
+                bd = bd.crop((left, top, left + bw, top + bh))
+                if blur_backdrop:
+                    bd = bd.filter(ImageFilter.GaussianBlur(radius=3))
+                    bd = ImageEnhance.Brightness(bd).enhance(0.45)
+                buf = io.BytesIO()
+                bd.save(buf, "JPEG", quality=BACKDROP_JPEG_QUALITY, optimize=True)
+                bd.close()
+                return buf.getvalue(), None, ".jpg"
 
-        if kind == "logo":
-            if im.mode != "RGBA":
-                im = im.convert("RGBA")
-            im.thumbnail(LOGO_MAX_SIZE, _RESAMP_LANCZOS)
-            buf = io.BytesIO()
-            im.save(buf, "PNG", optimize=True, compress_level=9)
-            im.close()
-            return buf.getvalue(), None, ".png"
+            if kind == "logo":
+                lg = im.convert("RGBA") if im.mode != "RGBA" else im.copy()
+                lg.thumbnail(LOGO_MAX_SIZE, _RESAMP_LANCZOS)
+                buf = io.BytesIO()
+                lg.save(buf, "PNG", optimize=True, compress_level=9)
+                lg.close()
+                return buf.getvalue(), None, ".png"
 
-        # Poster: compact JPEG w340x510 + Enigma2-native 66x92 PNG thumb
-        im_rgb = _to_rgb_on_bg(im, (16, 22, 34))
-        p_buf = io.BytesIO()
-        p_im = im_rgb.copy()
-        p_im.thumbnail(POSTER_MAX_SIZE, _RESAMP_LANCZOS)
-        p_im.save(p_buf, "JPEG", quality=POSTER_JPEG_QUALITY, optimize=True)
-        p_im.close()
-        im_rgb.close()
+            # Poster: compact JPEG w340x510 + Enigma2-native 66x92 PNG thumb
+            p_im = _to_rgb_on_bg(im, (16, 22, 34))
+            p_im.thumbnail(POSTER_MAX_SIZE, _RESAMP_LANCZOS)
+            p_buf = io.BytesIO()
+            p_im.save(p_buf, "JPEG", quality=POSTER_JPEG_QUALITY, optimize=True)
+            p_im.close()
 
-        t_im = im.convert("RGBA") if im.mode != "RGBA" else im
-        t_im.thumbnail(THUMB_SIZE, _RESAMP_LANCZOS)
-        canvas = Image.new("RGBA", THUMB_SIZE, (16, 22, 34, 0))
-        canvas.paste(t_im, ((THUMB_SIZE[0] - t_im.size[0]) // 2, (THUMB_SIZE[1] - t_im.size[1]) // 2), mask=t_im)
-        t_im.close()
-        if t_im is not im:
-            im.close()
-        t_buf = io.BytesIO()
-        canvas.save(t_buf, "PNG", compress_level=1)
-        canvas.close()
-        return p_buf.getvalue(), t_buf.getvalue(), ".jpg"
+            t_im = im.convert("RGBA") if im.mode != "RGBA" else im.copy()
+            t_im.thumbnail(THUMB_SIZE, _RESAMP_LANCZOS)
+            canvas = Image.new("RGBA", THUMB_SIZE, (16, 22, 34, 0))
+            canvas.paste(t_im, ((THUMB_SIZE[0] - t_im.size[0]) // 2, (THUMB_SIZE[1] - t_im.size[1]) // 2), mask=t_im)
+            t_im.close()
+            t_buf = io.BytesIO()
+            canvas.save(t_buf, "PNG", compress_level=1)
+            canvas.close()
+            return p_buf.getvalue(), t_buf.getvalue(), ".jpg"
+        finally:
+            try:
+                im.close()
+            except Exception:
+                pass
 
     def store_bytes(
         self,
