@@ -370,7 +370,7 @@ class XStreamity_Vod_Categories(Screen):
             "subtitleSelection": self.openFullscreenTV,
             "menu": menu_handler,
             "2": self.openRecursiveRatingsMenu,
-            "7": self.openMultiFolderGenreFilter,
+            "7": self.openSmartFinder,
         }, -2)
 
         self["channel_actions"] = ActionMap(["XStreamityActions", "NumberActions"], {
@@ -399,7 +399,7 @@ class XStreamity_Vod_Categories(Screen):
             "menu": menu_handler,
             "1": self.clearWatched,
             "2": self.openRatingsCompare,
-            "7": self.openGenreFilter,
+            "7": self.openSmartFinder,
             "8": self.clearGenreFilter,
             "9": self.openFullscreenTV,
             "greenlong": self.openFullscreenTV,
@@ -2678,6 +2678,7 @@ class XStreamity_Vod_Categories(Screen):
                     category_id = self["main_list"].getCurrent()[3]
                     self.group_title = self["main_list"].getCurrent()[0]
                     self._pvr_category_name = str(self.group_title).strip()
+                    self._pvr_category_id = str(category_id)
 
                     next_url = "{0}&action=get_vod_streams&category_id={1}".format(self.player_api, category_id)
                     self.chosen_category = ""
@@ -3000,6 +3001,21 @@ class XStreamity_Vod_Categories(Screen):
         all_entries = extract_vod_entries(self["main_list"].list, category_name=getattr(self, "_pvr_category_name", getattr(self, "group_title", "")), category_map=(self._item_category_map if getattr(self, "_multi_folder_mode", False) else None))
         open_batch_select(self.session, all_entries, glob.active_playlist, header_title="Batch Select VOD Movies")
 
+
+    def openSmartFinder(self):
+        if self.level == 1:
+            from .screens.smart_finder_scope import SmartFinderScopeScreen
+            cur = self["main_list"].getCurrent()
+            cur_cid = str(cur[3]) if (cur and len(cur) > 3) else ""
+            self.session.open(SmartFinderScopeScreen, "vod", glob.active_playlist, origin="xstreamity", lock_mode=True, initial_category_id=cur_cid)
+        else:
+            from .screens.smart_finder_filters import SmartFinderFilterScreen
+            cid = str(getattr(self, "_pvr_category_id", "0") or "0")
+            if cid in ("-1", "-2", ""):
+                cid = "0"
+            cname = str(getattr(self, "_pvr_category_name", "VOD Movies") or "VOD Movies")
+            scopes = [{"key": cid, "name": cname if cid != "0" else "[ ALL VOD FOLDERS ]", "data": cid}]
+            self.session.open(SmartFinderFilterScreen, "vod", scopes, glob.active_playlist, origin="xstreamity", lock_mode=True, can_expand_scope=True)
 
     def openMultiFolderGenreFilter(self):
         if self.level != 1 or not self.list1:

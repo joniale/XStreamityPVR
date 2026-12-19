@@ -5,11 +5,10 @@ from Components.MenuList import MenuList
 from Screens.MessageBox import MessageBox
 from Screens.Screen import Screen
 
+from ..core.ratings_manager import STANDARD_GENRES
 from ..core.smart_finder_engine import (
     CONTENT_TYPES,
     RATING_THRESHOLDS,
-    STANDARD_GENRES,
-    SmartFinderEngine,
 )
 
 
@@ -17,7 +16,7 @@ class SmartFinderFilterScreen(Screen):
     """
     Step 2: Tag & Criteria Selector with 3-State Toggle:
     [   ] -> [AND] (Default on 1st press) -> [OR ] (2nd press) -> [   ]
-    Includes Groq Batch AI toggle and time-horizon selection for Live TV.
+    Supports [0] Expand Scope when opened straight inside a specific folder.
     """
 
     skin = """
@@ -28,7 +27,7 @@ class SmartFinderFilterScreen(Screen):
         <widget name="title" position="110,75" size="1100,60" font="Regular;40" foregroundColor="#f0f6fc" backgroundColor="#00161b22" transparent="1" zPosition="2" />
         <widget name="status_badge" position="1230,75" size="580,60" font="Regular;26" foregroundColor="#3fb950" backgroundColor="#00161b22" halign="right" valign="center" transparent="1" zPosition="2" />
 
-        <widget name="subtitle" position="110,145" size="1700,45" font="Regular;25" foregroundColor="#8b949e" backgroundColor="#00161b22" transparent="1" zPosition="2" />
+        <widget name="subtitle" position="110,145" size="1700,45" font="Regular;24" foregroundColor="#8b949e" backgroundColor="#00161b22" transparent="1" zPosition="2" />
         <eLabel position="110,200" size="1700,2" backgroundColor="#0030363d" zPosition="2" />
 
         <widget name="filter_list" position="110,218" size="1700,668" font="Regular;28" itemHeight="46" foregroundColor="#e6edf3" backgroundColor="#00161b22" zPosition="2" />
@@ -41,29 +40,33 @@ class SmartFinderFilterScreen(Screen):
     </screen>
     """
 
-    def __init__(self, session, mode, scopes, playlist):
+    def __init__(self, session, mode, scopes, playlist, origin="xstreamity", lock_mode=False, can_expand_scope=False):
         Screen.__init__(self, session)
         self.session = session
         self.mode = mode  # "live" | "vod" | "series"
+        self.origin = origin
+        self.lock_mode = bool(lock_mode)
+        self.can_expand_scope = bool(can_expand_scope)
         self.scopes = list(scopes or [])
         self.playlist = playlist or {}
         self.criteria_states = {}  # key -> "AND" | "OR"
         self.use_ai = True
-        self.live_horizon = "now_next"  # "now" | "now_next" | "week"
 
-        scope_desc = self.scopes[0]["name"] if len(self.scopes) == 1 else "{} Folders".format(len(self.scopes))
-        self["title"] = Label("Search Filters: {} ({})".format(scope_desc[:36], self.mode.upper()))
+        self._updateHeader()
         self["status_badge"] = Label("")
-        self["subtitle"] = Label("OK: Cycle [ ] -> [AND] -> [OR]  |  YELLOW: Clear  |  BLUE: AI Toggle  |  GREEN: Search")
+        expand_hint = "  |  [0]: Expand Folders" if self.can_expand_scope else ""
+        self["subtitle"] = Label(
+            "OK: Cycle [ ] -> [AND] -> [OR]  |  YELLOW: Clear  |  BLUE: AI Toggle" + expand_hint + "  |  GREEN: Search"
+        )
         self["filter_list"] = MenuList([])
 
         self["key_red"] = Label("Back")
-        self["key_green"] = Label("Search EPG Now")
+        self["key_green"] = Label("Search EPG Now" if self.mode == "live" else "Search Catalog Now")
         self["key_yellow"] = Label("Clear All Filters")
-        self["key_blue"] = Label("AI Assistant: ON")
+        self["key_blue"] = Label("AI Batch: ON" if self.mode == "live" else "")
 
         self["actions"] = ActionMap(
-            ["XStreamityActions", "OkCancelActions", "ColorActions", "DirectionActions", "ChannelSelectBaseActions"],
+            ["XStreamityActions", "NumberActions", "OkCancelActions", "ColorActions", "DirectionActions", "ChannelSelectBaseActions"],
             {
                 "cancel": self.close,
                 "red": self.close,
@@ -71,6 +74,7 @@ class SmartFinderFilterScreen(Screen):
                 "green": self.startSearch,
                 "yellow": self.clearAll,
                 "blue": self.toggleAI,
+                "0": self.expandScope,
                 "up": lambda: self._move("moveUp"),
                 "down": lambda: self._move("moveDown"),
                 "left": lambda: self._move("pageUp"),
@@ -84,6 +88,10 @@ class SmartFinderFilterScreen(Screen):
         self.all_items = self._buildItems()
         self.onLayoutFinish.append(self.refreshList)
 
+    def _updateHeader(self):
+        scope_desc = self.scopes[0]["name"] if len(self.scopes) == 1 else "{} Folders".format(len(self.scopes))
+        self["title"] = Label("Filters: {} ({})".format(scope_desc[:38], self.mode.upper()))
+
     def _move(self, direction):
         ml = self["filter_list"]
         if ml and ml.instance:
@@ -91,9 +99,10 @@ class SmartFinderFilterScreen(Screen):
 
     def _buildItems(self):
         items = []
-        items.append({"header": "--- CONTENT TYPE / FORMAT ---"})
-        for c in CONTENT_TYPES:
-            items.append({"key": c["key"], "label": c["label"], "type": "type"})
+        if self.mode == "live":
+            items.append({"header": "--- CONTENT TYPE / FORMAT ---"})
+            for c in CONTENT_TYPES:
+                items.append({"key": c["key"], "label": c["label"], "type": "type"})
 
         items.append({"header": "--- MINIMUM RATING ---"})
         for r in RATING_THRESHOLDS:
@@ -106,8 +115,29 @@ class SmartFinderFilterScreen(Screen):
         return items
 
     def toggleAI(self):
+        if self.mode != "live":
+            return
         self.use_ai = not self.use_ai
-        self["key_blue"].setText("AI Assistant: {}".format("ON" if self.use_ai else "OFF"))
+        self["key_blue"].setText("AI Batch: {}".format("ON" if self.use_ai else "OFF"))
+
+    def expandScope(self):
+        if not self.can_expand_scope:
+            return
+        from .smart_finder_scope import SmartFinderScopeScreen
+        init_cid = str(self.scopes[0].get("data", "")) if self.scopes else ""
+        self.session.openWithCallback(
+            self._onScopeClosed,
+            SmartFinderScopeScreen,
+            self.mode,
+            self.playlist,
+            origin=self.origin,
+            lock_mode=True,
+            initial_category_id=init_cid,
+        )
+
+    def _onScopeClosed(self, res=None):
+        if isinstance(res, dict) and res.get("exit_all"):
+            self.close(res)
 
     def cycleCurrent(self):
         sel = self["filter_list"].getCurrent()
@@ -154,11 +184,17 @@ class SmartFinderFilterScreen(Screen):
             return
 
         from .smart_finder_results import SmartFinderResultsScreen
-        self.session.open(
+        self.session.openWithCallback(
+            self._onResultsClosed,
             SmartFinderResultsScreen,
             self.mode,
             self.scopes,
             dict(self.criteria_states),
             self.playlist,
             use_ai=self.use_ai,
+            origin=self.origin,
         )
+
+    def _onResultsClosed(self, res=None):
+        if isinstance(res, dict) and res.get("exit_all"):
+            self.close(res)

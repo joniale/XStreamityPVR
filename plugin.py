@@ -483,6 +483,7 @@ def open_live_extra_epg_ext(session, **kwargs):
 
 
 def open_smart_epg_finder_ext(session, **kwargs):
+    """Open Smart Live EPG Finder in OpenViX Bouquet mode (origin='openvix')."""
     try:
         from .core.pvr_config import get_setting
         from Screens.MessageBox import MessageBox
@@ -494,10 +495,8 @@ def open_smart_epg_finder_ext(session, **kwargs):
                 timeout=4,
             )
             return
-        from . import xstreamity_globals as glob
         from .screens.smart_finder_scope import SmartFinderScopeScreen
-        pl = glob.active_playlist if (glob.active_playlist and glob.active_playlist.get("playlist_info")) else {}
-        session.open(SmartFinderScopeScreen, "live", pl)
+        session.open(SmartFinderScopeScreen, "live", {}, origin="openvix", lock_mode=True)
     except Exception as e:
         print("[XStreamityPVR] open_smart_epg_finder_ext error:", e)
 
@@ -644,7 +643,7 @@ def Plugins(**kwargs):
     )
     smart_finder_ext = PluginDescriptor(
         name=_("XStreamityPVR: Smart Live EPG Finder"),
-        description=_("Filter Live TV EPG / VOD / Series by show type, genre, and rating (AND/OR)"),
+        description=_("Filter OpenViX Live TV EPG bouquets by show type, genre, and rating (AND/OR)"),
         where=PluginDescriptor.WHERE_EXTENSIONSMENU,
         fnc=open_smart_epg_finder_ext,
         needsRestart=False,

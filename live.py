@@ -1738,6 +1738,7 @@ class XStreamity_Live_Categories(Screen):
                     self._pvr_category_name = str(self["main_list"].getCurrent()[0]).strip()
                     glob.pvr_category_name = self._pvr_category_name
                     category_id = self["main_list"].getCurrent()[3]
+                    self._pvr_category_id = str(category_id)
 
                     next_url = "{0}&action=get_live_streams&category_id={1}".format(self.player_api, category_id)
                     self.chosen_category = ""
@@ -2508,8 +2509,19 @@ class XStreamity_Live_Categories(Screen):
         self.session.open(TimersScreen, glob.active_playlist)
 
     def openSmartFinder(self):
-        from .screens.smart_finder_scope import SmartFinderScopeScreen
-        self.session.open(SmartFinderScopeScreen, "live", glob.active_playlist)
+        if self.level == 1:
+            from .screens.smart_finder_scope import SmartFinderScopeScreen
+            cur = self["main_list"].getCurrent()
+            cur_cid = str(cur[3]) if (cur and len(cur) > 3) else ""
+            self.session.open(SmartFinderScopeScreen, "live", glob.active_playlist, origin="xstreamity", lock_mode=True, initial_category_id=cur_cid)
+        else:
+            from .screens.smart_finder_filters import SmartFinderFilterScreen
+            cid = str(getattr(self, "_pvr_category_id", "0") or "0")
+            if cid in ("-1", "-2", ""):
+                cid = "0"
+            cname = str(getattr(self, "_pvr_category_name", "Live TV") or "Live TV")
+            scopes = [{"key": cid, "name": cname if cid != "0" else "[ ALL LIVE CATEGORIES ]", "data": cid}]
+            self.session.open(SmartFinderFilterScreen, "live", scopes, glob.active_playlist, origin="xstreamity", lock_mode=True, can_expand_scope=True)
 
     def openLiveExtraInfo(self):
         if self.level != 2 or not self["main_list"].getCurrent():

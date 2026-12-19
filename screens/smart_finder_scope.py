@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 import os
+
 from Components.ActionMap import ActionMap
 from Components.Label import Label
 from Components.MenuList import MenuList
-from Screens.MessageBox import MessageBox
 from Screens.Screen import Screen
 
 from ..core.pvr_config import get_setting
@@ -12,8 +12,9 @@ from ..core.pvr_config import get_setting
 class SmartFinderScopeScreen(Screen):
     """
     Step 1: Scope Selector.
-    Lets user choose between Live TV, VOD Movies, or Series,
-    and pick either ALL channels/categories or check specific subfolders/bouquets.
+    Distinguishes strictly between origin="openvix" (OpenViX bouquets)
+    and origin="xstreamity" (active XStreamityPVR playlist categories).
+    Supports lock_mode=True and pre-selecting the caller's current category.
     """
 
     skin = """
@@ -33,27 +34,42 @@ class SmartFinderScopeScreen(Screen):
         <widget name="key_red" position="110,930" size="320,55" font="Regular;28" foregroundColor="#ff7b72" backgroundColor="#00161b22" valign="center" transparent="1" zPosition="2" />
         <widget name="key_green" position="450,930" size="440,55" font="Regular;28" foregroundColor="#3fb950" backgroundColor="#00161b22" valign="center" transparent="1" zPosition="2" />
         <widget name="key_yellow" position="910,930" size="420,55" font="Regular;28" foregroundColor="#d29922" backgroundColor="#00161b22" valign="center" transparent="1" zPosition="2" />
-        <widget name="key_blue" position="1350,930" size="420,55" font="Regular;28" foregroundColor="#58a6ff" backgroundColor="#00161b22" halign="right" valign="center" transparent="1" zPosition="2" />
+        <widget name="key_blue" position="1350,930" size="460,55" font="Regular;28" foregroundColor="#58a6ff" backgroundColor="#00161b22" halign="right" valign="center" transparent="1" zPosition="2" />
     </screen>
     """
 
-    def __init__(self, session, initial_mode="live", playlist=None):
+    def __init__(
+        self,
+        session,
+        initial_mode="live",
+        playlist=None,
+        origin="xstreamity",
+        lock_mode=False,
+        initial_category_id=None,
+    ):
         Screen.__init__(self, session)
         self.session = session
         self.mode = initial_mode  # "live" | "vod" | "series"
+        self.origin = origin      # "openvix" | "xstreamity"
+        self.lock_mode = bool(lock_mode)
         self.playlist = playlist or {}
+        self.initial_category_id = str(initial_category_id) if initial_category_id is not None else ""
         self.selected_indices = set()
         self.scopes = []
 
-        self["title"] = Label("Smart Content Finder - Scope Selection")
+        orig_lbl = "OpenViX Bouquets" if self.origin == "openvix" else "XStreamityPVR"
+        self["title"] = Label("Smart Content Finder - Scope ({})".format(orig_lbl))
         self["mode_badge"] = Label("")
-        self["subtitle"] = Label("OK: Mark/Unmark Folder  |  YELLOW: Select/Clear All  |  BLUE: Mode  |  GREEN: Next")
+        self["subtitle"] = Label(
+            "OK: Mark/Unmark Folder  |  YELLOW: Select/Clear All  |  GREEN: Choose Filters"
+            + ("" if self.lock_mode else "  |  BLUE: Switch Mode")
+        )
         self["items_list"] = MenuList([])
 
         self["key_red"] = Label("Cancel")
         self["key_green"] = Label("Next: Choose Filters")
         self["key_yellow"] = Label("Select / Clear All")
-        self["key_blue"] = Label("Mode: Live TV")
+        self["key_blue"] = Label("" if self.lock_mode else "Mode: Live TV")
 
         self["actions"] = ActionMap(
             ["OkCancelActions", "ColorActions", "DirectionActions", "ChannelSelectBaseActions"],
@@ -82,48 +98,78 @@ class SmartFinderScopeScreen(Screen):
             ml.instance.moveSelection(getattr(ml.instance, direction))
 
     def cycleMode(self):
+        if self.lock_mode:
+            return
         modes = ["live", "vod", "series"]
         idx = modes.index(self.mode) if self.mode in modes else 0
         self.mode = modes[(idx + 1) % len(modes)]
+        self.initial_category_id = ""
         self._loadScopes()
 
     def _loadScopes(self):
         mode_lbls = {"live": "Live TV EPG", "vod": "VOD Movies", "series": "TV Series"}
         self["mode_badge"].setText("MODE: {}".format(mode_lbls.get(self.mode, "").upper()))
-        self["key_blue"].setText("Mode: {}".format(mode_lbls.get(self.mode, "")))
+        if not self.lock_mode:
+            self["key_blue"].setText("Mode: {}".format(mode_lbls.get(self.mode, "")))
         self.selected_indices = set()
         self.scopes = []
 
-        if self.mode == "live":
-            self.scopes.append({"key": "__all__", "name": "[ ALL LIVE CHANNELS / ALL BOUQUETS ]", "data": "__all__"})
+        if self.mode == "live" and self.origin == "openvix":
+            self.scopes.append({"key": "__all__", "name": "[ ALL OPENVIX LIVE BOUQUETS ]", "data": "__all__"})
             from ..core.epg_gap_filler import EPGGapFiller
             gf = EPGGapFiller.get_instance()
-            _idx, b_chs = gf.build_iptv_ref_index()
-            bouquets_seen = set()
+            skip_adult = bool(get_setting("gapfill_skip_adult", True))
             for fp in gf._active_bouquet_paths():
                 fname = os.path.basename(fp)
+                if skip_adult and ("adult" in fname.lower() or "18+" in fname.lower()):
+                    continue
                 bname = fname.replace("userbouquet.", "").replace(".tv", "").replace("bouquetmakerxtream_live_", "").replace("_", " ")
-                if bname not in bouquets_seen:
-                    bouquets_seen.add(bname)
-                    self.scopes.append({"key": fp, "name": bname, "data": fp})
-        elif self.mode == "vod":
-            self.scopes.append({"key": "__all__", "name": "[ ALL VOD MOVIES / ALL FOLDERS ]", "data": "0"})
-            cats = (self.playlist.get("data") or {}).get("vod_categories") or []
-            for c in cats:
-                cid = str(c.get("category_id", ""))
+                self.scopes.append({"key": fp, "name": bname, "data": fp})
+
+        elif self.mode == "live":
+            # XStreamityPVR active playlist Live categories
+            self.scopes.append({"key": "__all__", "name": "[ ALL LIVE CATEGORIES (PLAYLIST) ]", "data": "0"})
+            data_sec = self.playlist.get("data") or {}
+            pl_info = self.playlist.get("player_info") or {}
+            hidden = set(str(x) for x in (pl_info.get("livehidden") or []))
+            for c in (data_sec.get("live_categories") or []):
+                cid = str(c.get("category_id", "")).strip()
                 cname = str(c.get("category_name", "")).strip()
-                if cid and cname:
-                    self.scopes.append({"key": cid, "name": cname, "data": cid})
-        else:
-            self.scopes.append({"key": "__all__", "name": "[ ALL TV SERIES / ALL FOLDERS ]", "data": "0"})
-            cats = (self.playlist.get("data") or {}).get("series_categories") or []
-            for c in cats:
-                cid = str(c.get("category_id", ""))
-                cname = str(c.get("category_name", "")).strip()
-                if cid and cname:
+                if cid and cname and cid not in hidden:
                     self.scopes.append({"key": cid, "name": cname, "data": cid})
 
+        elif self.mode == "vod":
+            self.scopes.append({"key": "__all__", "name": "[ ALL VOD MOVIES / ALL FOLDERS ]", "data": "0"})
+            pl_info = self.playlist.get("player_info") or {}
+            hidden = set(str(x) for x in (pl_info.get("vodhidden") or []))
+            cats = (self.playlist.get("data") or {}).get("vod_categories") or []
+            for c in cats:
+                cid = str(c.get("category_id", "")).strip()
+                cname = str(c.get("category_name", "")).strip()
+                if cid and cname and cid not in hidden:
+                    self.scopes.append({"key": cid, "name": cname, "data": cid})
+
+        else:
+            self.scopes.append({"key": "__all__", "name": "[ ALL TV SERIES / ALL FOLDERS ]", "data": "0"})
+            pl_info = self.playlist.get("player_info") or {}
+            hidden = set(str(x) for x in (pl_info.get("serieshidden") or []))
+            cats = (self.playlist.get("data") or {}).get("series_categories") or []
+            for c in cats:
+                cid = str(c.get("category_id", "")).strip()
+                cname = str(c.get("category_name", "")).strip()
+                if cid and cname and cid not in hidden:
+                    self.scopes.append({"key": cid, "name": cname, "data": cid})
+
+        # Pre-select the caller's highlighted category if provided
+        if self.initial_category_id and self.initial_category_id not in ("", "0", "-1", "-2"):
+            for idx, sc in enumerate(self.scopes):
+                if str(sc.get("data")) == self.initial_category_id:
+                    self.selected_indices = {idx}
+                    break
+
         self.refreshList()
+        if self.selected_indices:
+            self["items_list"].moveToIndex(min(self.selected_indices))
 
     def refreshList(self):
         cur = self["items_list"].getSelectedIndex()
@@ -140,7 +186,7 @@ class SmartFinderScopeScreen(Screen):
         if not sel:
             return
         idx = sel[1]
-        if idx == 0:  # ALL option
+        if idx == 0:
             if 0 in self.selected_indices:
                 self.selected_indices.clear()
             else:
@@ -166,4 +212,16 @@ class SmartFinderScopeScreen(Screen):
 
         chosen_scopes = [self.scopes[i] for i in sorted(self.selected_indices)]
         from .smart_finder_filters import SmartFinderFilterScreen
-        self.session.open(SmartFinderFilterScreen, self.mode, chosen_scopes, self.playlist)
+        self.session.openWithCallback(
+            self._onFiltersClosed,
+            SmartFinderFilterScreen,
+            self.mode,
+            chosen_scopes,
+            self.playlist,
+            origin=self.origin,
+            lock_mode=self.lock_mode,
+        )
+
+    def _onFiltersClosed(self, res=None):
+        if isinstance(res, dict) and res.get("exit_all"):
+            self.close(res)

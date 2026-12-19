@@ -18,20 +18,24 @@ from Tools.LoadPixmap import LoadPixmap
 from enigma import eEPGCache, eServiceReference, eTimer
 
 from .. import xstreamity_globals as glob
-from ..core.connection_manager import ConnectionManager
-from ..core.live_pvr_helpers import check_live_play_allowed, open_live_extra_info
+from ..core.live_pvr_helpers import (
+    build_xtream_short_epg_fetcher,
+    check_live_play_allowed,
+    handle_live_record_menu,
+    open_live_extra_info,
+)
 from ..core.live_pvr_session import LivePVRSessionManager
 from ..core.pvr_config import (
     CACHE_STORAGE_HDD,
     get_cache_root_dir,
     get_effective_epg_language_code,
     get_picon_cache_dir,
+    get_playlist_key,
     get_setting,
 )
 from ..core.ratings_manager import (
     RATING_SOURCE_FA,
     RATING_SOURCE_IMDB,
-    RATING_SOURCE_RT_AUDIENCE,
     RATING_SOURCE_RT_CRITIC,
     RATING_SOURCE_TMDB,
     RatingsManager,
@@ -40,10 +44,7 @@ from ..core.ratings_manager import (
     normalize_compare,
     strip_rating_prefix,
 )
-from ..core.smart_finder_engine import (
-    CONTENT_TYPE_MAP,
-    SmartFinderEngine,
-)
+from ..core.smart_finder_engine import SmartFinderEngine
 from ..core.tv_guide_providers import TVGuideRepository
 from ..plugin import cfg, common_path, hdr
 
@@ -96,7 +97,12 @@ def _build_local_picon_lookup():
     return by_b1b2, by_name
 
 
-def _find_picon_path(ch_name, sref, by_b1b2, by_name):
+def _find_picon_path(ch_name, sref, stream_id, by_b1b2, by_name):
+    usb_cache = get_picon_cache_dir()
+    if usb_cache and stream_id:
+        cp = os.path.join(usb_cache, "sid_{}.png".format(stream_id))
+        if os.path.isfile(cp):
+            return cp
     if sref:
         parts = str(sref).split(":")
         if len(parts) >= 6:
@@ -113,17 +119,34 @@ def _find_picon_path(ch_name, sref, by_b1b2, by_name):
     return ""
 
 
+def _find_epg_json_path(pl_name):
+    if not pl_name:
+        return None
+    candidates = [
+        os.path.join(str(cfg.epglocation.value).rstrip("/"), "iptv-epg", str(pl_name), "epg.json"),
+        os.path.join(get_cache_root_dir(), "iptv-epg", str(pl_name), "epg.json"),
+        os.path.join("/media/usb/xstreamitypvr/iptv-epg", str(pl_name), "epg.json"),
+        os.path.join("/media/usb/xstreamity/iptv-epg", str(pl_name), "epg.json"),
+    ]
+    for p in candidates:
+        if os.path.isfile(p) and os.path.getsize(p) > 0:
+            return p
+    return None
+
+
 class SmartFinderResultsScreen(Screen):
     """
     Step 3: Compact 2-Row Results List with Channel Picon, Progress Bar,
     Color-Coded Matched Tags (bright full match vs softer partial OR match),
-    instant NOW / NEXT / WEEK (7d) filter, OK zapping/playback, and INFO -> Extra Info.
+    short-TTL search cache + [0] Force Refresh, [4]/[MENU] Sort menu (incl.
+    Rating Hi/Lo, Title A-Z, Channel A-Z, Specific Tag A-Z), strict OpenViX vs
+    XStreamityPVR playback separation, and exit_all close-chain on OpenViX zap.
     """
 
     skin = """
     <screen name="XStreamityPVR_SmartFinderResults" position="0,0" size="1920,1080" backgroundColor="#000d1117" flags="wfNoBorder">
         <eLabel position="60,40" size="1800,1000" backgroundColor="#00161b22" zPosition="0" />
-        <eLabel position="60,40" size="1800,6" backgroundColor="#002ea043" zPosition="1" />
+        <eLabel position="60,40" size="1800,6" backgroundColor="#2ea043" zPosition="1" />
 
         <widget name="title" position="96,60" size="1120,48" font="Regular;34" foregroundColor="#f0f6fc" backgroundColor="#00161b22" transparent="1" zPosition="2" />
         <widget name="window_badge" position="1230,60" size="594,48" font="Regular;25" foregroundColor="#3fb950" backgroundColor="#00161b22" halign="right" valign="center" transparent="1" zPosition="2" />
@@ -158,10 +181,11 @@ class SmartFinderResultsScreen(Screen):
     </screen>
     """
 
-    def __init__(self, session, mode, scopes, criteria_states, playlist=None, use_ai=True):
+    def __init__(self, session, mode, scopes, criteria_states, playlist=None, use_ai=True, origin="xstreamity"):
         Screen.__init__(self, session)
         self.session = session
-        self.mode = mode  # "live" | "vod" | "series"
+        self.mode = mode      # "live" | "vod" | "series"
+        self.origin = origin  # "openvix" | "xstreamity"
         self.scopes = list(scopes or [])
         self.criteria = dict(criteria_states or {})
         self.playlist = playlist or {}
@@ -175,21 +199,27 @@ class SmartFinderResultsScreen(Screen):
         self._pool_next = []
         self._pool_week = []
         self._pool_vod = []
-        self._time_window = "now"  # "now" | "next" | "week"
-        self._vod_sort = "best"    # "best" | "rating" | "title" | "year"
+        self._time_window = "now"     # "now" | "next" | "week"
+        self._sort_mode = "best"      # "best" | "rating_desc" | "rating_asc" | "title_az" | "channel_az" | "time_year" | "tag_az"
+        self._sort_tag_key = None
         self._px_cache = {}
         self._default_px = LoadPixmap(os.path.join(common_path, "picon.png")) if os.path.isfile(os.path.join(common_path, "picon.png")) else None
 
-        self["title"] = Label("Smart Finder Results ({})".format(self.mode.upper()))
+        orig_lbl = "OpenViX" if self.origin == "openvix" else "XStreamityPVR"
+        self["title"] = Label("Smart Finder Results ({} - {})".format(self.mode.upper(), orig_lbl))
         self["window_badge"] = Label("Scanning...")
         self["status_bar"] = Label("Active Filters: {}".format(_fmt_tag_list(list(self.criteria.keys()))))
         self["results_list"] = List([], enableWrapAround=True)
 
         if self.mode == "live":
-            self["hint_line"] = Label("OK: Zap to Channel  |  INFO / 6 / GREEN: Full Extra EPG Info  |  [1] NOW  [2] NEXT  [3] WEEK (7d)  |  YELLOW: Cycle Window")
+            self["hint_line"] = Label(
+                "OK: Zap/Play  |  INFO/6: Extra Info  |  [1]NOW [2]NEXT [3]WEEK  |  [4/MENU] Sort  |  [0] Refresh  |  REC/5: Rec/Timer"
+            )
             self["key_yellow"] = Label("Window: NOW")
         else:
-            self["hint_line"] = Label("OK: Play / Open Seasons  |  INFO / 6 / GREEN: Details  |  REC / 5: Queue Download  |  YELLOW: Sort")
+            self["hint_line"] = Label(
+                "OK: Play/Seasons  |  INFO/6: Details  |  [4/MENU] Sort  |  [0] Refresh  |  REC/5: Queue Download"
+            )
             self["key_yellow"] = Label("Sort: Best Match")
 
         self["key_red"] = Label("Close")
@@ -197,7 +227,7 @@ class SmartFinderResultsScreen(Screen):
         self["key_blue"] = Label("Edit Filters")
 
         self["actions"] = ActionMap(
-            ["XStreamityActions", "NumberActions", "OkCancelActions", "ColorActions", "DirectionActions", "ChannelSelectBaseActions"],
+            ["XStreamityActions", "NumberActions", "OkCancelActions", "ColorActions", "DirectionActions", "ChannelSelectBaseActions", "MenuActions"],
             {
                 "cancel": self.closeScreen,
                 "red": self.closeScreen,
@@ -211,6 +241,9 @@ class SmartFinderResultsScreen(Screen):
                 "blue": self.closeScreen,
                 "rec": self.queueCurrent,
                 "5": self.queueCurrent,
+                "0": self.forceRefreshSearch,
+                "4": self.openSortMenu,
+                "menu": self.openSortMenu,
                 "1": lambda: self.setTimeWindow("now"),
                 "2": lambda: self.setTimeWindow("next"),
                 "3": lambda: self.setTimeWindow("week"),
@@ -243,13 +276,54 @@ class SmartFinderResultsScreen(Screen):
         except Exception:
             pass
 
+    def _cache_key(self):
+        return (
+            self.origin,
+            self.mode,
+            get_playlist_key(self.playlist),
+            tuple(sorted(str(sc.get("key", "")) for sc in self.scopes)),
+            tuple(sorted(self.criteria.items())),
+            bool(self.use_ai),
+        )
+
     def _onReady(self):
         self.setTitle("Smart Finder Results")
-        if self.mode == "live":
-            snapshot = self._collect_live_epg_main_thread()
+        self._launchSearch(force=False)
+
+    def forceRefreshSearch(self):
+        self.engine.clear_search_cache()
+        self._launchSearch(force=True)
+
+    def _launchSearch(self, force=False):
+        if not force:
+            cached, age_s = self.engine.get_cached_search(self._cache_key(), mode=self.mode)
+            if cached is not None:
+                now = time.time()
+                self._pool_now = [x for x in cached.get("pool_now", []) if x["end_ts"] > now]
+                self._pool_next = [x for x in cached.get("pool_next", []) if x["end_ts"] > now]
+                self._pool_week = [x for x in cached.get("pool_week", []) if x["end_ts"] > now]
+                self._pool_vod = list(cached.get("pool_vod", []))
+                if self.mode == "live":
+                    self._time_window = "now" if self._pool_now else ("next" if self._pool_next else "week")
+                self["status_bar"].setText("{}  [Cached {}s ago - press 0 to refresh]".format(cached.get("status", ""), age_s))
+                self.renderResults()
+                return
+
+        self._cancel_event.set()
+        self._cancel_event = threading.Event()
+        with self._lock:
+            self._state = {"done": False, "status": "Scanning...", "error": None}
+        self["window_badge"].setText("Scanning...")
+
+        if self.mode == "live" and self.origin == "openvix":
+            snapshot = self._collect_openvix_epg_main_thread()
             threading.Thread(target=self._worker_live, args=(snapshot,), daemon=True).start()
+        elif self.mode == "live":
+            e_map = self._preload_xstreamity_epgcache_main_thread()
+            threading.Thread(target=self._worker_xstreamity_live, args=(e_map,), daemon=True).start()
         else:
             threading.Thread(target=self._worker_vod_series, daemon=True).start()
+
         self._poll_timer.start(250, False)
 
     def _set_status(self, txt):
@@ -315,15 +389,10 @@ class SmartFinderResultsScreen(Screen):
             pass
         return title_map
 
-    def _collect_live_epg_main_thread(self):
-        """
-        MUST run on Enigma2 main thread (accesses eEPGCache.getInstance()).
-        Collects channels + up to 7 days of events from selected bouquets.
-        """
-        self._set_status("Reading bouquets & eEPGCache...")
+    def _collect_openvix_epg_main_thread(self):
+        self._set_status("Reading OpenViX bouquets & eEPGCache...")
         all_mode = any(sc["data"] == "__all__" for sc in self.scopes)
         skip_adult = bool(get_setting("gapfill_skip_adult", True))
-        target_paths = []
         if all_mode:
             from ..core.epg_gap_filler import EPGGapFiller
             target_paths = EPGGapFiller.get_instance()._active_bouquet_paths()
@@ -384,10 +453,175 @@ class SmartFinderResultsScreen(Screen):
                             except Exception:
                                 pass
                         evs.sort(key=lambda x: x["s"])
-                        snapshot.append({"sref": sref, "ch_name": ch_name, "bouquet": b_label, "events": evs})
+                        snapshot.append({"sref": sref, "stream_id": "", "stream_url": "", "stream_icon": "", "ch_name": ch_name, "bouquet": b_label, "events": evs})
             except Exception:
                 continue
         return snapshot
+
+    def _preload_xstreamity_epgcache_main_thread(self):
+        epg_map = {}
+        try:
+            pi = self.playlist.get("playlist_info") or {}
+            full_url = str(pi.get("full_url", "") or "")
+            pl_name = str(pi.get("name", "") or "")
+            if not full_url:
+                return epg_map
+            unique_ref = sum(ord(c) for c in full_url)
+            safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in pl_name)
+            map_file = os.path.join(get_cache_root_dir(), "live_map_{}.json".format(safe_name))
+            if not os.path.isfile(map_file):
+                return epg_map
+            epgcache = eEPGCache.getInstance()
+            if epgcache is None:
+                return epg_map
+            with open(map_file, "r", encoding="utf-8") as f:
+                mdata = json.load(f) or {}
+            now = time.time()
+            horizon = now + 7 * 86400
+            for st in (mdata.get("streams") or []):
+                sid_s = str(st.get("id", ""))
+                if not sid_s.isdigit():
+                    continue
+                sid = int(sid_s)
+                b1 = sid // 65535
+                b2 = sid - b1 * 65535
+                sref = "1:0:1:{:x}:{:x}:{:x}:0:0:0:0:http%3a//example.m3u8".format(b1, b2, unique_ref)
+                rows = epgcache.lookupEvent(["IBDTEX", (sref, -1, -1, -1)]) or []
+                evs = []
+                for r in rows:
+                    if not r or len(r) < 4 or r[1] is None or not r[2]:
+                        continue
+                    b = float(r[1])
+                    d = float(r[2])
+                    e = b + d
+                    if e <= now or b > horizon:
+                        continue
+                    t = str(r[3] or "").strip()
+                    sd = str(r[4] or "").strip() if len(r) > 4 and r[4] else ""
+                    ed = str(r[5] or "").strip() if len(r) > 5 and r[5] else ""
+                    desc = (sd + "\n" + ed).strip() if (sd and ed and not ed.lower().startswith(sd.lower())) else (ed or sd)
+                    if t:
+                        evs.append({"s": b, "e": e, "dur": d, "t": html.unescape(t), "d": html.unescape(desc)})
+                if evs:
+                    evs.sort(key=lambda x: x["s"])
+                    epg_map[sid_s] = evs
+        except Exception:
+            pass
+        return epg_map
+
+    def _worker_xstreamity_live(self, epgcache_map):
+        try:
+            pi = self.playlist.get("playlist_info") or {}
+            pl_info = self.playlist.get("player_info") or {}
+            player_api = str(pi.get("player_api", "")).strip()
+            host = str(pi.get("host", "")).strip().rstrip("/")
+            user = str(pi.get("username", "")).strip()
+            pwd = str(pi.get("password", "")).strip()
+            output = "m3u8" if str(pi.get("output", "ts")).strip() == "m3u8" else "ts"
+            pl_name = str(pi.get("name", "playlist")).strip()
+            full_url = str(pi.get("full_url", "") or "")
+            unique_ref = sum(ord(c) for c in full_url) if full_url else 0
+
+            if not player_api:
+                raise ValueError("Missing active XStreamityPVR playlist.")
+
+            cat_names = {}
+            for c in ((self.playlist.get("data") or {}).get("live_categories") or []):
+                cat_names[str(c.get("category_id", ""))] = str(c.get("category_name", "")).strip()
+
+            hidden_cats = set(str(x) for x in (pl_info.get("livehidden") or []))
+            hidden_chs = set(str(x) for x in (pl_info.get("channelshidden") or []))
+            skip_adult = bool(get_setting("gapfill_skip_adult", True))
+            all_mode = any(sc["data"] == "0" for sc in self.scopes)
+            target_cids = {str(sc["data"]) for sc in self.scopes}
+
+            self._set_status("Loading XStreamityPVR live channels...")
+            raw_streams = []
+            if all_mode or len(target_cids) > 4:
+                r = requests.get("{}&action=get_live_streams".format(player_api), headers=hdr, timeout=(10, 30), verify=False)
+                r.raise_for_status()
+                raw_streams = r.json() or []
+                r.close()
+            else:
+                for cid in target_cids:
+                    if self._cancel_event.is_set():
+                        return
+                    r = requests.get("{}&action=get_live_streams&category_id={}".format(player_api, cid), headers=hdr, timeout=(10, 20), verify=False)
+                    r.raise_for_status()
+                    part = r.json() or []
+                    r.close()
+                    if isinstance(part, list):
+                        raw_streams.extend(part)
+
+            epg_json = {}
+            epg_path = _find_epg_json_path(pl_name)
+            offset_sec = int(pl_info.get("epgoffset", 0) or 0) * 3600
+            if epg_path:
+                try:
+                    self._set_status("Reading playlist epg.json...")
+                    with open(epg_path, "rb") as f:
+                        epg_json = json.load(f) or {}
+                except Exception:
+                    epg_json = {}
+
+            now = time.time()
+            horizon = now + 7 * 86400
+            snapshot = []
+            for st in raw_streams:
+                if not isinstance(st, dict):
+                    continue
+                sid_s = str(st.get("stream_id", "")).strip()
+                cid_s = str(st.get("category_id", "")).strip()
+                cname = str(st.get("name", "")).strip()
+                if not sid_s or not cname or cname == "None" or not sid_s.isdigit():
+                    continue
+                if cid_s in hidden_cats or sid_s in hidden_chs:
+                    continue
+                if not all_mode and cid_s not in target_cids:
+                    continue
+                b_label = cat_names.get(cid_s, "Live TV")
+                if skip_adult and re.search(r"(?:adult|18\+|\+18|xxx)", b_label + " " + cname, re.I):
+                    continue
+
+                sid = int(sid_s)
+                b1 = sid // 65535
+                b2 = sid - b1 * 65535
+                sref = "1:0:1:{:x}:{:x}:{:x}:0:0:0:0:http%3a//example.m3u8".format(b1, b2, unique_ref)
+                stream_url = "{}/live/{}/{}/{}.{}".format(host, user, pwd, sid_s, output)
+                epg_id = str(st.get("epg_channel_id", "") or "").strip().lower()
+
+                evs = []
+                if epg_id and epg_id in epg_json:
+                    for row in (epg_json[epg_id] or []):
+                        if not isinstance(row, list) or len(row) < 3:
+                            continue
+                        b = float(row[0]) + offset_sec
+                        e = float(row[1]) + offset_sec
+                        if e <= now or b > horizon or e <= b:
+                            continue
+                        t = str(row[2] or "").strip()
+                        d = str(row[3] or "").strip() if len(row) > 3 else ""
+                        if t:
+                            evs.append({"s": b, "e": e, "dur": e - b, "t": html.unescape(t), "d": html.unescape(d)})
+                if not evs and sid_s in epgcache_map:
+                    evs = list(epgcache_map[sid_s])
+
+                evs.sort(key=lambda x: x["s"])
+                snapshot.append({
+                    "sref": sref,
+                    "stream_id": sid_s,
+                    "stream_url": stream_url,
+                    "stream_icon": str(st.get("stream_icon", "") or ""),
+                    "ch_name": cname,
+                    "bouquet": b_label,
+                    "events": evs,
+                })
+
+            self._worker_live(snapshot)
+        except Exception as e:
+            with self._lock:
+                self._state["error"] = str(e)
+                self._state["done"] = True
 
     def _worker_live(self, snapshot):
         try:
@@ -410,7 +644,7 @@ class SmartFinderResultsScreen(Screen):
                             {"s": float(e["s"]), "e": float(e["e"]), "dur": float(e["e"]) - float(e["s"]), "t": e["t"], "d": e.get("d", "")}
                             for e in alt if float(e.get("e", 0)) > now and float(e.get("s", 0)) <= now + 7 * 86400
                         ]
-                picon = _find_picon_path(ch["ch_name"], ch["sref"], by_b1b2, by_name)
+                picon = _find_picon_path(ch["ch_name"], ch["sref"], ch.get("stream_id", ""), by_b1b2, by_name)
 
                 cur_idx = None
                 for i, ev in enumerate(evs):
@@ -426,6 +660,9 @@ class SmartFinderResultsScreen(Screen):
                         "id": ev_id,
                         "slot": slot,
                         "sref": ch["sref"],
+                        "stream_id": ch.get("stream_id", ""),
+                        "stream_url": ch.get("stream_url", ""),
+                        "stream_icon": ch.get("stream_icon", ""),
                         "ch_name": ch["ch_name"],
                         "bouquet": ch["bouquet"],
                         "picon": picon,
@@ -447,14 +684,23 @@ class SmartFinderResultsScreen(Screen):
                     ev["ch_name"], ev["title"], ev["desc"], ev["dur_sec"], ev["start_ts"]
                 )
                 cached = local_db.get(nt)
+                ai_cached = self.engine.get_cached_ai_for_title(ev["title"]) if self.use_ai else None
+
                 if cached:
-                    merged_types = list(set(det["types"]) | set(cached["types"]))
+                    merged_types = cached["types"] if cached["types"] else list(set(det["types"]))
                     merged_genres = list(set(det["genres"]) | set(cached["genres"]))
                     classified[ev["id"]] = {
-                        "types": cached["types"] if cached["types"] else merged_types,
+                        "types": merged_types,
                         "genres": merged_genres,
                         "score": cached["score"],
                         "origin": cached["origin"],
+                    }
+                elif ai_cached:
+                    classified[ev["id"]] = {
+                        "types": list(set(ai_cached.get("types") or det["types"])),
+                        "genres": list(set(ai_cached.get("genres") or []) | set(det["genres"])),
+                        "score": ai_cached.get("score"),
+                        "origin": "groq_cache",
                     }
                 else:
                     classified[ev["id"]] = det
@@ -464,7 +710,7 @@ class SmartFinderResultsScreen(Screen):
                             ambiguous_for_ai.append(ev)
 
             if self.use_ai and ambiguous_for_ai and not self._cancel_event.is_set():
-                self._set_status("Running 1-shot Groq Batch AI for {} ambiguous shows...".format(min(20, len(ambiguous_for_ai))))
+                self._set_status("Groq Batch AI: classifying {} new shows...".format(min(25, len(ambiguous_for_ai))))
                 ai_map = self.engine.classify_batch_with_groq(ambiguous_for_ai, lang_code=lang, cancel_event=self._cancel_event)
                 title_to_ai = {}
                 for ev in ambiguous_for_ai:
@@ -486,7 +732,6 @@ class SmartFinderResultsScreen(Screen):
             pool_now = []
             pool_next = []
             pool_week = []
-
             for ev in all_events:
                 props = classified[ev["id"]]
                 matched, is_full, matched_keys, score_lbl = self.engine.match_criteria(props, self.criteria)
@@ -506,18 +751,21 @@ class SmartFinderResultsScreen(Screen):
                 else:
                     pool_week.append(rec)
 
-            pool_now.sort(key=lambda x: (0 if x["is_full"] else 1, -(x["rating"] or 0.0), x["end_ts"]))
-            pool_next.sort(key=lambda x: (0 if x["is_full"] else 1, -(x["rating"] or 0.0), x["start_ts"]))
-            pool_week.sort(key=lambda x: (0 if x["is_full"] else 1, x["start_ts"]))
+            status_txt = "Matches: {} NOW | {} NEXT | {} WEEK (7d)".format(len(pool_now), len(pool_next), len(pool_week))
+            self.engine.set_cached_search(self._cache_key(), {
+                "pool_now": pool_now,
+                "pool_next": pool_next,
+                "pool_week": pool_week,
+                "pool_vod": [],
+                "status": status_txt,
+            })
 
             with self._lock:
                 self._pool_now = pool_now
                 self._pool_next = pool_next
                 self._pool_week = pool_week
                 self._state["done"] = True
-                self._state["status"] = "Matches: {} NOW | {} NEXT | {} WEEK (7d)".format(
-                    len(pool_now), len(pool_next), len(pool_week)
-                )
+                self._state["status"] = status_txt
         except Exception as e:
             with self._lock:
                 self._state["error"] = str(e)
@@ -646,13 +894,19 @@ class SmartFinderResultsScreen(Screen):
                     "props": props,
                 })
 
-            matched_pool.sort(key=lambda x: (0 if x["is_full"] else 1, -(x["rating"] or 0.0), x["title"].lower()))
+            status_txt = "Found {} matching {} (from {} scanned)".format(len(matched_pool), "movies" if is_vod else "series", len(raw_rows))
+            self.engine.set_cached_search(self._cache_key(), {
+                "pool_now": [],
+                "pool_next": [],
+                "pool_week": [],
+                "pool_vod": matched_pool,
+                "status": status_txt,
+            })
+
             with self._lock:
                 self._pool_vod = matched_pool
                 self._state["done"] = True
-                self._state["status"] = "Found {} matching {} (from {} scanned)".format(
-                    len(matched_pool), "movies" if is_vod else "series", len(raw_rows)
-                )
+                self._state["status"] = status_txt
         except Exception as e:
             with self._lock:
                 self._state["error"] = str(e)
@@ -677,12 +931,7 @@ class SmartFinderResultsScreen(Screen):
             return
 
         if self.mode == "live":
-            if self._pool_now:
-                self._time_window = "now"
-            elif self._pool_next:
-                self._time_window = "next"
-            else:
-                self._time_window = "week"
+            self._time_window = "now" if self._pool_now else ("next" if self._pool_next else "week")
         self.renderResults()
 
     def _get_pixmap(self, path):
@@ -696,21 +945,61 @@ class SmartFinderResultsScreen(Screen):
             return px
         return self._default_px
 
+    def _sort_pool(self, pool):
+        items = list(pool)
+        sm = self._sort_mode
+        if sm == "rating_desc":
+            items.sort(key=lambda x: (0 if x.get("rating") is not None else 1, -(x.get("rating") or 0.0), x["title"].lower()))
+        elif sm == "rating_asc":
+            items.sort(key=lambda x: (0 if x.get("rating") is not None else 1, (x.get("rating") or 99.0), x["title"].lower()))
+        elif sm == "title_az":
+            items.sort(key=lambda x: x["title"].lower())
+        elif sm == "channel_az":
+            items.sort(key=lambda x: (x["ch_name"].lower(), x["title"].lower()))
+        elif sm == "time_year":
+            if self.mode == "live":
+                items.sort(key=lambda x: (x.get("start_ts", 0), x["title"].lower()))
+            else:
+                items.sort(key=lambda x: (-(int(x["year"]) if str(x.get("year", "")).isdigit() else 0), -(x.get("rating") or 0.0)))
+        elif sm == "tag_az" and self._sort_tag_key:
+            tk = self._sort_tag_key
+            items.sort(key=lambda x: (0 if tk in (x.get("matched_keys") or []) else 1, x["title"].lower()))
+        else:
+            if self.mode == "live":
+                items.sort(key=lambda x: (0 if x["is_full"] else 1, -(x.get("rating") or 0.0), x.get("end_ts", 0)))
+            else:
+                items.sort(key=lambda x: (0 if x["is_full"] else 1, -(x.get("rating") or 0.0), x["title"].lower()))
+        return items
+
+    def _active_live_pool(self):
+        base_pool = self._pool_now if self._time_window == "now" else (self._pool_next if self._time_window == "next" else self._pool_week)
+        return self._sort_pool(base_pool)
+
     def renderResults(self):
         rows = []
         now = time.time()
+        sort_names = {
+            "best": "Best+Rating",
+            "rating_desc": "Rating Hi-Lo",
+            "rating_asc": "Rating Lo-Hi",
+            "title_az": "Title A-Z",
+            "channel_az": "Channel A-Z",
+            "time_year": "Time" if self.mode == "live" else "Year Newest",
+            "tag_az": "Tag:{} A-Z".format(_TAG_SHORT_MAP.get(self._sort_tag_key, "")),
+        }
+        s_lbl = sort_names.get(self._sort_mode, "Best+Rating")
 
         if self.mode == "live":
-            pool = self._pool_now if self._time_window == "now" else (self._pool_next if self._time_window == "next" else self._pool_week)
+            pool = self._active_live_pool()
             lbl_map = {"now": "NOW", "next": "NEXT", "week": "WEEK (7d)"}
             w_lbl = lbl_map.get(self._time_window, "NOW")
-            self["window_badge"].setText("VIEW: {} ({} matches)".format(w_lbl, len(pool)))
+            self["window_badge"].setText("{} ({})  |  Sort: {}".format(w_lbl, len(pool), s_lbl))
             self["key_yellow"].setText("Window: {}".format(w_lbl))
 
             for it in pool[:350]:
                 px = self._get_pixmap(it.get("picon", ""))
                 rat_s = "  ★ {:.1f}".format(it["rating"]) if it.get("rating") else ""
-                row1 = "[{}]  {}{}".format(it["ch_name"][:26], it["title"][:58], rat_s)
+                row1 = "[{}]  {}{}".format(it["ch_name"][:26], it["title"][:56], rat_s)
                 dur_m = max(1, int(round(it["dur_sec"] / 60.0)))
                 tags_txt = "{}m  |  {}  {}".format(dur_m, it["score_lbl"], _fmt_tag_list(it["matched_keys"]))
 
@@ -733,18 +1022,9 @@ class SmartFinderResultsScreen(Screen):
                 else:
                     rows.append((px, "", row1, time_live, time_future, pct, "", tags_txt, it))
         else:
-            pool = list(self._pool_vod)
-            if self._vod_sort == "rating":
-                pool.sort(key=lambda x: (-(x["rating"] or 0.0), x["title"].lower()))
-            elif self._vod_sort == "title":
-                pool.sort(key=lambda x: x["title"].lower())
-            elif self._vod_sort == "year":
-                pool.sort(key=lambda x: (-(int(x["year"]) if str(x["year"]).isdigit() else 0), -(x["rating"] or 0.0)))
-            else:
-                pool.sort(key=lambda x: (0 if x["is_full"] else 1, -(x["rating"] or 0.0), x["title"].lower()))
-
-            self["window_badge"].setText("{} MATCHES".format(len(pool)))
-            self["key_yellow"].setText("Sort: {}".format(self._vod_sort.title()))
+            pool = self._sort_pool(self._pool_vod)
+            self["window_badge"].setText("{} MATCHES  |  {}".format(len(pool), s_lbl))
+            self["key_yellow"].setText("Sort: {}".format(s_lbl))
 
             for it in pool[:400]:
                 rat_s = "  ★ {:.1f}".format(it["rating"]) if it.get("rating") else ""
@@ -774,9 +1054,30 @@ class SmartFinderResultsScreen(Screen):
             order = ["now", "next", "week"]
             self._time_window = order[(order.index(self._time_window) + 1) % len(order)]
         else:
-            order = ["best", "rating", "title", "year"]
-            self._vod_sort = order[(order.index(self._vod_sort) + 1) % len(order)]
+            order = ["best", "rating_desc", "rating_asc", "title_az", "channel_az", "time_year"]
+            cur_i = order.index(self._sort_mode) if self._sort_mode in order else 0
+            self._sort_mode = order[(cur_i + 1) % len(order)]
         self.renderResults()
+
+    def openSortMenu(self):
+        choices = [
+            ("Best Match + Rating (High -> Low)", ("best", None)),
+            ("Rating (High -> Low)", ("rating_desc", None)),
+            ("Rating (Low -> High)", ("rating_asc", None)),
+            ("Title (A -> Z)", ("title_az", None)),
+            ("Channel / Folder (A -> Z)", ("channel_az", None)),
+            ("Start Time (Soonest)" if self.mode == "live" else "Year (Newest first)", ("time_year", None)),
+        ]
+        for tk in sorted(self.criteria.keys()):
+            choices.append(("Prioritize Tag [{}] (A -> Z)".format(_TAG_SHORT_MAP.get(tk, tk)), ("tag_az", tk)))
+
+        def _on_sort(ans):
+            if not ans:
+                return
+            self._sort_mode, self._sort_tag_key = ans[1]
+            self.renderResults()
+
+        self.session.openWithCallback(_on_sort, ChoiceBox, title="Sort Results", list=choices)
 
     def _current_item(self):
         sel = self["results_list"].getCurrent()
@@ -787,23 +1088,26 @@ class SmartFinderResultsScreen(Screen):
         if not it:
             return
         if self.mode == "live":
+            is_xst_iptv = (self.origin == "xstreamity" and bool(it.get("stream_url")))
             now_ctx = {
                 "channel_name": it["ch_name"],
                 "epg_title": it["title"],
                 "epg_desc": it["desc"],
                 "start_ts": it["start_ts"],
                 "end_ts": it["end_ts"],
-                "picon_url": it.get("picon", ""),
+                "picon_url": it.get("stream_icon") or it.get("picon", ""),
                 "service_refs": [it["sref"]],
             }
+            if is_xst_iptv:
+                now_ctx["xtream_short_epg_fn"] = build_xtream_short_epg_fetcher(self.playlist, it.get("stream_id", ""))
             open_live_extra_info(
                 self.session,
                 now_ctx,
-                playlist=self.playlist if self.playlist else None,
-                stream_url="",
+                playlist=self.playlist if is_xst_iptv else None,
+                stream_url=it.get("stream_url", "") if is_xst_iptv else "",
                 category_name=it.get("bouquet", "Live TV"),
-                is_iptv=False,
-                dvb_sref=eServiceReference(it["sref"]),
+                is_iptv=is_xst_iptv,
+                dvb_sref=None if is_xst_iptv else eServiceReference(it["sref"]),
             )
         else:
             msg = (
@@ -821,7 +1125,37 @@ class SmartFinderResultsScreen(Screen):
 
     def queueCurrent(self):
         it = self._current_item()
-        if not it or self.mode != "vod" or not it.get("url"):
+        if not it:
+            return
+        if self.mode == "live" and self.origin == "xstreamity" and it.get("stream_url"):
+            if it["slot"] == "live":
+                handle_live_record_menu(
+                    self.session,
+                    self.playlist,
+                    it["stream_url"],
+                    it["ch_name"],
+                    epg_title=it["title"],
+                    epg_desc=it["desc"],
+                    category_name=it.get("bouquet", ""),
+                )
+            else:
+                from .timer_editor import TimerEditorScreen
+                self.session.open(
+                    TimerEditorScreen,
+                    {
+                        "playlist": self.playlist,
+                        "channel_name": it["ch_name"],
+                        "category_name": it.get("bouquet", ""),
+                        "stream_url": it["stream_url"],
+                        "epg_channel_id": "",
+                        "title": it["title"],
+                        "description": it["desc"],
+                        "start_ts": it["start_ts"],
+                        "end_ts": it["end_ts"],
+                    },
+                )
+            return
+        if self.mode != "vod" or not it.get("url"):
             return
         from ..core.queue_ui_helpers import process_enqueued_items
         entry = {
@@ -840,7 +1174,8 @@ class SmartFinderResultsScreen(Screen):
         it = self._current_item()
         if not it:
             return
-        if self.mode == "live":
+
+        if self.mode == "live" and self.origin == "openvix":
             sref_str = it["sref"]
             pvr_mgr = LivePVRSessionManager.get_instance()
             if pvr_mgr.is_recording():
@@ -855,21 +1190,80 @@ class SmartFinderResultsScreen(Screen):
                 self.session.nav.playService(eServiceReference(sref_str))
             except Exception as e:
                 print("[XStreamityPVR][SmartFinder] playService error:", e)
-            self.close()
-        elif self.mode == "vod":
+            # Propagate exit_all so Results -> Filters -> Scope ALL close straight onto Live TV
+            self._cleanup()
+            self.close({"exit_all": True, "zapped": True, "sref": sref_str})
+            return
+
+        if self.playlist:
+            glob.active_playlist = self.playlist
+
+        if self.mode == "live":
+            stream_url = it.get("stream_url", "")
+            if not stream_url:
+                return
+            from .. import liveplayer
+            stype = str(((self.playlist.get("player_info") or {}).get("livetype")) or "4097")
+            if stream_url.lower().endswith(".m3u8") and stype == "1":
+                stype = "4097"
+
+            # Populate full matched live pool so CH+/CH- zaps across Smart Finder results
+            pool = [r for r in self._active_live_pool()[:350] if r.get("stream_url")]
+            ch_rows = []
+            epg_rows = []
+            sel_idx = 0
+            for idx, r in enumerate(pool):
+                t1 = datetime.fromtimestamp(r["start_ts"]).strftime("%H:%M")
+                t2 = datetime.fromtimestamp(r["end_ts"]).strftime("%H:%M")
+                ch_rows.append((r["ch_name"], None, idx, r["stream_url"], r.get("stream_id", ""), r.get("stream_icon", ""), False, r["sref"]))
+                epg_rows.append((r["ch_name"], idx, t1, r["title"], r.get("desc", ""), t2, "", "", False, int(r["start_ts"]), int(r["end_ts"])))
+                if r.get("id") == it.get("id"):
+                    sel_idx = idx
+
+            if not ch_rows:
+                t1 = datetime.fromtimestamp(it["start_ts"]).strftime("%H:%M")
+                t2 = datetime.fromtimestamp(it["end_ts"]).strftime("%H:%M")
+                ch_rows = [(it["ch_name"], None, 0, stream_url, it.get("stream_id", ""), it.get("stream_icon", ""), False, it["sref"])]
+                epg_rows = [(it["ch_name"], 0, t1, it["title"], it.get("desc", ""), t2, "", "", False, int(it["start_ts"]), int(it["end_ts"]))]
+                sel_idx = 0
+
+            glob.pvr_category_name = it.get("bouquet", "")
+            glob.currentchannellist = ch_rows
+            glob.currentepglist = epg_rows
+            glob.currentchannellistindex = sel_idx
+            check_live_play_allowed(
+                self.session,
+                self.playlist,
+                lambda u=stream_url, st=stype: self.session.open(liveplayer.XStreamity_StreamPlayer, u, st),
+            )
+            return
+
+        if self.mode == "vod":
             from .. import vodplayer
             stype = str(((self.playlist.get("player_info") or {}).get("vodtype")) or "4097")
+            pool = self._sort_pool(self._pool_vod)[:400]
+            ch_rows = []
+            sel_idx = 0
+            for idx, r in enumerate(pool):
+                ch_rows.append((r["title"], None, idx, r["url"], r["id"], "", "", "", r.get("ext", "mp4"), False, "", "", ""))
+                if r.get("id") == it.get("id"):
+                    sel_idx = idx
+            if not ch_rows:
+                ch_rows = [(it["title"], None, 0, it["url"], it["id"], "", "", "", it.get("ext", "mp4"), False, "", "", "")]
+                sel_idx = 0
+
             url = it["url"]
             sid = it["id"]
-            glob.currentchannellist = [(it["title"], None, 0, url, sid, "", "", "", it.get("ext", "mp4"), False, "", "", "")]
-            glob.currentchannellistindex = 0
+            glob.currentchannellist = ch_rows
+            glob.currentchannellistindex = sel_idx
             check_live_play_allowed(
                 self.session,
                 self.playlist,
                 lambda u=url, st=stype, s=sid: self.session.open(vodplayer.XStreamity_VodPlayer, u, st, s),
             )
-        else:
-            self._openSeriesSeasonPicker(it)
+            return
+
+        self._openSeriesSeasonPicker(it)
 
     def _openSeriesSeasonPicker(self, series_item):
         pi = self.playlist.get("playlist_info") or {}
@@ -900,21 +1294,25 @@ class SmartFinderResultsScreen(Screen):
             sk = ans[1]
             eps = episodes_dict.get(sk) or []
             ep_choices = []
-            for ep in eps:
+            ep_rows = []
+            for idx, ep in enumerate(eps):
                 eid = str(ep.get("id", ""))
                 etitle = str(ep.get("title", "Episode"))
                 ext = str(ep.get("container_extension") or "mp4")
                 url = "{}/series/{}/{}/{}.{}".format(host, user, pwd, eid, ext)
-                ep_choices.append((etitle, (url, eid)))
+                ep_rows.append((etitle, None, idx, url, eid, "", "", "", ext, False, "", "", ""))
+                ep_choices.append((etitle, (url, eid, idx)))
 
             def _on_ep(eans):
                 if not eans:
                     return
-                url, eid = eans[1]
+                url, eid, ep_idx = eans[1]
                 from .. import vodplayer
                 stype = str(((self.playlist.get("player_info") or {}).get("vodtype")) or "4097")
-                glob.currentchannellist = [(eans[0], None, 0, url, eid, "", "", "", "mp4", False, "", "", "")]
-                glob.currentchannellistindex = 0
+                if self.playlist:
+                    glob.active_playlist = self.playlist
+                glob.currentchannellist = ep_rows
+                glob.currentchannellistindex = ep_idx
                 check_live_play_allowed(
                     self.session,
                     self.playlist,
@@ -927,4 +1325,4 @@ class SmartFinderResultsScreen(Screen):
 
     def closeScreen(self):
         self._cleanup()
-        self.close()
+        self.close(None)

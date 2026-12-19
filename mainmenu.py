@@ -280,11 +280,14 @@ class XStreamity_MainMenu(Screen):
             mode = ans[1]
             if mode == "live":
                 pl = glob.active_playlist if (glob.active_playlist and glob.active_playlist.get("playlist_info")) else (self.playlists_all[0] if self.playlists_all else {})
-                self.session.openWithCallback(self.start, SmartFinderScopeScreen, "live", pl)
+                self._pick_playlist_then(
+                    "Select Playlist for Smart Finder (LIVE)",
+                    lambda pl: self.session.openWithCallback(self.start, SmartFinderScopeScreen, "live", pl, origin="xstreamity", lock_mode=True),
+                )
             else:
                 self._pick_playlist_then(
                     "Select Playlist for Smart Finder ({})".format(mode.upper()),
-                    lambda pl, m=mode: self.session.openWithCallback(self.start, SmartFinderScopeScreen, m, pl),
+                    lambda pl, m=mode: self.session.openWithCallback(self.start, SmartFinderScopeScreen, m, pl, origin="xstreamity", lock_mode=True),
                 )
 
         self.session.openWithCallback(_on_mode, ChoiceBox, title="Smart Content Finder - Choose Section", list=choices)

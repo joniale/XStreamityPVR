@@ -247,18 +247,18 @@ def attach_vod_hint(screen):
     def _provider():
         lvl = getattr(screen, "level", 1)
         if lvl == 1:
-            return "VOD | [2] Ratings (Folders) | [7] Multi-Folder Genre Filter | [9/SUB] Fullscreen TV | REC/5: Queue | 6: Batch"
+            return "VOD | [7] Smart Finder (AND/OR + Rating) | [2] Ratings | [9/SUB] TV Full | REC/5: Queue"
         active_genres = getattr(screen, "_active_genre_filters", None) or []
         if getattr(screen, "_multi_folder_mode", False):
             lbl = format_genre_filter_label(active_genres, getattr(screen, "_active_genre_mode", "any"))
             pcat = getattr(screen, "_current_item_parent_cat", "")
             if pcat:
-                return "FILTER ACTIVE: {} | Folder: {} | [2] Ratings | [7] Edit | [8/RED] Exit".format(lbl, pcat[:26])
-            return "FILTER ACTIVE: {} | [2] Ratings | [7] Edit | [8/RED] Exit to Folders".format(lbl)
+                return "FILTER: {} | Folder: {} | [7] Smart Finder | [8/RED] Exit".format(lbl, pcat[:22])
+            return "FILTER: {} | [7] Smart Finder | [8/RED] Exit".format(lbl)
         if active_genres:
             lbl = format_genre_filter_label(active_genres, getattr(screen, "_active_genre_mode", "any"))
-            return "FILTER ACTIVE: {} | [2] Ratings | [7] Edit | [8] Clear | [9/SUB] TV Full".format(lbl)
-        return "VOD | [2] Ratings | [7] Genres | [9/SUB] Fullscreen TV | REC/5: Queue | 6: Batch"
+            return "FILTER: {} | [7] Smart Finder | [8] Clear | REC/5: Queue | 6: Batch".format(lbl)
+        return "VOD | [7] Smart Finder (Folder) | [2] Ratings | [9/SUB] TV Full | REC/5: Queue | 6: Batch"
     screen._pvr_hint_watcher = ScreenHintWatcher(screen, _provider)
 
 
@@ -266,19 +266,19 @@ def attach_series_hint(screen):
     def _provider():
         lvl = getattr(screen, "level", 1)
         if lvl == 1:
-            return "Series | [2] Ratings (Folders) | [7] Multi-Folder Genre Filter | [9/SUB] Fullscreen TV | REC/5: Queue"
+            return "Series | [7] Smart Finder (AND/OR + Rating) | [2] Ratings | [9/SUB] TV Full"
         if lvl == 2:
             active_genres = getattr(screen, "_active_genre_filters", None) or []
             if getattr(screen, "_multi_folder_mode", False):
                 lbl = format_genre_filter_label(active_genres, getattr(screen, "_active_genre_mode", "any"))
                 pcat = getattr(screen, "_current_item_parent_cat", "")
                 if pcat:
-                    return "FILTER ACTIVE: {} | Folder: {} | [2] Ratings | [7] Edit | [8/RED] Exit".format(lbl, pcat[:26])
-                return "FILTER ACTIVE: {} | [2] Ratings | [7] Edit | [8/RED] Exit to Folders".format(lbl)
+                    return "FILTER: {} | Folder: {} | [7] Smart Finder | [8/RED] Exit".format(lbl, pcat[:22])
+                return "FILTER: {} | [7] Smart Finder | [8/RED] Exit".format(lbl)
             if active_genres:
                 lbl = format_genre_filter_label(active_genres, getattr(screen, "_active_genre_mode", "any"))
-                return "FILTER ACTIVE: {} | [2] Ratings | [7] Edit | [8] Clear | [9/SUB] TV Full".format(lbl)
-            return "Series | [2] Ratings | [7] Genres | [9/SUB] Fullscreen TV | OK: Seasons | REC/5: Queue"
+                return "FILTER: {} | [7] Smart Finder | [8] Clear | OK: Seasons".format(lbl)
+            return "Series | [7] Smart Finder (Folder) | [2] Ratings | OK: Seasons | [9/SUB] TV Full"
         if lvl == 3:
             return "Seasons | [9/SUB] Fullscreen TV | OK: Open Season -> REC/5: Queue or 6: Batch"
         return "Episodes | [9/SUB] Fullscreen TV | REC/5: Queue | 6 / Long-Blue: Batch Select"
@@ -309,11 +309,11 @@ def attach_live_hint(screen):
             pass
         if getattr(screen, "level", 1) == 1:
             if has_preview and playing_name:
-                return "[1/SUB] Fullscreen TV ({}) | [3] EPG Search | [4] Timers | OK: Category".format(playing_name[:22])
-            return "Live | [1/SUB] Fullscreen TV | [3] EPG Search | [4] Timers | OK: Category"
+                return "[7/L-BLUE] Smart Finder | [1/SUB] Full ({}) | [3] Search | [4] Timers".format(playing_name[:18])
+            return "Live | [7/L-BLUE] Smart Finder | [3] EPG Search | [4] Timers | [1/SUB] TV Full"
         if has_preview and playing_name:
-            return "[1/SUB] Full ({}) | [3] EPG Search | [4] Timers | [6] Extra Info | REC/5: Record".format(playing_name[:18])
-        return "Live | [1/SUB] Fullscreen TV | [3] EPG Search | [4] Timers | [6] Extra Info | REC/5: Record"
+            return "[L-BLUE] Smart Finder | [6] Extra Info | [1/SUB] Full ({}) | REC/5: Rec".format(playing_name[:16])
+        return "Live | [L-BLUE] Smart Finder (Folder) | [6] Extra Info | [3] Search | [4] Timers | REC/5: Rec"
     screen._pvr_hint_watcher = ScreenHintWatcher(screen, _provider)
 
 

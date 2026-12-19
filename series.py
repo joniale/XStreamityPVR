@@ -376,7 +376,7 @@ class XStreamity_Series_Categories(Screen):
             "subtitleSelection": self.openFullscreenTV,
             "menu": menu_handler,
             "2": self.openRecursiveRatingsMenu,
-            "7": self.openMultiFolderGenreFilter,
+            "7": self.openSmartFinder,
         }, -2)
 
         self["channel_actions"] = ActionMap(["XStreamityActions", "NumberActions"], {
@@ -400,7 +400,7 @@ class XStreamity_Series_Categories(Screen):
             "menu": menu_handler,
             "1": self.clearWatched,
             "2": self.openRatingsCompare,
-            "7": self.openGenreFilter,
+            "7": self.openSmartFinder,
             "8": self.clearGenreFilter,
             "9": self.openFullscreenTV,
             "greenlong": self.openFullscreenTV,
@@ -3063,6 +3063,7 @@ class XStreamity_Series_Categories(Screen):
                 if self.list1:
                     self._pvr_category_name = str(self["main_list"].getCurrent()[0]).strip()
                     category_id = self["main_list"].getCurrent()[3]
+                    self._pvr_category_id = str(category_id)
                     self.group_title = self["main_list"].getCurrent()[0]
 
                     next_url = "{0}&action=get_series&category_id={1}".format(self.player_api, category_id)
@@ -3487,6 +3488,21 @@ class XStreamity_Series_Categories(Screen):
         )
         open_batch_select(self.session, all_entries, glob.active_playlist, header_title="Batch Select: " + (sname or "Episodes"))
 
+
+    def openSmartFinder(self):
+        if self.level == 1:
+            from .screens.smart_finder_scope import SmartFinderScopeScreen
+            cur = self["main_list"].getCurrent()
+            cur_cid = str(cur[3]) if (cur and len(cur) > 3) else ""
+            self.session.open(SmartFinderScopeScreen, "series", glob.active_playlist, origin="xstreamity", lock_mode=True, initial_category_id=cur_cid)
+        else:
+            from .screens.smart_finder_filters import SmartFinderFilterScreen
+            cid = str(getattr(self, "_pvr_category_id", "0") or "0")
+            if cid in ("-1", "-2", ""):
+                cid = "0"
+            cname = str(getattr(self, "_pvr_category_name", "TV Series") or "TV Series")
+            scopes = [{"key": cid, "name": cname if cid != "0" else "[ ALL SERIES FOLDERS ]", "data": cid}]
+            self.session.open(SmartFinderFilterScreen, "series", scopes, glob.active_playlist, origin="xstreamity", lock_mode=True, can_expand_scope=True)
 
     def openMultiFolderGenreFilter(self):
         if self.level != 1 or not self.list1:

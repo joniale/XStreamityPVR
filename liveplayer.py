@@ -510,7 +510,7 @@ class XStreamity_StreamPlayer(
         )
 
     def refreshInfobar(self):
-        if glob.currentepglist:
+        if glob.currentepglist and 0 <= glob.currentchannellistindex < len(glob.currentepglist):
 
             startnowunixtime = glob.currentepglist[glob.currentchannellistindex][9]
             startnextunixtime = glob.currentepglist[glob.currentchannellistindex][10]
@@ -607,7 +607,10 @@ class XStreamity_StreamPlayer(
             self["nexttime"].setText(glob.currentepglist[glob.currentchannellistindex][5])
         else:
             self["x_description"].setText("")
-            self["nowchannel"].setText(glob.currentchannellist[glob.currentchannellistindex][0])
+            if glob.currentchannellist and 0 <= glob.currentchannellistindex < len(glob.currentchannellist):
+                self["nowchannel"].setText(glob.currentchannellist[glob.currentchannellistindex][0])
+            else:
+                self["nowchannel"].setText("")
             self["nowtitle"].setText("")
             self["nexttitle"].setText("")
             self["nowtime"].setText("")
@@ -669,7 +672,7 @@ class XStreamity_StreamPlayer(
             name = ret[3]
             description = ""
 
-            if glob.currentepglist[glob.currentchannellistindex][4]:
+            if glob.currentepglist and 0 <= glob.currentchannellistindex < len(glob.currentepglist) and glob.currentepglist[glob.currentchannellistindex][4]:
                 description = glob.currentepglist[glob.currentchannellistindex][4]
 
             streamtype = glob.active_playlist["player_info"]["livetype"]
@@ -713,6 +716,8 @@ class XStreamity_StreamPlayer(
 
     def addRecentLiveList(self):
         if glob.adultChannel:
+            return
+        if not glob.originalChannelList2 or not (0 <= glob.currentchannellistindex < len(glob.originalChannelList2)):
             return
 
         name = glob.originalChannelList2[glob.currentchannellistindex][1]
@@ -784,7 +789,8 @@ class XStreamity_StreamPlayer(
             self.reference = eServiceReference(playing_ref)
         else:
             self.reference = eServiceReference(int(servicetype), 0, streamurl)
-        self.reference.setName(glob.currentchannellist[glob.currentchannellistindex][0])
+        if glob.currentchannellist and 0 <= glob.currentchannellistindex < len(glob.currentchannellist):
+            self.reference.setName(glob.currentchannellist[glob.currentchannellistindex][0])
 
         from .core.pvr_config import is_single_connection_enforced
         if is_single_connection_enforced(glob.active_playlist):
@@ -830,7 +836,8 @@ class XStreamity_StreamPlayer(
         self._cleanupTimer("timerImage")
         self._cleanupTimer("timerRecent")
 
-        glob.nextlist[-1]["index"] = glob.currentchannellistindex
+        if glob.nextlist:
+            glob.nextlist[-1]["index"] = glob.currentchannellistindex
         clearCaches()
         self.close()
 
