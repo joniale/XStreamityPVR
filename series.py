@@ -2250,6 +2250,79 @@ class XStreamity_Series_Categories(Screen):
             if self.chosen_category == "favourites":
                 self["key_menu"].setText("")
 
+    def _build_media_cache_meta(self, kind="poster", url=""):
+        from .core.ratings_manager import strip_rating_prefix
+        cur = self["main_list"].getCurrent()
+        if not cur:
+            return None
+        info = self.tmdbresults if isinstance(getattr(self, "tmdbresults", None), dict) else {}
+        if self.level == 3:
+            folder = str(getattr(self, "_pvr_category_name", "") or getattr(self, "group_title", "") or "").strip()
+            if kind == "poster":
+                if not url or not str(url).startswith(("http://", "https://")):
+                    return None
+                return {
+                    "kind": "poster",
+                    "media_type": "tv",
+                    "aliases": [],
+                    "tmdb_id": "",
+                    "imdb_id": "",
+                    "title": "",
+                    "year": "",
+                    "url": str(url),
+                    "section": "series",
+                    "folder": folder,
+                }
+            parent_id = str(cur[18]) if len(cur) > 18 else ""
+            raw_tid = str(cur[15] if len(cur) > 15 else getattr(self, "tmdb2", "") or "").strip()
+            tmdb_id = raw_tid if raw_tid.isdigit() and raw_tid != "0" else ""
+            imdb_id = raw_tid if raw_tid.startswith("tt") else ""
+            return {
+                "kind": kind,
+                "media_type": "tv",
+                "aliases": ["series:" + parent_id] if parent_id else [],
+                "tmdb_id": tmdb_id,
+                "imdb_id": imdb_id,
+                "title": strip_rating_prefix(str(getattr(self, "storedtitle", "") or "").strip()),
+                "year": str(getattr(self, "storedyear", "") or "")[:4],
+                "url": str(url or ""),
+                "section": "series",
+                "folder": folder,
+            }
+        if self.level != 2:
+            return None
+        sid = str(cur[4]) if len(cur) > 4 else ""
+        alias_uid = ("series:" + sid) if sid else ""
+        raw_title = str(info.get("name") or info.get("o_name") or (cur[0] if len(cur) > 0 else "")).strip()
+        title = strip_rating_prefix(raw_title)
+        year = str(cur[13] if len(cur) > 13 else "").strip()[:4]
+        if not year:
+            for yk in ("releaseDate", "release_date", "releasedate", "year"):
+                yv = str(info.get(yk) or "").strip()
+                if len(yv) >= 4 and yv[:4].isdigit():
+                    year = yv[:4]
+                    break
+        raw_tid = str(info.get("tmdb_id") or (cur[14] if len(cur) > 14 else "") or "").strip()
+        tmdb_id = raw_tid if raw_tid.isdigit() and raw_tid != "0" else ""
+        imdb_id = raw_tid if raw_tid.startswith("tt") else str(info.get("imdb_id") or "").strip()
+        folder = ""
+        if getattr(self, "_multi_folder_mode", False) and sid:
+            folder = getattr(self, "_item_category_map", {}).get(sid, "")
+        if not folder:
+            folder = str(getattr(self, "_pvr_category_name", "") or getattr(self, "group_title", "") or "").strip()
+        return {
+            "kind": kind,
+            "media_type": "tv",
+            "aliases": [alias_uid] if alias_uid else [],
+            "tmdb_id": tmdb_id,
+            "imdb_id": imdb_id,
+            "title": title,
+            "year": year,
+            "url": str(url or ""),
+            "section": "series",
+            "folder": folder,
+        }
+
     def downloadCover(self):
         if debugs:
             print("*** downloadCover ***")
@@ -2278,6 +2351,32 @@ class XStreamity_Series_Categories(Screen):
 
             if not desc_image:
                 desc_image = self.storedcover or ""
+
+        _meta = self._build_media_cache_meta("poster", desc_image)
+        self._cover_cache_meta = _meta
+        if _meta:
+            try:
+                from .core.media_cache import MediaCacheManager
+                _cached = MediaCacheManager.get_instance().get_asset(
+                    kind="poster",
+                    media_type=_meta["media_type"],
+                    aliases=_meta["aliases"],
+                    tmdb_id=_meta["tmdb_id"],
+                    imdb_id=_meta["imdb_id"],
+                    title=_meta["title"],
+                    year=_meta["year"],
+                    url=_meta["url"],
+                    section=_meta["section"],
+                    folder=_meta["folder"],
+                )
+                if _cached:
+                    if self.cover_download_deferred and not self.cover_download_deferred.called:
+                        self.cover_download_deferred.cancel()
+                    self._tmp_cover = None
+                    self.resizeCover(_cached, is_temp=False)
+                    return
+            except Exception as e:
+                print("[XStreamityPVR] Series cover cache read error:", e)
 
         if not desc_image or str(desc_image).lower() == "n/a":
             self.loadDefaultCover()
@@ -2390,6 +2489,18 @@ class XStreamity_Series_Categories(Screen):
         if req_id != self._vod_req_id:
             return
 
+        _meta = getattr(self, "_cover_cache_meta", None)
+        if _meta and body:
+            try:
+                from .core.media_cache import MediaCacheManager
+                _mp, _tp = MediaCacheManager.get_instance().store_bytes(body, **_meta)
+                if _mp:
+                    self._tmp_cover = None
+                    self.resizeCover(_mp, is_temp=False)
+                    return
+            except Exception as e:
+                print("[XStreamityPVR] Series cover cache save error:", e)
+
         temp = self._new_tmp_file("xst_vod_cover_", ".jpg")
         self._tmp_cover = temp
 
@@ -2418,12 +2529,13 @@ class XStreamity_Series_Categories(Screen):
         if self["vod_cover"].instance:
             self["vod_cover"].instance.setPixmapFromFile(os.path.join(common_path, "blank.png"))
 
-    def resizeCover(self, preview):
+    def resizeCover(self, preview, is_temp=True):
         if debugs:
             print("*** resizeCover ***", preview)
 
         if not (self["main_list"].getCurrent() and self["vod_cover"].instance):
-            self._safe_unlink(preview)
+            if is_temp:
+                self._safe_unlink(preview)
             return
 
         if not os.path.isfile(preview):
@@ -2439,7 +2551,8 @@ class XStreamity_Series_Categories(Screen):
             self.coverLoad.setPara([width, height, 1, 1, 0, 1, "FF000000"])
             self.coverLoad.startDecode(preview)
         except:
-            self._safe_unlink(preview)
+            if is_temp:
+                self._safe_unlink(preview)
 
     def DecodeCover(self, PicInfo=None):
         if debugs:
@@ -2474,6 +2587,32 @@ class XStreamity_Series_Categories(Screen):
             tmdb_logo = str(self.tmdbresults.get("logo") or "").strip()
             if tmdb_logo:
                 logo_image = tmdb_logo
+
+        _lmeta = self._build_media_cache_meta("logo", logo_image)
+        self._logo_cache_meta = _lmeta
+        if _lmeta:
+            try:
+                from .core.media_cache import MediaCacheManager
+                _lcached = MediaCacheManager.get_instance().get_asset(
+                    kind="logo",
+                    media_type=_lmeta["media_type"],
+                    aliases=_lmeta["aliases"],
+                    tmdb_id=_lmeta["tmdb_id"],
+                    imdb_id=_lmeta["imdb_id"],
+                    title=_lmeta["title"],
+                    year=_lmeta["year"],
+                    url=_lmeta["url"],
+                    section=_lmeta["section"],
+                    folder=_lmeta["folder"],
+                )
+                if _lcached:
+                    if self.logo_download_deferred and not self.logo_download_deferred.called:
+                        self.logo_download_deferred.cancel()
+                    self._tmp_logo = None
+                    self.resizeLogo(_lcached, is_temp=False)
+                    return
+            except Exception as e:
+                print("[XStreamityPVR] Series logo cache read error:", e)
 
         if not logo_image or logo_image.lower() == "n/a":
             self.loadDefaultLogo()
@@ -2535,6 +2674,18 @@ class XStreamity_Series_Categories(Screen):
         if req_id != self._vod_req_id:
             return
 
+        _lmeta = getattr(self, "_logo_cache_meta", None)
+        if _lmeta and body:
+            try:
+                from .core.media_cache import MediaCacheManager
+                _mp, _tp = MediaCacheManager.get_instance().store_bytes(body, **_lmeta)
+                if _mp:
+                    self._tmp_logo = None
+                    self.resizeLogo(_mp, is_temp=False)
+                    return
+            except Exception as e:
+                print("[XStreamityPVR] Series logo cache save error:", e)
+
         temp = self._new_tmp_file("xst_vod_logo_", ".png")
         self._tmp_logo = temp
 
@@ -2563,12 +2714,13 @@ class XStreamity_Series_Categories(Screen):
         if self["vod_logo"].instance:
             self["vod_logo"].instance.setPixmapFromFile(os.path.join(common_path, "blank.png"))
 
-    def resizeLogo(self, preview):
+    def resizeLogo(self, preview, is_temp=True):
         if debugs:
             print("*** resizeLogo ***")
 
         if not (self["main_list"].getCurrent() and self["vod_logo"].instance):
-            self._safe_unlink(preview)
+            if is_temp:
+                self._safe_unlink(preview)
             return
 
         if self._logo_target_size:
@@ -2600,17 +2752,26 @@ class XStreamity_Series_Categories(Screen):
 
             bg.paste(im, (left, top), mask=im)
 
-            bg.save(preview, "PNG", compress_level=0)
+            out_path = preview if is_temp else self._new_tmp_file("xst_vod_logo_out_", ".png")
+            bg.save(out_path, "PNG", compress_level=0)
 
-            self["vod_logo"].instance.setPixmapFromFile(preview)
+            self["vod_logo"].instance.setPixmapFromFile(out_path)
             self["vod_logo"].show()
+            try:
+                im.close()
+                bg.close()
+            except Exception:
+                pass
+            if not is_temp:
+                self._safe_unlink(out_path)
 
         except Exception as e:
             print("Error resizing logo:", e)
             self["vod_logo"].hide()
 
         # cleanup tempfile
-        self._safe_unlink(preview)
+        if is_temp:
+            self._safe_unlink(preview)
         self._tmp_logo = None
 
     def downloadBackdrop(self):
@@ -2658,6 +2819,32 @@ class XStreamity_Series_Categories(Screen):
 
             if not backdrop_image:
                 backdrop_image = self.storedbackdrop or ""
+
+        _bmeta = self._build_media_cache_meta("backdrop", backdrop_image)
+        self._backdrop_cache_meta = _bmeta
+        if _bmeta:
+            try:
+                from .core.media_cache import MediaCacheManager
+                _bcached = MediaCacheManager.get_instance().get_asset(
+                    kind="backdrop",
+                    media_type=_bmeta["media_type"],
+                    aliases=_bmeta["aliases"],
+                    tmdb_id=_bmeta["tmdb_id"],
+                    imdb_id=_bmeta["imdb_id"],
+                    title=_bmeta["title"],
+                    year=_bmeta["year"],
+                    url=_bmeta["url"],
+                    section=_bmeta["section"],
+                    folder=_bmeta["folder"],
+                )
+                if _bcached:
+                    if self.backdrop_download_deferred and not self.backdrop_download_deferred.called:
+                        self.backdrop_download_deferred.cancel()
+                    self._tmp_backdrop_src = None
+                    self.resizeBackdrop(_bcached, is_temp=False)
+                    return
+            except Exception as e:
+                print("[XStreamityPVR] Series backdrop cache read error:", e)
 
         if not backdrop_image or backdrop_image.lower() == "n/a":
             self.loadDefaultBackdrop()
@@ -2719,6 +2906,18 @@ class XStreamity_Series_Categories(Screen):
         if req_id != self._vod_req_id:
             return
 
+        _bmeta = getattr(self, "_backdrop_cache_meta", None)
+        if _bmeta and body:
+            try:
+                from .core.media_cache import MediaCacheManager
+                _mp, _tp = MediaCacheManager.get_instance().store_bytes(body, blur_backdrop=False, **_bmeta)
+                if _mp:
+                    self._tmp_backdrop_src = None
+                    self.resizeBackdrop(_mp, is_temp=False)
+                    return
+            except Exception as e:
+                print("[XStreamityPVR] Series backdrop cache save error:", e)
+
         temp = self._new_tmp_file("xst_vod_backdrop_", ".jpg")
         self._tmp_backdrop_src = temp
 
@@ -2747,18 +2946,20 @@ class XStreamity_Series_Categories(Screen):
         if self["vod_backdrop"].instance:
             self["vod_backdrop"].instance.setPixmapFromFile(os.path.join(common_path, "blank.png"))
 
-    def resizeBackdrop(self, preview):
+    def resizeBackdrop(self, preview, is_temp=True):
         if debugs:
             print("*** resizeBackdrop ***")
 
         if not (self["main_list"].getCurrent() and self["vod_backdrop"].instance):
-            self._safe_unlink(preview)
+            if is_temp:
+                self._safe_unlink(preview)
             return
 
         try:
             if not self._mask2_alpha or not self._mask2_size:
                 self.loadDefaultBackdrop()
-                self._safe_unlink(preview)
+                if is_temp:
+                    self._safe_unlink(preview)
                 return
 
             bd_size = self._mask2_size
@@ -2812,7 +3013,8 @@ class XStreamity_Series_Categories(Screen):
             print("Error resizing backdrop:", e)
             self["vod_backdrop"].hide()
 
-        self._safe_unlink(preview)
+        if is_temp:
+            self._safe_unlink(preview)
         self._safe_unlink(self._tmp_backdrop_out)
         self._tmp_backdrop_src = None
         self._tmp_backdrop_out = None
@@ -3219,6 +3421,11 @@ class XStreamity_Series_Categories(Screen):
             self.series_group_title = ""
 
         if not glob.nextlist:
+            try:
+                from .core.media_cache import MediaCacheManager
+                MediaCacheManager.get_instance().flush(force=True)
+            except Exception:
+                pass
             self.close()
         else:
             self["x_title"].setText("")

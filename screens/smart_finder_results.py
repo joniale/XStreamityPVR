@@ -8,6 +8,7 @@ import socket
 import threading
 import time
 from datetime import datetime
+from urllib.parse import quote
 
 import requests
 from Components.ActionMap import ActionMap
@@ -55,12 +56,13 @@ from ..core.ratings_manager import (
     RATING_SOURCE_TMDB,
     RatingsManager,
     STANDARD_GENRES,
+    _decode_tmdb_key,
     clean_iptv_title,
     normalize_compare,
     strip_rating_prefix,
 )
 from ..core.smart_finder_engine import SmartFinderEngine
-from ..core.tv_guide_providers import TVGuideRepository
+from ..core.tv_guide_providers import GLOBAL_HOST_BREAKER, TVGuideRepository
 from ..plugin import cfg, common_path, hdr
 
 _GENRE_LABEL_MAP = {g["key"]: g["label"].split(" / ")[0].split(" & ")[0] for g in STANDARD_GENRES}
@@ -81,6 +83,80 @@ _TAG_SHORT_MAP = {
 _TAG_SHORT_MAP.update(_GENRE_LABEL_MAP)
 
 _POSTER_WORKERS = 6
+
+_SKIN_LIVE = """
+    <screen name="XStreamityPVR_SmartFinderResults" position="0,0" size="1920,1080" backgroundColor="#000d1117" flags="wfNoBorder">
+        <eLabel position="60,40" size="1800,1000" backgroundColor="#00161b22" zPosition="0" />
+        <eLabel position="60,40" size="1800,6" backgroundColor="#2ea043" zPosition="1" />
+
+        <widget name="title" position="96,60" size="1120,48" font="Regular;34" foregroundColor="#f0f6fc" backgroundColor="#00161b22" transparent="1" zPosition="2" />
+        <widget name="window_badge" position="1230,60" size="594,48" font="Regular;25" foregroundColor="#3fb950" backgroundColor="#00161b22" halign="right" valign="center" transparent="1" zPosition="2" />
+
+        <widget name="status_bar" position="96,112" size="1728,36" font="Regular;22" foregroundColor="#8b949e" backgroundColor="#00161b22" transparent="1" zPosition="2" />
+        <eLabel position="96,154" size="1728,2" backgroundColor="#0030363d" zPosition="2" />
+
+        <widget source="results_list" render="Listbox" position="96,166" size="1728,688" foregroundColor="#00e6edf3" backgroundColor="#00161b22" foregroundColorSelected="#00ffffff" backgroundColorSelected="#001f4d7a" scrollbarMode="showOnDemand" enableWrapAround="1" transparent="0" zPosition="2">
+            <convert type="TemplatedMultiContent">{"template": [
+                MultiContentEntryPixmapAlphaBlend(pos=(14, 4), size=(66, 92), png=0, flags=BT_SCALE|BT_KEEP_ASPECT_RATIO),
+                MultiContentEntryText(pos=(96, 6), size=(1156, 36), font=0, color=0x00f0f6fc, color_sel=0x00ffffff, flags=RT_HALIGN_LEFT|RT_VALIGN_CENTER, text=1),
+                MultiContentEntryText(pos=(96, 6), size=(1156, 36), font=0, color=0x009fb3c8, color_sel=0x00e6edf3, flags=RT_HALIGN_LEFT|RT_VALIGN_CENTER, text=2),
+                MultiContentEntryText(pos=(1260, 6), size=(448, 36), font=1, color=0x003fb950, color_sel=0x007ee787, flags=RT_HALIGN_RIGHT|RT_VALIGN_CENTER, text=3),
+                MultiContentEntryText(pos=(1260, 6), size=(448, 36), font=1, color=0x0058a6ff, color_sel=0x00a5d6ff, flags=RT_HALIGN_RIGHT|RT_VALIGN_CENTER, text=4),
+                MultiContentEntryProgress(pos=(96, 52), size=(130, 14), percent=-5, borderWidth=1, foreColor=0x002ea043, foreColorSelected=0x003fb950, backColor=0x0021262d, backColorSelected=0x00161b22),
+                MultiContentEntryText(pos=(240, 44), size=(1468, 34), font=1, color=0x0079c0ff, color_sel=0x00ffffff, flags=RT_HALIGN_LEFT|RT_VALIGN_CENTER, text=6),
+                MultiContentEntryText(pos=(240, 44), size=(1468, 34), font=1, color=0x00d29922, color_sel=0x00ffd33d, flags=RT_HALIGN_LEFT|RT_VALIGN_CENTER, text=7),
+                ],
+                "fonts": [gFont("Regular", 23), gFont("Regular", 19)],
+                "itemHeight": 100,
+                "scrollbarMode": "showOnDemand"
+                }</convert>
+        </widget>
+
+        <eLabel position="96,866" size="1728,2" backgroundColor="#0030363d" zPosition="2" />
+        <widget name="hint_line" position="96,878" size="1728,32" font="Regular;20" foregroundColor="#8b949e" backgroundColor="#00161b22" transparent="1" zPosition="2" />
+
+        <widget name="key_red" position="96,928" size="280,52" font="Regular;26" foregroundColor="#ff7b72" backgroundColor="#00161b22" valign="center" transparent="1" zPosition="2" />
+        <widget name="key_green" position="396,928" size="460,52" font="Regular;26" foregroundColor="#3fb950" backgroundColor="#00161b22" valign="center" transparent="1" zPosition="2" />
+        <widget name="key_yellow" position="876,928" size="470,52" font="Regular;26" foregroundColor="#d29922" backgroundColor="#00161b22" valign="center" transparent="1" zPosition="2" />
+        <widget name="key_blue" position="1366,928" size="458,52" font="Regular;28" foregroundColor="#58a6ff" backgroundColor="#00161b22" halign="right" valign="center" transparent="1" zPosition="2" />
+    </screen>
+"""
+
+_SKIN_VOD_SERIES = """
+    <screen name="XStreamityPVR_SmartFinderResults" position="0,0" size="1920,1080" backgroundColor="#000d1117" flags="wfNoBorder">
+        <eLabel position="60,40" size="1800,1000" backgroundColor="#00161b22" zPosition="0" />
+        <eLabel position="60,40" size="1800,6" backgroundColor="#2ea043" zPosition="1" />
+
+        <widget name="title" position="96,60" size="1120,48" font="Regular;34" foregroundColor="#f0f6fc" backgroundColor="#00161b22" transparent="1" zPosition="2" />
+        <widget name="window_badge" position="1230,60" size="594,48" font="Regular;25" foregroundColor="#3fb950" backgroundColor="#00161b22" halign="right" valign="center" transparent="1" zPosition="2" />
+
+        <widget name="status_bar" position="96,112" size="1728,36" font="Regular;22" foregroundColor="#8b949e" backgroundColor="#00161b22" transparent="1" zPosition="2" />
+        <eLabel position="96,154" size="1728,2" backgroundColor="#0030363d" zPosition="2" />
+
+        <widget source="results_list" render="Listbox" position="96,166" size="1728,688" foregroundColor="#00e6edf3" backgroundColor="#00161b22" foregroundColorSelected="#00ffffff" backgroundColorSelected="#001f4d7a" scrollbarMode="showOnDemand" enableWrapAround="1" transparent="0" zPosition="2">
+            <convert type="TemplatedMultiContent">{"template": [
+                MultiContentEntryPixmapAlphaBlend(pos=(14, 4), size=(66, 92), png=0, flags=BT_SCALE|BT_KEEP_ASPECT_RATIO),
+                MultiContentEntryText(pos=(96, 10), size=(1430, 38), font=0, color=0x00f0f6fc, color_sel=0x00ffffff, flags=RT_HALIGN_LEFT|RT_VALIGN_CENTER, text=1),
+                MultiContentEntryText(pos=(96, 10), size=(1430, 38), font=0, color=0x009fb3c8, color_sel=0x00e6edf3, flags=RT_HALIGN_LEFT|RT_VALIGN_CENTER, text=2),
+                MultiContentEntryText(pos=(1540, 10), size=(168, 38), font=1, color=0x0058a6ff, color_sel=0x00a5d6ff, flags=RT_HALIGN_RIGHT|RT_VALIGN_CENTER, text=4),
+                MultiContentEntryText(pos=(96, 52), size=(1612, 34), font=1, color=0x0079c0ff, color_sel=0x00ffffff, flags=RT_HALIGN_LEFT|RT_VALIGN_CENTER, text=6),
+                MultiContentEntryText(pos=(96, 52), size=(1612, 34), font=1, color=0x00d29922, color_sel=0x00ffd33d, flags=RT_HALIGN_LEFT|RT_VALIGN_CENTER, text=7),
+                ],
+                "fonts": [gFont("Regular", 24), gFont("Regular", 19)],
+                "itemHeight": 100,
+                "scrollbarMode": "showOnDemand"
+                }</convert>
+        </widget>
+
+        <eLabel position="96,866" size="1728,2" backgroundColor="#0030363d" zPosition="2" />
+        <widget name="hint_line" position="96,878" size="1728,32" font="Regular;20" foregroundColor="#8b949e" backgroundColor="#00161b22" transparent="1" zPosition="2" />
+
+        <widget name="key_red" position="96,928" size="280,52" font="Regular;26" foregroundColor="#ff7b72" backgroundColor="#00161b22" valign="center" transparent="1" zPosition="2" />
+        <widget name="key_green" position="396,928" size="460,52" font="Regular;26" foregroundColor="#3fb950" backgroundColor="#00161b22" valign="center" transparent="1" zPosition="2" />
+        <widget name="key_yellow" position="876,928" size="470,52" font="Regular;26" foregroundColor="#d29922" backgroundColor="#00161b22" valign="center" transparent="1" zPosition="2" />
+        <widget name="key_blue" position="1366,928" size="458,52" font="Regular;28" foregroundColor="#58a6ff" backgroundColor="#00161b22" halign="right" valign="center" transparent="1" zPosition="2" />
+    </screen>
+"""
 
 
 def _fmt_tag_list(keys):
@@ -154,48 +230,9 @@ def _find_epg_json_path(pl_name):
 class SmartFinderResultsScreen(Screen):
     """
     Step 3: Compact 2-Row Results List with unified USB MediaCache posters & picons,
-    6-worker parallel thumbnail downloader (visible-first + HostBreaker),
-    cursor-preserving refresh, short-TTL search cache, [0] Force Refresh,
-    [4]/[MENU] Sort menu, strict OpenViX vs XStreamityPVR playback, and
-    series season/episode batch queueing.
-    """
-
-    skin = """
-    <screen name="XStreamityPVR_SmartFinderResults" position="0,0" size="1920,1080" backgroundColor="#000d1117" flags="wfNoBorder">
-        <eLabel position="60,40" size="1800,1000" backgroundColor="#00161b22" zPosition="0" />
-        <eLabel position="60,40" size="1800,6" backgroundColor="#2ea043" zPosition="1" />
-
-        <widget name="title" position="96,60" size="1120,48" font="Regular;34" foregroundColor="#f0f6fc" backgroundColor="#00161b22" transparent="1" zPosition="2" />
-        <widget name="window_badge" position="1230,60" size="594,48" font="Regular;25" foregroundColor="#3fb950" backgroundColor="#00161b22" halign="right" valign="center" transparent="1" zPosition="2" />
-
-        <widget name="status_bar" position="96,112" size="1728,36" font="Regular;22" foregroundColor="#8b949e" backgroundColor="#00161b22" transparent="1" zPosition="2" />
-        <eLabel position="96,154" size="1728,2" backgroundColor="#0030363d" zPosition="2" />
-
-        <widget source="results_list" render="Listbox" position="96,166" size="1728,688" foregroundColor="#00e6edf3" backgroundColor="#00161b22" foregroundColorSelected="#00ffffff" backgroundColorSelected="#001f4d7a" scrollbarMode="showOnDemand" enableWrapAround="1" transparent="0" zPosition="2">
-            <convert type="TemplatedMultiContent">{"template": [
-                MultiContentEntryPixmapAlphaBlend(pos=(14, 4), size=(66, 92), png=0, flags=BT_SCALE|BT_KEEP_ASPECT_RATIO),
-                MultiContentEntryText(pos=(96, 6), size=(1156, 36), font=0, color=0x00f0f6fc, color_sel=0x00ffffff, flags=RT_HALIGN_LEFT|RT_VALIGN_CENTER, text=1),
-                MultiContentEntryText(pos=(96, 6), size=(1156, 36), font=0, color=0x009fb3c8, color_sel=0x00e6edf3, flags=RT_HALIGN_LEFT|RT_VALIGN_CENTER, text=2),
-                MultiContentEntryText(pos=(1260, 6), size=(448, 36), font=1, color=0x003fb950, color_sel=0x007ee787, flags=RT_HALIGN_RIGHT|RT_VALIGN_CENTER, text=3),
-                MultiContentEntryText(pos=(1260, 6), size=(448, 36), font=1, color=0x0058a6ff, color_sel=0x00a5d6ff, flags=RT_HALIGN_RIGHT|RT_VALIGN_CENTER, text=4),
-                MultiContentEntryProgress(pos=(96, 52), size=(130, 14), percent=-5, borderWidth=1, foreColor=0x002ea043, foreColorSelected=0x003fb950, backColor=0x0021262d, backColorSelected=0x00161b22),
-                MultiContentEntryText(pos=(240, 44), size=(1468, 34), font=1, color=0x0079c0ff, color_sel=0x00ffffff, flags=RT_HALIGN_LEFT|RT_VALIGN_CENTER, text=6),
-                MultiContentEntryText(pos=(240, 44), size=(1468, 34), font=1, color=0x00d29922, color_sel=0x00ffd33d, flags=RT_HALIGN_LEFT|RT_VALIGN_CENTER, text=7),
-                ],
-                "fonts": [gFont("Regular", 23), gFont("Regular", 19)],
-                "itemHeight": 100,
-                "scrollbarMode": "showOnDemand"
-                }</convert>
-        </widget>
-
-        <eLabel position="96,866" size="1728,2" backgroundColor="#0030363d" zPosition="2" />
-        <widget name="hint_line" position="96,878" size="1728,32" font="Regular;20" foregroundColor="#8b949e" backgroundColor="#00161b22" transparent="1" zPosition="2" />
-
-        <widget name="key_red" position="96,928" size="280,52" font="Regular;26" foregroundColor="#ff7b72" backgroundColor="#00161b22" valign="center" transparent="1" zPosition="2" />
-        <widget name="key_green" position="396,928" size="460,52" font="Regular;26" foregroundColor="#3fb950" backgroundColor="#00161b22" valign="center" transparent="1" zPosition="2" />
-        <widget name="key_yellow" position="876,928" size="470,52" font="Regular;26" foregroundColor="#d29922" backgroundColor="#00161b22" valign="center" transparent="1" zPosition="2" />
-        <widget name="key_blue" position="1366,928" size="458,52" font="Regular;28" foregroundColor="#58a6ff" backgroundColor="#00161b22" halign="right" valign="center" transparent="1" zPosition="2" />
-    </screen>
+    6-worker parallel thumbnail downloader (visible-first + HostBreaker + TMDB fallback),
+    dedicated clean skin without progress bar for VOD/Series, hierarchical scope support
+    (category / series / season), cursor-preserving refresh, and short-TTL search cache.
     """
 
     def __init__(self, session, mode, scopes, criteria_states, playlist=None, use_ai=True, origin="xstreamity"):
@@ -203,6 +240,8 @@ class SmartFinderResultsScreen(Screen):
         self.session = session
         self.mode = mode      # "live" | "vod" | "series"
         self.origin = origin  # "openvix" | "xstreamity"
+        self.skin = _SKIN_LIVE if self.mode == "live" else _SKIN_VOD_SERIES
+
         self.scopes = list(scopes or [])
         self.criteria = dict(criteria_states or {})
         self.playlist = playlist or {}
@@ -210,6 +249,7 @@ class SmartFinderResultsScreen(Screen):
 
         self.engine = SmartFinderEngine.get_instance()
         self.mc = MediaCacheManager.get_instance()
+        self._tmdb_key = _decode_tmdb_key()
         self._cancel_event = threading.Event()
         self._lock = threading.Lock()
         self._state = {"done": False, "status": "Initializing smart scan...", "error": None}
@@ -225,6 +265,8 @@ class SmartFinderResultsScreen(Screen):
 
         self._cover_worker_running = False
         self._covers_pending_count = 0
+        self._covers_fetched_ok = 0
+        self._covers_failed = 0
         self._covers_need_render = False
         self._base_status_text = ""
 
@@ -336,13 +378,18 @@ class SmartFinderResultsScreen(Screen):
                 self._pool_vod = list(cached.get("pool_vod", []))
                 if self.mode == "live":
                     self._time_window = "now" if self._pool_now else ("next" if self._pool_next else "week")
-                self._base_status_text = "{}  [Cached {}s ago - press 0 to refresh]".format(cached.get("status", ""), age_s)
-                self["status_bar"].setText(self._base_status_text)
                 if self.mode in ("vod", "series"):
                     self._hydrate_local_thumbs(self._pool_vod)
+                    usb_hits = sum(1 for x in self._pool_vod if x.get("picon") and os.path.isfile(x["picon"]))
+                    self._base_status_text = "Found {} matching {} ({} posters from USB) [Cached {}s ago]".format(
+                        len(self._pool_vod), "movies" if self.mode == "vod" else "series", usb_hits, age_s
+                    )
+                    self["status_bar"].setText(self._base_status_text)
                     self.renderResults(preserve_index=False)
-                    self._queue_cover_downloads(self._pool_vod)
+                    self._queue_cover_downloads(self._sort_pool(self._pool_vod))
                 else:
+                    self._base_status_text = "{}  [Cached {}s ago - press 0 to refresh]".format(cached.get("status", ""), age_s)
+                    self["status_bar"].setText(self._base_status_text)
                     self.renderResults(preserve_index=False)
                 return
 
@@ -446,7 +493,7 @@ class SmartFinderResultsScreen(Screen):
 
     def _collect_openvix_epg_main_thread(self):
         self._set_status("Reading OpenViX bouquets & eEPGCache...")
-        all_mode = any(sc["data"] == "__all__" for sc in self.scopes)
+        all_mode = any(sc.get("data") == "__all__" or sc.get("type") == "all" for sc in self.scopes)
         skip_adult = bool(get_setting("gapfill_skip_adult", True))
         if all_mode:
             from ..core.epg_gap_filler import EPGGapFiller
@@ -587,8 +634,8 @@ class SmartFinderResultsScreen(Screen):
             hidden_cats = set(str(x) for x in (pl_info.get("livehidden") or []))
             hidden_chs = set(str(x) for x in (pl_info.get("channelshidden") or []))
             skip_adult = bool(get_setting("gapfill_skip_adult", True))
-            all_mode = any(sc["data"] == "0" for sc in self.scopes)
-            target_cids = {str(sc["data"]) for sc in self.scopes}
+            all_mode = any(sc.get("data") == "0" or sc.get("type") == "all" for sc in self.scopes)
+            target_cids = {str(sc["data"]) for sc in self.scopes if sc.get("data")}
 
             self._set_status("Loading XStreamityPVR live channels...")
             raw_streams = []
@@ -845,19 +892,54 @@ class SmartFinderResultsScreen(Screen):
             for c in ((self.playlist.get("data") or {}).get("vod_categories" if is_vod else "series_categories") or []):
                 cat_names[str(c.get("category_id", ""))] = str(c.get("category_name", "")).strip()
 
-            all_mode = any(sc["data"] == "0" for sc in self.scopes)
-            target_cids = {str(sc["data"]) for sc in self.scopes}
+            # Parse hierarchical scopes: all / full category / specific series / specific seasons
+            all_mode = False
+            full_cids = set()
+            fetch_cids = set()
+            allowed_series_ids = set()
+            series_seasons_map = {}  # series_id -> set(season_str)
+
+            for sc in self.scopes:
+                stype = sc.get("type", "category")
+                cid = str(sc.get("data", ""))
+                if stype == "all" or cid == "0":
+                    all_mode = True
+                elif stype == "series":
+                    sid = str(sc.get("series_id", ""))
+                    if sid:
+                        allowed_series_ids.add(sid)
+                    if cid:
+                        fetch_cids.add(cid)
+                elif stype == "season":
+                    sid = str(sc.get("series_id", ""))
+                    sn = str(sc.get("season", ""))
+                    if sid:
+                        allowed_series_ids.add(sid)
+                        if sn:
+                            series_seasons_map.setdefault(sid, set()).add(sn)
+                    if cid:
+                        fetch_cids.add(cid)
+                else:
+                    if cid:
+                        full_cids.add(cid)
+                        fetch_cids.add(cid)
 
             self._set_status("Loading {} catalog from server...".format("VOD" if is_vod else "Series"))
             raw_rows = []
-            if all_mode or len(target_cids) > 4:
+            if all_mode or len(fetch_cids) > 4:
                 r = requests.get("{}&action={}".format(player_api, action), headers=hdr, timeout=(10, 40), verify=False)
                 r.raise_for_status()
                 data = r.json() or []
                 r.close()
-                raw_rows = [x for x in data if isinstance(x, dict) and (all_mode or str(x.get("category_id", "")) in target_cids)]
+                for x in data:
+                    if not isinstance(x, dict):
+                        continue
+                    xcid = str(x.get("category_id", ""))
+                    xsid = str(x.get(id_field, ""))
+                    if all_mode or xcid in full_cids or xsid in allowed_series_ids:
+                        raw_rows.append(x)
             else:
-                for cid in target_cids:
+                for cid in fetch_cids:
                     if self._cancel_event.is_set():
                         return
                     r = requests.get("{}&action={}&category_id={}".format(player_api, action, cid), headers=hdr, timeout=(10, 25), verify=False)
@@ -865,7 +947,14 @@ class SmartFinderResultsScreen(Screen):
                     part = r.json() or []
                     r.close()
                     if isinstance(part, list):
-                        raw_rows.extend(part)
+                        for x in part:
+                            if not isinstance(x, dict):
+                                continue
+                            if not x.get("category_id"):
+                                x["category_id"] = cid
+                            xsid = str(x.get(id_field, ""))
+                            if cid in full_cids or xsid in allowed_series_ids:
+                                raw_rows.append(x)
 
             self._set_status("Checking {} items against Ratings & USB Poster DB...".format(len(raw_rows)))
             rm = RatingsManager.get_instance()
@@ -874,11 +963,13 @@ class SmartFinderResultsScreen(Screen):
             rec_map = rm.get_records_for_uids(uids)
 
             matched_pool = []
+            seen_ids = set()
             for ch in raw_rows:
                 sid = str(ch.get(id_field, "")).strip()
                 title = strip_rating_prefix(str(ch.get("name", "")).strip())
-                if not sid or not title:
+                if not sid or not title or sid in seen_ids:
                     continue
+                seen_ids.add(sid)
                 uid = uid_prefix + sid
                 rec = rec_map.get(uid)
                 gkeys = set()
@@ -935,7 +1026,6 @@ class SmartFinderResultsScreen(Screen):
                 imdb_id = str((rec.get("imdb_id") if rec else "") or "").strip()
                 folder_name = cat_names.get(str(ch.get("category_id", "")), "VOD" if is_vod else "Series")
 
-                # Build ordered URL candidates: Xtream icon + TMDB cached poster_url
                 cover_urls = []
                 xt_cover = str(ch.get("stream_icon") if is_vod else (ch.get("cover") or ch.get("cover_big")) or "").strip()
                 rec_poster = str((rec.get("poster_url") or rec.get("poster") or rec.get("cover") or "") if rec else "").strip()
@@ -943,7 +1033,6 @@ class SmartFinderResultsScreen(Screen):
                     if u and u.startswith(("http://", "https://")) and u not in cover_urls:
                         cover_urls.append(u)
 
-                # Instant USB MediaCache lookup (0 ms, 0 network!)
                 local_thumb = self.mc.get_thumb_path(
                     media_type=mtype,
                     aliases=[uid],
@@ -955,6 +1044,7 @@ class SmartFinderResultsScreen(Screen):
                     folder=folder_name,
                 )
 
+                sel_seasons = sorted(series_seasons_map[sid], key=lambda x: int(x) if x.isdigit() else 999) if sid in series_seasons_map else []
                 matched_pool.append({
                     "id": sid,
                     "uid": uid,
@@ -974,6 +1064,7 @@ class SmartFinderResultsScreen(Screen):
                     "matched_keys": matched_keys,
                     "score_lbl": score_lbl,
                     "picon": local_thumb,
+                    "selected_seasons": sel_seasons,
                     "slot": "vod" if is_vod else "series",
                     "props": props,
                 })
@@ -1002,7 +1093,7 @@ class SmartFinderResultsScreen(Screen):
     def _hydrate_local_thumbs(self, items):
         mtype = "movie" if self.mode == "vod" else "tv"
         for it in items:
-            if it.get("picon") and os.path.isfile(it["picon"]):
+            if it.get("picon") and it["picon"].lower().endswith(".png") and os.path.isfile(it["picon"]):
                 continue
             local = self.mc.get_thumb_path(
                 media_type=mtype,
@@ -1016,6 +1107,59 @@ class SmartFinderResultsScreen(Screen):
             )
             if local:
                 it["picon"] = local
+
+    def _resolve_tmdb_poster_fallback(self, item, mtype):
+        """Fetch TMDB poster_path directly if IPTV cover and cached poster_url are empty/dead."""
+        if GLOBAL_HOST_BREAKER.is_blocked("api.themoviedb.org"):
+            return ""
+        ep = "tv" if mtype == "tv" else "movie"
+        tid = str(item.get("tmdb_id") or "").strip()
+        iid = str(item.get("imdb_id") or "").strip()
+        title = clean_iptv_title(item.get("title", ""))
+        yr = str(item.get("year") or "").strip()[:4]
+        try:
+            if tid and tid.isdigit() and tid != "0":
+                r = requests.get(
+                    "https://api.themoviedb.org/3/{}/{}?api_key={}".format(ep, tid, self._tmdb_key),
+                    timeout=(2.5, 4.5), verify=False,
+                )
+                if r.status_code == 200:
+                    pp = (r.json() or {}).get("poster_path") or ""
+                    r.close()
+                    if pp:
+                        return "https://image.tmdb.org/t/p/w400{}".format(pp)
+                else:
+                    r.close()
+            if iid and iid.startswith("tt"):
+                r = requests.get(
+                    "https://api.themoviedb.org/3/find/{}?api_key={}&external_source=imdb_id".format(quote(iid), self._tmdb_key),
+                    timeout=(2.5, 4.5), verify=False,
+                )
+                if r.status_code == 200:
+                    rows = (r.json() or {}).get("tv_results" if ep == "tv" else "movie_results") or []
+                    r.close()
+                    if rows and rows[0].get("poster_path"):
+                        return "https://image.tmdb.org/t/p/w400{}".format(rows[0]["poster_path"])
+                else:
+                    r.close()
+            if title:
+                yr_q = ("&{}={}".format("first_air_date_year" if ep == "tv" else "primary_release_year", quote(yr))) if yr.isdigit() else ""
+                r = requests.get(
+                    "https://api.themoviedb.org/3/search/{}?api_key={}&query={}{}".format(ep, self._tmdb_key, quote(title), yr_q),
+                    timeout=(2.5, 4.5), verify=False,
+                )
+                if r.status_code == 200:
+                    rows = (r.json() or {}).get("results") or []
+                    r.close()
+                    if rows and rows[0].get("poster_path"):
+                        return "https://image.tmdb.org/t/p/w400{}".format(rows[0]["poster_path"])
+                else:
+                    r.close()
+        except (requests.exceptions.ConnectTimeout, requests.exceptions.ConnectionError):
+            GLOBAL_HOST_BREAKER.mark_failed("api.themoviedb.org", immediate=True)
+        except Exception:
+            pass
+        return ""
 
     def _poll(self):
         with self._lock:
@@ -1043,11 +1187,9 @@ class SmartFinderResultsScreen(Screen):
             self._queue_cover_downloads(self._sort_pool(self._pool_vod))
 
     def _queue_cover_downloads(self, ordered_items):
-        # Prioritize visible/top sorted items first so posters pop in immediately
         missing = [
             it for it in ordered_items
-            if not (it.get("picon") and os.path.isfile(it["picon"]))
-            and (it.get("cover_urls") or it.get("cover_url"))
+            if not (it.get("picon") and it["picon"].lower().endswith(".png") and os.path.isfile(it["picon"]))
         ]
         if not missing:
             return
@@ -1056,6 +1198,8 @@ class SmartFinderResultsScreen(Screen):
                 return
             self._cover_worker_running = True
             self._covers_pending_count = len(missing)
+            self._covers_fetched_ok = 0
+            self._covers_failed = 0
 
         if not self._ui_update_timer.isActive():
             self._ui_update_timer.start(700, False)
@@ -1066,30 +1210,56 @@ class SmartFinderResultsScreen(Screen):
             if self._cancel_event.is_set():
                 return
             urls = list(item.get("cover_urls") or ([item["cover_url"]] if item.get("cover_url") else []))
-            mp, tp, _src = self.mc.download_and_store(
-                urls,
-                kind="poster",
-                media_type=mtype,
-                aliases=[item.get("uid", "")],
-                tmdb_id=item.get("tmdb_id", ""),
-                imdb_id=item.get("imdb_id", ""),
-                title=item.get("title", ""),
-                year=item.get("year", ""),
-                section="smart_finder",
-                folder=item.get("ch_name", ""),
-                cancel_event=self._cancel_event,
-                use_proxy=True,
-            )
-            chosen = tp or mp
+            mp, tp, _src = "", "", ""
+            if urls:
+                mp, tp, _src = self.mc.download_and_store(
+                    urls,
+                    kind="poster",
+                    media_type=mtype,
+                    aliases=[item.get("uid", "")],
+                    tmdb_id=item.get("tmdb_id", ""),
+                    imdb_id=item.get("imdb_id", ""),
+                    title=item.get("title", ""),
+                    year=item.get("year", ""),
+                    section="smart_finder",
+                    folder=item.get("ch_name", ""),
+                    cancel_event=self._cancel_event,
+                    use_proxy=True,
+                )
+            # If Xtream URL was missing or dead, resolve real poster directly from TMDB
+            if not (tp or mp) and not self._cancel_event.is_set():
+                tmdb_p = self._resolve_tmdb_poster_fallback(item, mtype)
+                if tmdb_p:
+                    item["cover_url"] = tmdb_p
+                    item.setdefault("cover_urls", []).append(tmdb_p)
+                    mp, tp, _src = self.mc.download_and_store(
+                        [tmdb_p],
+                        kind="poster",
+                        media_type=mtype,
+                        aliases=[item.get("uid", "")],
+                        tmdb_id=item.get("tmdb_id", ""),
+                        imdb_id=item.get("imdb_id", ""),
+                        title=item.get("title", ""),
+                        year=item.get("year", ""),
+                        section="smart_finder",
+                        folder=item.get("ch_name", ""),
+                        cancel_event=self._cancel_event,
+                        use_proxy=True,
+                    )
+            chosen = tp if (tp and tp.lower().endswith(".png")) else ""
             if chosen and os.path.isfile(chosen):
                 item["picon"] = chosen
                 self._covers_need_render = True
+                with self._lock:
+                    self._covers_fetched_ok += 1
+            else:
+                with self._lock:
+                    self._covers_failed += 1
             with self._lock:
                 self._covers_pending_count = max(0, self._covers_pending_count - 1)
 
         def _supervisor():
             try:
-                # Download first 14 visible items immediately, then the rest in parallel batches
                 with ThreadPoolExecutor(max_workers=_POSTER_WORKERS) as pool:
                     futures = [pool.submit(_fetch_one, it) for it in missing[:400]]
                     for fut in futures:
@@ -1125,16 +1295,28 @@ class SmartFinderResultsScreen(Screen):
         with self._lock:
             busy = self._cover_worker_running
             rem = self._covers_pending_count
+            ok_cnt = self._covers_fetched_ok
+            fail_cnt = self._covers_failed
 
+        low_note = "  [USB LOW SPACE < {} MB: paused]".format(int(self.mc.get_min_free_mb())) if self.mc.is_low_space() else ""
         if busy and rem > 0:
-            low_note = "  [USB LOW SPACE < {} MB: caching paused]".format(int(self.mc.get_min_free_mb())) if self.mc.is_low_space() else ""
-            self["status_bar"].setText("{}  |  Fetching {} missing poster(s) ({}x parallel)...{}".format(
-                self._base_status_text, rem, _POSTER_WORKERS, low_note
-            ))
+            self["status_bar"].setText(
+                "{}  |  Posters: +{} saved, {} miss, {} left ({}x){}".format(
+                    self._base_status_text, ok_cnt, fail_cnt, rem, _POSTER_WORKERS, low_note
+                )
+            )
         elif not busy and not self._covers_need_render:
-            if self._base_status_text:
-                low_note = "  [USB LOW SPACE < {} MB]".format(int(self.mc.get_min_free_mb())) if self.mc.is_low_space() else ""
-                self["status_bar"].setText(self._base_status_text + low_note)
+            usb_now = sum(1 for x in self._pool_vod if x.get("picon") and os.path.isfile(x["picon"]))
+            self["status_bar"].setText(
+                "Found {} matching {} ({} posters ready | +{} new | {} miss){}".format(
+                    len(self._pool_vod),
+                    "movies" if self.mode == "vod" else "series",
+                    usb_now,
+                    ok_cnt,
+                    fail_cnt,
+                    low_note,
+                )
+            )
             try:
                 self._ui_update_timer.stop()
             except Exception:
@@ -1236,9 +1418,11 @@ class SmartFinderResultsScreen(Screen):
             for it in pool[:400]:
                 px = self._get_pixmap(it.get("picon", ""))
                 rat_s = "  ★ {:.1f}".format(it["rating"]) if it.get("rating") else ""
-                yr_s = " ({})".format(it["year"]) if it.get("year") else ""
-                row1 = "[{}]  {}{}{}".format(it["ch_name"][:24], it["title"][:56], yr_s, rat_s)
-                time_future = it["year"] or ""
+                yr_val = str(it.get("year") or "").strip()
+                yr_s = " ({})".format(yr_val) if (yr_val and "({})".format(yr_val) not in it["title"]) else ""
+                ss_tag = " [S{}]".format(",".join(it["selected_seasons"])) if it.get("selected_seasons") else ""
+                row1 = "[{}]  {}{}{}{}".format(it["ch_name"][:24], it["title"][:56], yr_s, ss_tag, rat_s)
+                time_future = yr_val
                 tags_txt = "{}  {}".format(it["score_lbl"], _fmt_tag_list(it["matched_keys"]))
                 if it.get("summary"):
                     tags_txt = "{}  |  {}".format(tags_txt, it["summary"])
@@ -1496,14 +1680,14 @@ class SmartFinderResultsScreen(Screen):
             return
 
         season_keys = sorted(episodes_dict.keys(), key=lambda x: int(x) if str(x).isdigit() else 999)
-        choices = [("Season {} ({} eps)".format(sk, len(episodes_dict[sk])), sk) for sk in season_keys]
+        restrict_seasons = series_item.get("selected_seasons") or []
+        if restrict_seasons:
+            filtered = [sk for sk in season_keys if str(sk) in restrict_seasons]
+            if filtered:
+                season_keys = filtered
 
-        def _on_season(ans):
-            if not ans:
-                return
-            sk = ans[1]
+        def _handle_season_key(sk):
             eps = episodes_dict.get(sk) or []
-
             if queue_mode:
                 from ..core.queue_ui_helpers import (
                     extract_resolution_and_estimate,
@@ -1577,8 +1761,18 @@ class SmartFinderResultsScreen(Screen):
 
             self.session.openWithCallback(_on_ep, ChoiceBox, title="{} - Season {}".format(series_item["title"], sk), list=ep_choices)
 
+        if len(season_keys) == 1:
+            _handle_season_key(season_keys[0])
+            return
+
+        choices = [("Season {} ({} eps)".format(sk, len(episodes_dict[sk])), sk) for sk in season_keys]
         title_prefix = "Queue Season: {}" if queue_mode else "Select Season: {}"
-        self.session.openWithCallback(_on_season, ChoiceBox, title=title_prefix.format(series_item["title"]), list=choices)
+        self.session.openWithCallback(
+            lambda ans: _handle_season_key(ans[1]) if ans else None,
+            ChoiceBox,
+            title=title_prefix.format(series_item["title"]),
+            list=choices,
+        )
 
     def closeScreen(self):
         self._cleanup()

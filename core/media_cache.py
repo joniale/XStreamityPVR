@@ -35,15 +35,15 @@ from .tv_guide_providers import GLOBAL_HOST_BREAKER
 _UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
 _WIKI_UA = "XStreamityPVR/1.0 (https://github.com/joniale/XStreamityPVR; Enigma2 OpenViX)"
 
-INDEX_VERSION = 1
+INDEX_VERSION = 2
 FLUSH_DIRTY_THRESHOLD = 15
 
 # Target dimensions & compression profiles
 POSTER_MAX_SIZE = (340, 510)
 POSTER_JPEG_QUALITY = 78
 
+# Thumbs are saved as PNG so Enigma2 LoadPixmap / MultiContentEntryPixmapAlphaBlend always renders them natively
 THUMB_SIZE = (66, 92)
-THUMB_JPEG_QUALITY = 76
 
 # Backdrops heavily compressed to save USB space while keeping smooth blurred aesthetics
 BACKDROP_MAX_SIZE = (640, 360)
@@ -103,7 +103,8 @@ class MediaCacheManager:
     - Zero automatic deletion while auto-purge is disabled (default OFF).
     - Enforces configurable minimum free space guard (default 800 MB).
     - Deduplicates assets across modules via canonical keys (tmdb/imdb/title+year) + aliases.
-    - Stores heavily compressed JPEG backdrops (~15-35 KB) and compact w340 JPEG posters (~25-45 KB).
+    - Stores heavily compressed JPEG backdrops (~15-35 KB), compact w340 JPEG posters (~25-45 KB),
+      and Enigma2-native 66x92 PNG thumbnails for instant Listbox rendering.
     - Supports manual granular purging by item, section, playlist folder/category, age, or full reset.
     """
 
@@ -319,7 +320,6 @@ class MediaCacheManager:
             if yr and yr.isdigit():
                 _add("{}{}:norm:{}:{}".format(k_prefix, mt, nt, yr))
             _add("{}{}:norm:{}".format(k_prefix, mt, nt))
-            # Cross-type fallback when live broadcast matches a cached movie/series poster
             if mt == "live":
                 if yr and yr.isdigit():
                     _add("{}movie:norm:{}:{}".format(k_prefix, nt, yr))
@@ -347,39 +347,45 @@ class MediaCacheManager:
     def get_asset(self, kind="poster", media_type="movie", key="", aliases=None, tmdb_id="", imdb_id="", title="", year="", url="", section="", folder=""):
         """
         Look up a cached local artwork file (0 network).
+        For kind="thumb", always guarantees a PNG file compatible with Enigma2 LoadPixmap.
         Returns absolute local file path or "".
         """
         self._ensure_synced()
         cands = self._build_lookup_candidates(
-            kind=kind, media_type=media_type, key=key, aliases=aliases,
+            kind="poster" if kind == "thumb" else kind,
+            media_type=media_type, key=key, aliases=aliases,
             tmdb_id=tmdb_id, imdb_id=imdb_id, title=title, year=year, url=url,
         )
         matched_id = None
         rel_path = ""
-        thumb_rel = ""
+        poster_rel = ""
         with self._lock:
             for c in cands:
                 aid = c if c in self._assets else self._aliases.get(c)
                 if aid and aid in self._assets:
                     rec = self._assets[aid]
-                    fp_rel = rec.get("thumb_file") if kind == "thumb" else rec.get("file")
-                    if fp_rel and os.path.isfile(self._full_path(fp_rel)):
-                        matched_id = aid
-                        rel_path = fp_rel
+                    if kind == "thumb":
+                        t_rel = rec.get("thumb_file") or ""
+                        if t_rel and t_rel.lower().endswith(".png") and os.path.isfile(self._full_path(t_rel)):
+                            matched_id = aid
+                            rel_path = t_rel
+                        elif rec.get("file") and os.path.isfile(self._full_path(rec["file"])):
+                            matched_id = aid
+                            poster_rel = rec["file"]
+                    else:
+                        fp_rel = rec.get("file") or ""
+                        if fp_rel and os.path.isfile(self._full_path(fp_rel)):
+                            matched_id = aid
+                            rel_path = fp_rel
+                    if matched_id:
                         rec["last_accessed"] = time.time()
                         if section and section not in rec.setdefault("sections", []):
                             rec["sections"].append(section)
                         if folder and folder not in rec.setdefault("folders", []):
                             rec["folders"].append(folder)
                         break
-                    elif kind == "thumb" and rec.get("file") and os.path.isfile(self._full_path(rec["file"])):
-                        matched_id = aid
-                        thumb_rel = rec.get("file")
-                        rec["last_accessed"] = time.time()
-                        break
 
         if matched_id and rel_path:
-            # Link any newly discovered alias for O(1) future lookup
             with self._lock:
                 for al in (aliases or []):
                     if al and al not in self._aliases:
@@ -387,9 +393,9 @@ class MediaCacheManager:
             self._mark_dirty(immediate=False)
             return self._full_path(rel_path)
 
-        # Lazily create compact 66x92 thumb from canonical poster on disk (no internet!)
-        if kind == "thumb" and matched_id and thumb_rel:
-            t_path = self._ensure_thumb_from_poster(matched_id, self._full_path(thumb_rel))
+        # Lazily create (or convert old .jpg -> .png) compact 66x92 PNG thumb from canonical poster on disk (0 network!)
+        if kind == "thumb" and matched_id and poster_rel:
+            t_path = self._ensure_thumb_from_poster(matched_id, self._full_path(poster_rel))
             if t_path:
                 return t_path
 
@@ -418,32 +424,42 @@ class MediaCacheManager:
         if not poster_path or not os.path.isfile(poster_path):
             return ""
         if not self.can_write_cache():
-            return poster_path
+            return ""
         stem = _safe_file_stem(asset_id)
-        t_rel = os.path.join("thumbs", stem + ".jpg")
+        t_rel = os.path.join("thumbs", stem + ".png")
         t_abs = self._full_path(t_rel)
         try:
             os.makedirs(os.path.dirname(t_abs), exist_ok=True)
             im = Image.open(poster_path)
             im.load()
-            im = _to_rgb_on_bg(im, (16, 22, 34))
+            if im.mode != "RGBA":
+                im = im.convert("RGBA")
             im.thumbnail(THUMB_SIZE, _RESAMP_LANCZOS)
-            canvas = Image.new("RGB", THUMB_SIZE, (16, 22, 34))
-            canvas.paste(im, ((THUMB_SIZE[0] - im.size[0]) // 2, (THUMB_SIZE[1] - im.size[1]) // 2))
+            canvas = Image.new("RGBA", THUMB_SIZE, (16, 22, 34, 0))
+            canvas.paste(im, ((THUMB_SIZE[0] - im.size[0]) // 2, (THUMB_SIZE[1] - im.size[1]) // 2), mask=im)
             im.close()
             tmp = t_abs + ".tmp"
-            canvas.save(tmp, "JPEG", quality=THUMB_JPEG_QUALITY, optimize=True)
+            canvas.save(tmp, "PNG", compress_level=1)
             canvas.close()
             os.replace(tmp, t_abs)
             with self._lock:
                 rec = self._assets.get(asset_id)
                 if rec:
+                    old_rel = rec.get("thumb_file") or ""
+                    if old_rel and old_rel != t_rel:
+                        old_abs = self._full_path(old_rel)
+                        if os.path.isfile(old_abs):
+                            try:
+                                os.remove(old_abs)
+                            except Exception:
+                                pass
                     rec["thumb_file"] = t_rel
                     rec["thumb_bytes"] = os.path.getsize(t_abs)
             self._mark_dirty(immediate=False)
             return t_abs
-        except Exception:
-            return poster_path
+        except Exception as e:
+            print("[XStreamityPVR][MediaCache] Thumb PNG error:", e)
+            return ""
 
     def register_alias(self, alias, target_key, section="", folder=""):
         if not alias or not target_key:
@@ -466,7 +482,6 @@ class MediaCacheManager:
             im.close()
             return None, None, ""
 
-        thumb_bytes = None
         if kind == "backdrop":
             im = _to_rgb_on_bg(im, (13, 17, 23))
             bw, bh = BACKDROP_MAX_SIZE
@@ -494,21 +509,24 @@ class MediaCacheManager:
             im.close()
             return buf.getvalue(), None, ".png"
 
-        # Poster (default): compact JPEG w340x510 + tiny 66x92 thumb JPEG
+        # Poster: compact JPEG w340x510 + Enigma2-native 66x92 PNG thumb
         im_rgb = _to_rgb_on_bg(im, (16, 22, 34))
-        im.close()
-        im_rgb.thumbnail(POSTER_MAX_SIZE, _RESAMP_LANCZOS)
         p_buf = io.BytesIO()
-        im_rgb.save(p_buf, "JPEG", quality=POSTER_JPEG_QUALITY, optimize=True)
-
-        t_im = im_rgb.copy()
+        p_im = im_rgb.copy()
+        p_im.thumbnail(POSTER_MAX_SIZE, _RESAMP_LANCZOS)
+        p_im.save(p_buf, "JPEG", quality=POSTER_JPEG_QUALITY, optimize=True)
+        p_im.close()
         im_rgb.close()
+
+        t_im = im.convert("RGBA") if im.mode != "RGBA" else im
         t_im.thumbnail(THUMB_SIZE, _RESAMP_LANCZOS)
-        canvas = Image.new("RGB", THUMB_SIZE, (16, 22, 34))
-        canvas.paste(t_im, ((THUMB_SIZE[0] - t_im.size[0]) // 2, (THUMB_SIZE[1] - t_im.size[1]) // 2))
+        canvas = Image.new("RGBA", THUMB_SIZE, (16, 22, 34, 0))
+        canvas.paste(t_im, ((THUMB_SIZE[0] - t_im.size[0]) // 2, (THUMB_SIZE[1] - t_im.size[1]) // 2), mask=t_im)
         t_im.close()
+        if t_im is not im:
+            im.close()
         t_buf = io.BytesIO()
-        canvas.save(t_buf, "JPEG", quality=THUMB_JPEG_QUALITY, optimize=True)
+        canvas.save(t_buf, "PNG", compress_level=1)
         canvas.close()
         return p_buf.getvalue(), t_buf.getvalue(), ".jpg"
 
@@ -570,7 +588,7 @@ class MediaCacheManager:
 
             thumb_sz = 0
             if thumb_bytes:
-                rel_thumb = os.path.join("thumbs", stem + ".jpg")
+                rel_thumb = os.path.join("thumbs", stem + ".png")
                 abs_thumb = self._full_path(rel_thumb)
                 os.makedirs(os.path.dirname(abs_thumb), exist_ok=True)
                 tmp_t = abs_thumb + ".tmp"
@@ -672,17 +690,26 @@ class MediaCacheManager:
         (skipping HostBreaker-blocked hosts and dead URLs in RAM), compress, save to USB,
         and return (main_path, thumb_path, source_used).
         """
-        local = self.get_asset(
-            kind=kind, media_type=media_type, key=key, aliases=aliases,
-            tmdb_id=tmdb_id, imdb_id=imdb_id, title=title, year=year,
-            section=section, folder=folder,
-        )
-        if local:
-            thumb = self.get_thumb_path(
-                media_type=media_type, key=key, aliases=aliases,
+        if kind == "poster":
+            local_poster = self.get_asset(
+                kind="poster", media_type=media_type, key=key, aliases=aliases,
                 tmdb_id=tmdb_id, imdb_id=imdb_id, title=title, year=year,
-            ) if kind == "poster" else ""
-            return local, thumb, "usb_cache"
+                section=section, folder=folder,
+            )
+            if local_poster:
+                thumb = self.get_thumb_path(
+                    media_type=media_type, key=key, aliases=aliases,
+                    tmdb_id=tmdb_id, imdb_id=imdb_id, title=title, year=year,
+                )
+                return local_poster, thumb, "usb_cache"
+        else:
+            local = self.get_asset(
+                kind=kind, media_type=media_type, key=key, aliases=aliases,
+                tmdb_id=tmdb_id, imdb_id=imdb_id, title=title, year=year,
+                section=section, folder=folder,
+            )
+            if local:
+                return local, "", "usb_cache"
 
         if not urls:
             return "", "", ""
@@ -700,7 +727,6 @@ class MediaCacheManager:
                 continue
             seen.add(u)
 
-            # Local file source (e.g. OpenViX picon path)
             if os.path.isfile(u):
                 try:
                     with open(u, "rb") as f:
