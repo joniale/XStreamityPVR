@@ -23,6 +23,7 @@ try:
 except Exception:
     pass
 
+from .media_cache import MediaCacheManager
 from .pvr_config import (
     AI_PROVIDER_DISABLED,
     AI_PROVIDER_GEMINI,
@@ -69,6 +70,7 @@ MAX_SHOWS_CAP = 500
 MAX_EPISODES_CAP = 1500
 MAX_ALIASES_CAP = 1500
 LIVE_INFO_TTL_PARTIAL = 900
+ACCESS_FLUSH_THRESHOLD = 10
 
 _LANG_FULL_NAMES = {
     "es": "Spanish (Español)",
@@ -440,6 +442,7 @@ class LiveEPGEnricher:
         self._shows = OrderedDict()
         self._episodes = OrderedDict()
         self._epg_aliases = OrderedDict()
+        self._dirty_access_count = 0
         self._bg_lock = threading.Lock()
         self._bg_queue = []
         self._bg_worker_running = False
@@ -456,16 +459,22 @@ class LiveEPGEnricher:
                 self._cache_path = cur
                 self._load_cache()
 
+    def _auto_purge_enabled(self):
+        return bool(get_setting("cache_auto_purge_enabled", False))
+
     def _retention_seconds(self):
-        days = int(get_setting("epg_cache_retention_days", 21) or 0)
+        if not self._auto_purge_enabled():
+            return 0.0
+        days = int(get_setting("epg_cache_retention_days", 0) or 0)
         return (days * 86400.0) if days > 0 else 0.0
 
     def _prune_locked(self, now=None):
         now = float(now or time.time())
+        auto_purge = self._auto_purge_enabled()
         ret_sec = self._retention_seconds()
         changed = False
 
-        if ret_sec > 0:
+        if auto_purge and ret_sec > 0:
             exp_eps = [
                 k for k, v in self._episodes.items()
                 if (now - float(v.get("last_accessed", v.get("created_at", 0)) or 0)) >= ret_sec
@@ -482,6 +491,7 @@ class LiveEPGEnricher:
                 self._shows.pop(k, None)
                 changed = True
 
+        # Always remove dangling orphan pointers (only occurs after manual deletion)
         orphans = [k for k, v in self._episodes.items() if v.get("show_key") not in self._shows]
         for k in orphans:
             self._episodes.pop(k, None)
@@ -496,17 +506,19 @@ class LiveEPGEnricher:
             self._epg_aliases.pop(ak, None)
             changed = True
 
-        while len(self._episodes) > MAX_EPISODES_CAP:
-            oldest_k = min(self._episodes.keys(), key=lambda k: float(self._episodes[k].get("last_accessed", 0)))
-            self._episodes.pop(oldest_k, None)
-            changed = True
-        while len(self._shows) > MAX_SHOWS_CAP:
-            oldest_k = min(self._shows.keys(), key=lambda k: float(self._shows[k].get("last_accessed", 0)))
-            self._shows.pop(oldest_k, None)
-            changed = True
-        while len(self._epg_aliases) > MAX_ALIASES_CAP:
-            self._epg_aliases.popitem(last=False)
-            changed = True
+        # Only enforce hard entry caps when automatic purge is explicitly enabled
+        if auto_purge:
+            while len(self._episodes) > MAX_EPISODES_CAP:
+                oldest_k = min(self._episodes.keys(), key=lambda k: float(self._episodes[k].get("last_accessed", 0)))
+                self._episodes.pop(oldest_k, None)
+                changed = True
+            while len(self._shows) > MAX_SHOWS_CAP:
+                oldest_k = min(self._shows.keys(), key=lambda k: float(self._shows[k].get("last_accessed", 0)))
+                self._shows.pop(oldest_k, None)
+                changed = True
+            while len(self._epg_aliases) > MAX_ALIASES_CAP:
+                self._epg_aliases.popitem(last=False)
+                changed = True
 
         return changed
 
@@ -515,6 +527,7 @@ class LiveEPGEnricher:
             self._shows = OrderedDict()
             self._episodes = OrderedDict()
             self._epg_aliases = OrderedDict()
+            self._dirty_access_count = 0
             if not os.path.isfile(self._cache_path):
                 return
             try:
@@ -551,6 +564,7 @@ class LiveEPGEnricher:
                 with open(tmp, "w", encoding="utf-8") as f:
                     json.dump(payload, f, ensure_ascii=False)
                 os.replace(tmp, self._cache_path)
+                self._dirty_access_count = 0
             except Exception as e:
                 print("[XStreamityPVR][LiveEnricher] Cache save error:", e)
 
@@ -577,6 +591,7 @@ class LiveEPGEnricher:
             self._shows.clear()
             self._episodes.clear()
             self._epg_aliases.clear()
+            self._dirty_access_count = 0
             for root in (USB_DIR, HDD_CACHE_DIR, ETC_DIR):
                 for fn in ("live_info_cache.json", "live_info_cache.json.tmp"):
                     p = os.path.join(root, fn)
@@ -588,14 +603,15 @@ class LiveEPGEnricher:
 
     def purge_entry(self, context, current_info=None):
         """
-        Purge cached Show & Episode records matching the currently displayed channel/EPG entry
-        so the next lookup rebuilds the database entry from scratch.
+        Purge cached Show, Episode, and USB artwork records matching the currently
+        displayed channel/EPG entry so the next lookup rebuilds cleanly from scratch.
         """
         self._sync_cache_path()
         lang_code = get_effective_epg_language_code()
         candidate_show_keys = set()
         candidate_ep_keys = set()
         candidate_aliases = set()
+        titles_to_purge = set()
 
         if isinstance(current_info, dict):
             if current_info.get("_show_key"):
@@ -604,6 +620,7 @@ class LiveEPGEnricher:
                 candidate_ep_keys.add(current_info["_ep_key"])
             for t in (current_info.get("display_title"), current_info.get("original_title"), current_info.get("epg_title")):
                 if t:
+                    titles_to_purge.add((str(t), str(current_info.get("year", "") or "")))
                     norm = normalize_compare(clean_iptv_title(t))
                     if norm:
                         for bk in ("tv", "movie", "show"):
@@ -613,11 +630,13 @@ class LiveEPGEnricher:
             ch_n = normalize_compare(context.get("channel_name", ""))
             epg_t = str(context.get("epg_title", "") or "").strip()
             if epg_t:
+                titles_to_purge.add((epg_t, ""))
                 if ch_n:
                     candidate_aliases.add("{}|{}|{}".format(lang_code, ch_n, normalize_compare(epg_t)))
                 parsed = parse_live_epg_context(epg_t, epg_desc=context.get("epg_desc", ""))
                 norm = normalize_compare(parsed["clean_title"])
                 if norm:
+                    titles_to_purge.add((parsed["clean_title"], parsed.get("year", "")))
                     for bk in ("tv", "movie", "show"):
                         candidate_show_keys.add("{}|{}|{}".format(lang_code, bk, norm))
 
@@ -642,6 +661,10 @@ class LiveEPGEnricher:
                 for ek in [k for k, v in self._episodes.items() if v.get("show_key") == sk]:
                     self._episodes.pop(ek, None)
                     removed_eps += 1
+
+        mc = MediaCacheManager.get_instance()
+        for t_str, yr_str in titles_to_purge:
+            mc.purge_by_title(t_str, year=yr_str)
 
         self._save_cache()
         GLOBAL_HOST_BREAKER.clear_all()
@@ -1132,7 +1155,7 @@ class LiveEPGEnricher:
         lang_param = {"es": "es-ES", "de": "de-DE", "en": "en-US", "fr": "fr-FR", "it": "it-IT", "pt": "pt-PT"}.get(
             str(lang_code or "").lower(), get_current_xstreamity_language_param()
         )
-        
+
         # 1. Search with localized title first (ground truth)
         results = []
         for q_try in ([title, orig_title] if orig_title and orig_title != title else [title]):
@@ -1200,7 +1223,7 @@ class LiveEPGEnricher:
         logos = ((d.get("images") or {}).get("logos") or [])
         logo_url = "https://image.tmdb.org/t/p/w300{}".format(logos[0]["file_path"]) if logos and logos[0].get("file_path") else ""
         poster_url = "https://image.tmdb.org/t/p/w400{}".format(d["poster_path"]) if d.get("poster_path") else ""
-        backdrop_url = "https://image.tmdb.org/t/p/w1280{}".format(d["backdrop_path"]) if d.get("backdrop_path") else ""
+        backdrop_url = "https://image.tmdb.org/t/p/w780{}".format(d["backdrop_path"]) if d.get("backdrop_path") else ""
         rel = str(d.get("release_date") or "")
         imdb_id = str((d.get("external_ids") or {}).get("imdb_id") or d.get("imdb_id") or "")
         vote = d.get("vote_average")
@@ -1342,7 +1365,7 @@ class LiveEPGEnricher:
         logos = ((d.get("images") or {}).get("logos") or [])
         logo_url = "https://image.tmdb.org/t/p/w300{}".format(logos[0]["file_path"]) if logos and logos[0].get("file_path") else ""
         poster_url = "https://image.tmdb.org/t/p/w400{}".format(d["poster_path"]) if d.get("poster_path") else ""
-        backdrop_url = "https://image.tmdb.org/t/p/w1280{}".format(d["backdrop_path"]) if d.get("backdrop_path") else ""
+        backdrop_url = "https://image.tmdb.org/t/p/w780{}".format(d["backdrop_path"]) if d.get("backdrop_path") else ""
         rel = str(d.get("first_air_date") or "")
         imdb_id = str((d.get("external_ids") or {}).get("imdb_id") or "")
         vote = d.get("vote_average")
@@ -1811,6 +1834,8 @@ class LiveEPGEnricher:
             "ai_text_used": False,
             "_default_overview": "",
             "_prefix_title": prefix_title,
+            "tmdb_id": "",
+            "imdb_id": "",
             "channel_name": live_ctx["channel_name"],
             "picon_url": picon_url,
             "orig_epg_title": live_ctx["orig_epg_title"],
@@ -1859,8 +1884,9 @@ class LiveEPGEnricher:
             src = tmdb_movie or {}
             cm = cm_movie or {}
             imdb_id = str(src.get("imdb_id") or cm.get("id") or ai_imdb_hint or "").strip()
-            
-            # Ground-truth: keep the broadcast title if it matches TMDB
+            result["tmdb_id"] = str(src.get("tmdb_id") or "")
+            result["imdb_id"] = imdb_id
+
             result["display_title"] = src.get("title") or search_title or cm.get("name")
             result["original_title"] = src.get("original_title") or result["original_title"]
             result["year"] = src.get("year") or str(cm.get("releaseInfo") or "")[:4] or result["year"]
@@ -1910,6 +1936,8 @@ class LiveEPGEnricher:
             cm = cm_tv or {}
             tvm = tvmaze or {}
             imdb_id = str(src.get("imdb_id") or cm.get("id") or ai_imdb_hint or "").strip()
+            result["tmdb_id"] = str(src.get("tmdb_id") or "")
+            result["imdb_id"] = imdb_id
             result["kind"] = "series"
             result["display_title"] = src.get("title") or search_title or cm.get("name") or tvm.get("show_title")
             result["original_title"] = src.get("original_title") or result["original_title"]
@@ -2014,12 +2042,13 @@ class LiveEPGEnricher:
                     result["enriched_desc"] = ai_syn
                     result["ai_text_used"] = True
                 if ai_imdb_hint.startswith("tt"):
+                    result["imdb_id"] = ai_imdb_hint
                     result["rpdb_poster"] = "https://api.ratingposterdb.com/t0-free-rpdb/imdb/poster-default/{}.jpg".format(ai_imdb_hint)
                     result["cover_url"] = result["rpdb_poster"]
                     result["backdrop_url"] = "https://images.metahub.space/background/medium/{}/img".format(ai_imdb_hint)
             else:
                 result["kind"] = "epg_only"
-            if (guide_icon) and not result.get("backdrop_url"):
+            if guide_icon and not result.get("backdrop_url"):
                 result["backdrop_url"] = guide_icon
             if not result["source_badges"]:
                 result["source_badges"].append("EPG Only")
@@ -2092,7 +2121,10 @@ class LiveEPGEnricher:
                 allow_initial_sync=False,
             )
             if guide_hit:
-                if _is_alt_epg_better(epg_title, epg_desc, guide_hit):
+                # Evaluate before mutating epg_title/epg_desc so guide metadata is preserved when alt guide wins
+                alt_is_better = _is_alt_epg_better(epg_title, epg_desc, guide_hit)
+                had_no_title = not epg_title
+                if alt_is_better:
                     alt_title = guide_hit["title"]
                     if guide_hit.get("subtitle") and guide_hit["subtitle"].lower() not in alt_title.lower():
                         alt_title = "{} - {}".format(alt_title, guide_hit["subtitle"])
@@ -2109,7 +2141,7 @@ class LiveEPGEnricher:
                         next_end_ts = guide_hit.get("next_end_ts", 0) or next_end_ts
                     epg_source = guide_hit.get("source", "TV Guide")
                     source_badges.append(epg_source)
-                if not epg_title or _is_alt_epg_better(epg_title, epg_desc, guide_hit):
+                if had_no_title or alt_is_better:
                     guide_icon = guide_hit.get("icon", "")
                     guide_genre = guide_hit.get("genre", "")
                     guide_ep_num = guide_hit.get("ep_num", "")
@@ -2130,6 +2162,8 @@ class LiveEPGEnricher:
                 "display_title": channel_name,
                 "original_title": "",
                 "kind": "epg_only",
+                "tmdb_id": "",
+                "imdb_id": "",
                 "episode_code": "",
                 "episode_title": "",
                 "episode_overview": "",
@@ -2203,7 +2237,14 @@ class LiveEPGEnricher:
             if not c_show:
                 c_show, c_ep = self._lookup_hierarchical_cache(show_key, ep_key, require_complete=True)
             if c_show and (not ep_key or c_ep):
-                self._save_cache()
+                should_flush = False
+                with self._lock:
+                    self._dirty_access_count += 1
+                    if self._dirty_access_count >= ACCESS_FLUSH_THRESHOLD:
+                        self._dirty_access_count = 0
+                        should_flush = True
+                if should_flush:
+                    self._save_cache()
                 merged = self._merge_show_and_ep(c_show, c_ep, live_ctx)
                 self._trigger_gap_fill(merged, ctx)
                 return merged, True
@@ -2261,7 +2302,7 @@ class LiveEPGEnricher:
             # GROUND-TRUTH SANITY CHECK: Only accept AI title changes if they bear semantic resemblance to the broadcast title
             ai_show_t = str(ai_res.get("show_title") or "").strip()
             ai_orig_t = str(ai_res.get("original_title") or "").strip()
-            
+
             accept_ai_title = True
             if ai_show_t:
                 sim1 = difflib.SequenceMatcher(None, normalize_compare(query_for_parse), normalize_compare(ai_show_t)).ratio()
@@ -2441,6 +2482,8 @@ class LiveEPGEnricher:
         show_rec = {
             "show_key": show_key,
             "kind": "series" if result.get("kind") == "episode" else result.get("kind", "show"),
+            "tmdb_id": str(result.get("tmdb_id") or ""),
+            "imdb_id": str(result.get("imdb_id") or ""),
             "display_title": result.get("display_title", ""),
             "original_title": result.get("original_title", ""),
             "year": result.get("year", ""),

@@ -200,7 +200,7 @@ class XStreamity_StartMenu(Screen):
         except Exception as e:
             print(e)
             os.chmod("/usr/lib/enigma2/python/Plugins/Extensions/XStreamityPVR/dependencies.sh", 0o0755)
-            cmd = ". /usr/lib/enigma2/python/Plugins/Extensions/XStreamity/dependencies.sh"
+            cmd = ". /usr/lib/enigma2/python/Plugins/Extensions/XStreamityPVR/dependencies.sh"
             self.session.openWithCallback(self.start, Console, title="Checking Python Dependencies", cmdlist=[cmd], closeOnSuccess=True)
 
     def start(self, answer=None):

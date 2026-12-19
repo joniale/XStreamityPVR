@@ -27,6 +27,7 @@ QUEUE_AUTOSTART_MANUAL = "manual"
 CACHE_STORAGE_USB = "usb"
 CACHE_STORAGE_HDD = "hdd"
 CACHE_STORAGE_FLASH = "flash"
+CACHE_MIN_FREE_MB_DEFAULT = 800
 
 AI_PROVIDER_DISABLED = "disabled"
 AI_PROVIDER_GROQ_AUTO = "groq_auto"
@@ -75,8 +76,12 @@ DEFAULT_PVR_SETTINGS = {
     "gapfill_use_epgpw": True,
     "gapfill_use_rytec": True,
     "cache_storage_mode": CACHE_STORAGE_USB,
+    "cache_auto_purge_enabled": False,
+    "cache_min_free_mb": CACHE_MIN_FREE_MB_DEFAULT,
+    "poster_cache_retention_days": 0,
+    "ai_cache_retention_days": 0,
     "live_info_bg_precache": True,
-    "epg_cache_retention_days": 21,
+    "epg_cache_retention_days": 0,
     "ai_epg_provider": AI_PROVIDER_GROQ_AUTO,
     "ai_epg_language": "auto",
     "ai_api_key": "",
@@ -164,7 +169,7 @@ def _read_storage_mode_fast():
 
 def get_cache_root_dir():
     """
-    Resolve where EPG / TV-Guide / Ratings / LiveInfo / Picon caches live.
+    Resolve where EPG / TV-Guide / Ratings / LiveInfo / Poster / Picon caches live.
     Defaults to USB (/media/usb/xstreamitypvr) with safe fallback to Flash if no USB exists,
     so /media/hdd stays asleep unless the user explicitly selects HDD.
     """
@@ -180,6 +185,18 @@ def get_cache_root_dir():
     except OSError:
         pass
     return target
+
+
+def get_cache_free_mb(path=None):
+    """Return available free disk space (MB) on the cache storage mountpoint."""
+    try:
+        target = path or get_cache_root_dir()
+        if not os.path.exists(target):
+            target = os.path.dirname(target) or "/"
+        st = os.statvfs(target)
+        return (st.f_bavail * st.f_frsize) / (1024.0 * 1024.0)
+    except Exception:
+        return 0.0
 
 
 def get_picon_cache_dir():
@@ -243,6 +260,8 @@ def clear_tmp_and_maps():
 
 def format_bytes(sz):
     sz = int(sz or 0)
+    if sz >= 1024 * 1024 * 1024:
+        return "{:.2f} GB".format(sz / (1024.0 * 1024.0 * 1024.0))
     if sz >= 1024 * 1024:
         return "{:.2f} MB".format(sz / (1024.0 * 1024.0))
     if sz >= 1024:

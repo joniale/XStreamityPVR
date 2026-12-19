@@ -1,24 +1,12 @@
 # -*- coding: utf-8 -*-
 from concurrent.futures import ThreadPoolExecutor
-import io
 import os
-import socket
 import tempfile
 import threading
 import time
 from datetime import datetime
-from urllib.parse import quote, urlparse
 
-import requests
-from PIL import Image, ImageEnhance, ImageFilter
-import urllib3.util.connection as urllib3_cn
-
-try:
-    import urllib3
-    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-except Exception:
-    pass
-
+from PIL import Image
 from Components.ActionMap import ActionMap
 from Components.Label import Label
 from Components.Pixmap import Pixmap
@@ -29,6 +17,7 @@ from Screens.VirtualKeyBoard import VirtualKeyBoard
 from enigma import eTimer
 
 from ..core.live_epg_enricher import LiveEPGEnricher
+from ..core.media_cache import MediaCacheManager
 from ..core.pvr_config import (
     ETC_DIR,
     RATING_SOURCE_FA,
@@ -40,20 +29,8 @@ from ..core.pvr_config import (
 )
 from ..plugin import common_path, dir_tmp, skin_directory
 
-try:
-    urllib3_cn.allowed_gai_family = lambda: socket.AF_INET
-except Exception:
-    pass
-
-_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
-_WIKI_UA = "XStreamityPVR/1.0 (https://github.com/joniale/XStreamityPVR; Enigma2 OpenViX)"
-
 # Visible lines fit inside the description box area
 VISIBLE_LINES = 9
-
-# Hosts that timed out directly (e.g. VPN blocking non-Cloudflare IPs) are proxied via wsrv.nl immediately
-_DIRECT_TIMEOUT_HOSTS = set()
-_HOST_LOCK = threading.Lock()
 
 
 def _wrap_text_to_lines(text, max_chars_per_line=82):
@@ -79,18 +56,13 @@ def _wrap_text_to_lines(text, max_chars_per_line=82):
     return lines
 
 
-def _build_wsrv_proxy_url(url, out_fmt="jpg"):
-    no_scheme = url.split("://", 1)[1] if "://" in url else url
-    return "https://wsrv.nl/?url={}&output={}".format(quote(no_scheme, safe="/:"), out_fmt)
-
-
 class LiveExtraInfoScreen(Screen):
     """
     Two-phase progressive Live TV EPG & TV-Magazine Information Panel:
-    - Shows clear AI badge tag whenever AI Assistant identified or generated info
-    - Runs AI and deterministic metadata in parallel with progressive UI updates
-    - [1 / MENU] prompts confirmation to purge this channel/show entry and re-fetch from scratch
-    - Works identically inside XStreamityPVR and OpenViX hooks
+    - Uses unified USB MediaCacheManager (posters, heavily compressed 640x360 JPEG backdrops, logos)
+    - Reuses posters already cached by VOD, Series, Ratings or Smart Finder (0 ms, 0 network)
+    - Respects 800 MB USB minimum free space guard (never auto-deletes)
+    - [1 / MENU] prompts confirmation to purge this channel/show entry + artwork and re-fetch
     """
 
     skin = """
@@ -154,6 +126,7 @@ class LiveExtraInfoScreen(Screen):
         self._manual_query = None
 
         self._enricher = LiveEPGEnricher.get_instance()
+        self.mc = MediaCacheManager.get_instance()
         self._req_id = 0
         self._cancel_event = threading.Event()
         self._lock = threading.Lock()
@@ -262,6 +235,10 @@ class LiveExtraInfoScreen(Screen):
             self._poll_timer.stop()
         except Exception:
             pass
+        try:
+            self.mc.flush(force=True)
+        except Exception:
+            pass
         self._cleanupTempFiles()
 
     def _cleanupTempFiles(self):
@@ -337,7 +314,7 @@ class LiveExtraInfoScreen(Screen):
         self["facts_label"].setText("")
         self["credits_label"].setText("")
         self["badges_label"].setText("Loading...")
-        self["status_label"].setText("Looking up AI, Cinemeta, TMDB, TVMaze & TV Guides...")
+        self["status_label"].setText("Checking USB cache, AI, Cinemeta, TMDB, TVMaze & TV Guides...")
         self._setTextLines(epg_d or "Searching program information...")
         self._updateNextFooter(ctx)
 
@@ -415,12 +392,11 @@ class LiveExtraInfoScreen(Screen):
                         self._pending_result = info
                         self._pending_status = "" if is_complete else "Loading artwork & FilmAffinity ratings..."
 
-                img_thread = threading.Thread(
+                threading.Thread(
                     target=self._prepareImagesAsync,
                     args=(info, req_id, cancel_ev),
                     daemon=True,
-                )
-                img_thread.start()
+                ).start()
 
                 if not is_complete and not cancel_ev.is_set():
                     updated = self._enricher.enrich_slow_extras(info, cancel_event=cancel_ev)
@@ -445,87 +421,14 @@ class LiveExtraInfoScreen(Screen):
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _download_and_decode_image(self, candidate_urls, cancel_ev, out_fmt="jpg"):
-        sess = requests.Session()
-        seen = set()
-        try:
-            for u in candidate_urls:
-                if not u or cancel_ev.is_set():
-                    continue
-                s = str(u).strip()
-                if not s or s in seen:
-                    continue
-                seen.add(s)
-
-                raw = None
-                src_label = s
-
-                if os.path.isfile(s):
-                    try:
-                        with open(s, "rb") as f:
-                            raw = f.read()
-                    except Exception:
-                        raw = None
-                elif s.startswith(("http://", "https://")):
-                    ua = _WIKI_UA if ("wikimedia.org" in s or "wikipedia.org" in s) else _UA
-                    host = (urlparse(s).hostname or "").lower()
-                    with _HOST_LOCK:
-                        skip_direct = (host in _DIRECT_TIMEOUT_HOSTS) and (host != "wsrv.nl")
-
-                    if not skip_direct:
-                        try:
-                            r = sess.get(s, headers={"User-Agent": ua}, timeout=(1.2, 4.0), verify=False)
-                            if r.status_code == 200 and len(r.content) > 512:
-                                raw = r.content
-                            r.close()
-                        except (requests.exceptions.ConnectTimeout, requests.exceptions.ConnectionError):
-                            if host:
-                                with _HOST_LOCK:
-                                    _DIRECT_TIMEOUT_HOSTS.add(host)
-                            raw = None
-                        except Exception:
-                            raw = None
-
-                    if not raw and host != "wsrv.nl" and not cancel_ev.is_set():
-                        try:
-                            proxy_u = _build_wsrv_proxy_url(s, out_fmt=out_fmt)
-                            rp = sess.get(proxy_u, headers={"User-Agent": _UA}, timeout=(3.0, 5.5), verify=False)
-                            if rp.status_code == 200 and len(rp.content) > 512:
-                                raw = rp.content
-                            rp.close()
-                        except Exception:
-                            raw = None
-
-                if not raw or cancel_ev.is_set():
-                    continue
-
-                try:
-                    im = Image.open(io.BytesIO(raw))
-                    im.load()
-                    if im.size[0] < 8 or im.size[1] < 8:
-                        im.close()
-                        continue
-                    return im.convert("RGBA"), src_label
-                except Exception as e:
-                    print("[XStreamityPVR][LiveExtraInfo] Image decode error {}: {}".format(s, e))
-                    continue
-        finally:
-            try:
-                sess.close()
-            except Exception:
-                pass
-
-        return None, ""
-
-    def _should_fetch_slot(self, slot, urls):
-        sig = tuple(str(u).strip() for u in urls if u)
-        if not sig:
+    def _should_fetch_slot(self, slot, sig_tuple):
+        if not sig_tuple:
             return False
         with self._lock:
             prev = self._started_art_sigs.get(slot)
-            if prev == sig:
+            if prev == sig_tuple:
                 return False
-            self._started_art_sigs[slot] = sig
+            self._started_art_sigs[slot] = sig_tuple
             return True
 
     def _prepareImagesAsync(self, info, req_id, cancel_ev, fallback_url=None):
@@ -536,6 +439,14 @@ class LiveExtraInfoScreen(Screen):
             resamp = Image.ANTIALIAS
             bilinear = Image.BILINEAR
 
+        kind_raw = str(info.get("kind") or "live").lower()
+        media_type = "movie" if kind_raw == "movie" else ("tv" if kind_raw in ("series", "episode") else "live")
+        tmdb_id = str(info.get("tmdb_id") or "")
+        imdb_id = str(info.get("imdb_id") or "")
+        title = str(info.get("display_title") or info.get("epg_title") or "")
+        year = str(info.get("year") or "")
+        folder = str(info.get("channel_name") or "")
+
         def _publish(slot, value):
             if cancel_ev.is_set():
                 return
@@ -543,86 +454,129 @@ class LiveExtraInfoScreen(Screen):
                 if req_id == self._req_id:
                     self._pending_images[slot] = value
 
+        def _render_cover_to_slot(local_path, src_used):
+            im = Image.open(local_path)
+            im.load()
+            if im.mode != "RGBA":
+                im = im.convert("RGBA")
+            tmp_out = self._newTmp("xspvr_cov_", ".png")
+            box_w, box_h = 360, 540
+            ratio = min(box_w / float(max(1, im.size[0])), box_h / float(max(1, im.size[1])))
+            nw = max(1, int(round(im.size[0] * ratio)))
+            nh = max(1, int(round(im.size[1] * ratio)))
+            if im.size != (nw, nh):
+                im = im.resize((nw, nh), resamp)
+            bg = Image.new("RGBA", (box_w, box_h), (16, 22, 34, 0))
+            bg.paste(im, ((box_w - nw) // 2, (box_h - nh) // 2), mask=im)
+            bg.save(tmp_out, "PNG", compress_level=1)
+            im.close()
+            self._got_cover = True
+            _publish("cover", (tmp_out, src_used))
+
+        def _render_backdrop_to_slot(local_path):
+            im = Image.open(local_path)
+            im.load()
+            if im.mode != "RGBA":
+                im = im.convert("RGBA")
+            tmp_out = self._newTmp("xspvr_bd_", ".png")
+            target = (1800, 1000)
+            im = im.resize(target, bilinear)
+            alpha_mask = Image.new("L", target, 165)
+            if self._mask2_alpha is not None:
+                try:
+                    alpha_mask = self._mask2_alpha.resize(target, bilinear)
+                except Exception:
+                    pass
+            base = Image.new("RGBA", target, (13, 17, 23, 255))
+            base.paste(im, (0, 0), alpha_mask)
+            base.save(tmp_out, "PNG", compress_level=1)
+            im.close()
+            self._got_backdrop = True
+            _publish("backdrop", tmp_out)
+
+        def _render_logo_to_slot(local_path):
+            im = Image.open(local_path)
+            im.load()
+            if im.mode != "RGBA":
+                im = im.convert("RGBA")
+            tmp_out = self._newTmp("xspvr_lg_", ".png")
+            box_w, box_h = 440, 120
+            im.thumbnail((box_w, box_h), resamp)
+            bg = Image.new("RGBA", (box_w, box_h), (0, 0, 0, 0))
+            bg.paste(im, (box_w - im.size[0], 0), mask=im)
+            bg.save(tmp_out, "PNG", compress_level=1)
+            im.close()
+            _publish("logo", tmp_out)
+
         def _proc_cover(urls):
-            if not self._should_fetch_slot("cover", urls):
+            sig = (media_type, tmdb_id, imdb_id, title, tuple(u for u in urls if u))
+            if not self._should_fetch_slot("cover", sig):
                 return
-            im, src_used = self._download_and_decode_image(urls, cancel_ev, out_fmt="jpg")
-            if im is None or cancel_ev.is_set():
-                return
-            try:
-                tmp_out = self._newTmp("xspvr_cov_", ".png")
-                box_w, box_h = 360, 540
-                ratio = min(box_w / float(max(1, im.size[0])), box_h / float(max(1, im.size[1])))
-                nw = max(1, int(round(im.size[0] * ratio)))
-                nh = max(1, int(round(im.size[1] * ratio)))
-                if im.size != (nw, nh):
-                    im = im.resize((nw, nh), resamp)
-                bg = Image.new("RGBA", (box_w, box_h), (16, 22, 34, 0))
-                left = (box_w - nw) // 2
-                top = (box_h - nh) // 2
-                bg.paste(im, (left, top), mask=im)
-                bg.save(tmp_out, "PNG", compress_level=1)
-                im.close()
-                self._got_cover = True
-                _publish("cover", (tmp_out, src_used))
-            except Exception as e:
-                print("[XStreamityPVR][LiveExtraInfo] Cover render error:", e)
+            mp, _tp, src_used = self.mc.download_and_store(
+                urls,
+                kind="poster",
+                media_type=media_type,
+                tmdb_id=tmdb_id,
+                imdb_id=imdb_id,
+                title=title,
+                year=year,
+                section="live_extra",
+                folder=folder,
+                cancel_event=cancel_ev,
+                use_proxy=True,
+            )
+            if mp and os.path.isfile(mp) and not cancel_ev.is_set():
+                try:
+                    _render_cover_to_slot(mp, src_used)
+                except Exception as e:
+                    print("[XStreamityPVR][LiveExtraInfo] Cover render error:", e)
 
         def _proc_backdrop(urls):
-            if not self._should_fetch_slot("backdrop", urls):
+            sig = ("bd", media_type, tmdb_id, imdb_id, title, tuple(u for u in urls if u))
+            if not self._should_fetch_slot("backdrop", sig):
                 return
-            im, _src_used = self._download_and_decode_image(urls, cancel_ev, out_fmt="jpg")
-            if im is None or cancel_ev.is_set():
-                return
-            try:
-                tmp_out = self._newTmp("xspvr_bd_", ".png")
-                small_w, small_h = 450, 250
-                target = (1800, 1000)
-                ratio = max(small_w / float(max(1, im.size[0])), small_h / float(max(1, im.size[1])))
-                nw = max(small_w, int(im.size[0] * ratio))
-                nh = max(small_h, int(im.size[1] * ratio))
-                im = im.resize((nw, nh), bilinear)
-                left = (nw - small_w) // 2
-                top = (nh - small_h) // 2
-                im = im.crop((left, top, left + small_w, top + small_h))
-                im = im.filter(ImageFilter.GaussianBlur(radius=4))
-                im = ImageEnhance.Brightness(im).enhance(0.45)
-                im = im.resize(target, bilinear)
-
-                alpha_mask = Image.new("L", target, 165)
-                if self._mask2_alpha is not None:
-                    try:
-                        alpha_mask = self._mask2_alpha.resize(target, bilinear)
-                    except Exception:
-                        pass
-                base = Image.new("RGBA", target, (13, 17, 23, 255))
-                base.paste(im, (0, 0), alpha_mask)
-                base.save(tmp_out, "PNG", compress_level=1)
-                im.close()
-                self._got_backdrop = True
-                _publish("backdrop", tmp_out)
-            except Exception as e:
-                print("[XStreamityPVR][LiveExtraInfo] Backdrop render error:", e)
+            mp, _tp, _src_used = self.mc.download_and_store(
+                urls,
+                kind="backdrop",
+                media_type=media_type,
+                tmdb_id=tmdb_id,
+                imdb_id=imdb_id,
+                title=title,
+                year=year,
+                section="live_extra",
+                folder=folder,
+                blur_backdrop=True,
+                cancel_event=cancel_ev,
+                use_proxy=True,
+            )
+            if mp and os.path.isfile(mp) and not cancel_ev.is_set():
+                try:
+                    _render_backdrop_to_slot(mp)
+                except Exception as e:
+                    print("[XStreamityPVR][LiveExtraInfo] Backdrop render error:", e)
 
         def _proc_logo(urls):
-            if not self._should_fetch_slot("logo", urls):
+            sig = ("lg", media_type, tmdb_id, imdb_id, title, tuple(u for u in urls if u))
+            if not self._should_fetch_slot("logo", sig):
                 return
-            im, _src_used = self._download_and_decode_image(urls, cancel_ev, out_fmt="png")
-            if im is None or cancel_ev.is_set():
-                return
-            try:
-                tmp_out = self._newTmp("xspvr_lg_", ".png")
-                box_w, box_h = 440, 120
-                im.thumbnail((box_w, box_h), resamp)
-                bg = Image.new("RGBA", (box_w, box_h), (0, 0, 0, 0))
-                left = box_w - im.size[0]
-                top = 0
-                bg.paste(im, (left, top), mask=im)
-                bg.save(tmp_out, "PNG", compress_level=1)
-                im.close()
-                _publish("logo", tmp_out)
-            except Exception as e:
-                print("[XStreamityPVR][LiveExtraInfo] Logo render error:", e)
+            mp, _tp, _src_used = self.mc.download_and_store(
+                urls,
+                kind="logo",
+                media_type=media_type,
+                tmdb_id=tmdb_id,
+                imdb_id=imdb_id,
+                title=title,
+                year=year,
+                section="live_extra",
+                folder=folder,
+                cancel_event=cancel_ev,
+                use_proxy=True,
+            )
+            if mp and os.path.isfile(mp) and not cancel_ev.is_set():
+                try:
+                    _render_logo_to_slot(mp)
+                except Exception as e:
+                    print("[XStreamityPVR][LiveExtraInfo] Logo render error:", e)
 
         if fallback_url:
             if not self._got_cover:
@@ -681,6 +635,8 @@ class LiveExtraInfoScreen(Screen):
             self._renderInfoView()
 
         if status_msg is not None:
+            if not status_msg and self.mc.is_low_space():
+                status_msg = "USB Low Space (< {} MB free) - artwork caching paused".format(int(self.mc.get_min_free_mb()))
             self["status_label"].setText(status_msg)
 
         for slot, val in imgs.items():
@@ -689,7 +645,9 @@ class LiveExtraInfoScreen(Screen):
                 if path and os.path.isfile(path):
                     try:
                         self["cover_img"].instance.setPixmapFromFile(path)
-                        if "ratingposterdb" in src_used:
+                        if src_used == "usb_cache":
+                            self["artwork_caption"].setText("USB Cached Poster")
+                        elif "ratingposterdb" in src_used:
                             self["artwork_caption"].setText("IMDb / RPDB Poster")
                         elif "pics.filmaffinity" in src_used:
                             self["artwork_caption"].setText("FilmAffinity Poster")
@@ -927,7 +885,7 @@ class LiveExtraInfoScreen(Screen):
             title = str(ctx.get("epg_title", "") or ch).strip()
 
         msg = (
-            "Purge cached Extra EPG & artwork for this entry and re-fetch from scratch?\n\n"
+            "Purge cached Extra EPG & artwork (poster/backdrop/logo) for this entry and re-fetch from scratch?\n\n"
             "Channel: {}\n"
             "Program: {}"
         ).format(ch, title)

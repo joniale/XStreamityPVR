@@ -14,7 +14,6 @@ from Components.config import (
     NoSave,
     getConfigListEntry,
 )
-from Screens.ChoiceBox import ChoiceBox
 from Screens.MessageBox import MessageBox
 from Screens.Screen import Screen
 from Screens.VirtualKeyBoard import VirtualKeyBoard
@@ -32,6 +31,7 @@ from ..core.pvr_config import (
     AI_PROVIDER_GROQ_GPT120B,
     AI_PROVIDER_GROQ_GPT20B,
     AI_PROVIDER_GROQ_QWEN,
+    CACHE_MIN_FREE_MB_DEFAULT,
     CACHE_STORAGE_FLASH,
     CACHE_STORAGE_HDD,
     CACHE_STORAGE_USB,
@@ -51,9 +51,6 @@ from ..core.pvr_config import (
     RATING_SOURCE_RT_AUDIENCE,
     RATING_SOURCE_RT_CRITIC,
     RATING_SOURCE_TMDB,
-    clear_picon_cache,
-    clear_tmp_and_maps,
-    get_picon_cache_stats,
     load_pvr_settings,
     save_pvr_settings,
 )
@@ -86,12 +83,12 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         self.pvr_cfg = load_pvr_settings()
 
         self["title"] = Label("PVR & Download Settings")
-        self["hint"] = Label("OK: edit/run action. [0]: Backup & Restore. YELLOW: Cache Cleanup. BLUE: Alt TV Guide. GREEN: Save.")
+        self["hint"] = Label("OK: edit/run action. [0]: Backup & Restore. YELLOW: Artwork & Cache Manager. BLUE: Alt TV Guide. GREEN: Save.")
         self["HelpWindow"] = Pixmap()
         self["HelpWindow"].hide()
         self["key_red"] = Label("Cancel")
         self["key_green"] = Label("Save")
-        self["key_yellow"] = Label("Cache & DB Cleanup...")
+        self["key_yellow"] = Label("Cache & Artwork Manager")
         self["key_blue"] = Label("Update Alt TV Guide Now")
 
         self.list = []
@@ -119,6 +116,7 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
 
     def _initConfig(self):
         self.backupActionCfg = NoSave(ConfigSelection(default="open", choices=[("open", "Press OK to Open Export / Import Tool")]))
+        self.cacheMgrActionCfg = NoSave(ConfigSelection(default="open", choices=[("open", "Press OK to Manage / Purge Artwork & DB Caches")]))
         self.gapFillNowCfg = NoSave(ConfigSelection(default="run", choices=[("run", "Press OK to Audit & Fill Empty OpenViX EPG Slots")]))
 
         rec_dir = str(self.pvr_cfg.get("record_dir", PVR_ROOT_DIR) or PVR_ROOT_DIR)
@@ -138,6 +136,44 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         if cur_cstorage not in [c[0] for c in cache_choices]:
             cur_cstorage = CACHE_STORAGE_USB
         self.cacheStorageCfg = NoSave(ConfigSelection(default=cur_cstorage, choices=cache_choices))
+        self.cacheAutoPurgeCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("cache_auto_purge_enabled", False))))
+
+        min_free_choices = [
+            ("200", "200 MB"),
+            ("400", "400 MB"),
+            ("800", "800 MB (Recommended)"),
+            ("1500", "1500 MB"),
+            ("3000", "3000 MB"),
+        ]
+        cur_mfree = str(int(self.pvr_cfg.get("cache_min_free_mb", CACHE_MIN_FREE_MB_DEFAULT) or CACHE_MIN_FREE_MB_DEFAULT))
+        if cur_mfree not in [c[0] for c in min_free_choices]:
+            cur_mfree = str(CACHE_MIN_FREE_MB_DEFAULT)
+        self.cacheMinFreeCfg = NoSave(ConfigSelection(default=cur_mfree, choices=min_free_choices))
+
+        poster_ret_choices = [
+            ("0", "Never (Keep all artwork permanently - Default)"),
+            ("21", "3 Weeks (21 days unused, requires Auto-Purge ON)"),
+            ("30", "1 Month (30 days unused, requires Auto-Purge ON)"),
+            ("60", "2 Months (60 days unused, requires Auto-Purge ON)"),
+            ("90", "3 Months (90 days unused, requires Auto-Purge ON)"),
+        ]
+        cur_pret = str(int(self.pvr_cfg.get("poster_cache_retention_days", 0) or 0))
+        if cur_pret not in [c[0] for c in poster_ret_choices]:
+            cur_pret = "0"
+        self.posterRetentionCfg = NoSave(ConfigSelection(default=cur_pret, choices=poster_ret_choices))
+
+        ai_ret_choices = [
+            ("0", "Never (Keep AI classifications - Default)"),
+            ("7", "1 Week (7 days, requires Auto-Purge ON)"),
+            ("14", "2 Weeks (14 days, requires Auto-Purge ON)"),
+            ("30", "1 Month (30 days, requires Auto-Purge ON)"),
+            ("60", "2 Months (60 days, requires Auto-Purge ON)"),
+        ]
+        cur_airet = str(int(self.pvr_cfg.get("ai_cache_retention_days", 0) or 0))
+        if cur_airet not in [c[0] for c in ai_ret_choices]:
+            cur_airet = "0"
+        self.aiRetentionCfg = NoSave(ConfigSelection(default=cur_airet, choices=ai_ret_choices))
+
         self.bgPrecacheCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("live_info_bg_precache", True))))
 
         gap_choices = [
@@ -168,15 +204,15 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         self.useRytecCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("gapfill_use_rytec", True))))
 
         ret_choices = [
-            ("7", "1 Week (7 days without re-airing)"),
-            ("14", "2 Weeks (14 days without re-airing)"),
-            ("21", "3 Weeks (21 days - Recommended)"),
-            ("30", "1 Month (30 days without re-airing)"),
-            ("0", "Indefinite (Only LRU cap, never expire)"),
+            ("0", "Never (Manual Purge Only - Default)"),
+            ("7", "1 Week (7 days unused, requires Auto-Purge ON)"),
+            ("14", "2 Weeks (14 days unused, requires Auto-Purge ON)"),
+            ("21", "3 Weeks (21 days unused, requires Auto-Purge ON)"),
+            ("30", "1 Month (30 days unused, requires Auto-Purge ON)"),
         ]
-        cur_ret = str(int(self.pvr_cfg.get("epg_cache_retention_days", 21) or 0))
+        cur_ret = str(int(self.pvr_cfg.get("epg_cache_retention_days", 0) or 0))
         if cur_ret not in [c[0] for c in ret_choices]:
-            cur_ret = "21"
+            cur_ret = "0"
         self.retentionCfg = NoSave(ConfigSelection(default=cur_ret, choices=ret_choices))
 
         ai_choices = [
@@ -351,6 +387,13 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
 
         self.list = [
             getConfigListEntry("Backup & Restore (Export/Import Playlists, Keys & Plugins):", self.backupActionCfg),
+            getConfigListEntry("Cache & Artwork Manager (Manual Purge by Section/Folder/Item):", self.cacheMgrActionCfg),
+            getConfigListEntry("Cache, Artwork, EPG & Picons Storage (avoid waking HDD):", self.cacheStorageCfg),
+            getConfigListEntry("Minimum Free Space Guard for Artwork Cache (USB/HDD):", self.cacheMinFreeCfg),
+            getConfigListEntry("Enable Automatic Cache Purge (Default OFF - Keep Everything):", self.cacheAutoPurgeCfg),
+            getConfigListEntry("Artwork Poster Retention (if Auto-Purge ON):", self.posterRetentionCfg),
+            getConfigListEntry("Extra EPG Cache Retention (if Auto-Purge ON):", self.retentionCfg),
+            getConfigListEntry("Smart Finder AI Cache Retention (if Auto-Purge ON):", self.aiRetentionCfg),
             getConfigListEntry("[Experimental] Enable Smart Live EPG Finder in OpenViX:", self.enableOpenViXFinderCfg),
             getConfigListEntry("Enable 1-Button Extra EPG Info in OpenViX TV:", self.enableOpenViXLiveInfoCfg),
             getConfigListEntry("OpenViX Extra EPG Info Hotkey (Direct 1-Press):", self.openViXLiveKeyCfg),
@@ -362,9 +405,7 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
             getConfigListEntry("  Use EPGShare01 (DE / AT / ES):", self.useEpgShareCfg),
             getConfigListEntry("  Use EPG.pw (DE / ES):", self.useEpgPwCfg),
             getConfigListEntry("  Use Rytec Local Feeds (/etc/epgimport/):", self.useRytecCfg),
-            getConfigListEntry("Cache, EPG & Picons Storage (avoid waking HDD):", self.cacheStorageCfg),
             getConfigListEntry("Background Pre-Cache Extra EPG on Channel Visit:", self.bgPrecacheCfg),
-            getConfigListEntry("Extra EPG Cache Retention (Shows & Episodes):", self.retentionCfg),
             getConfigListEntry("AI EPG Assistant (Priority Parser when enabled):", self.aiProviderCfg),
             getConfigListEntry("AI & Extra EPG Language:", self.aiLangCfg),
             getConfigListEntry("AI API Key (OK to type or /etc/.../ai_key.txt):", self.aiApiKeyCfg),
@@ -441,6 +482,9 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         if cfg_item is self.backupActionCfg:
             self.openBackupRestore()
             return
+        if cfg_item is self.cacheMgrActionCfg:
+            self.openCacheCleanupMenu()
+            return
         if cfg_item is self.gapFillNowCfg:
             self.runGapFillNow()
             return
@@ -498,74 +542,8 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         self.session.open(MessageBox, "\n".join(lines), MessageBox.TYPE_INFO, timeout=7)
 
     def openCacheCleanupMenu(self):
-        from ..core.live_epg_enricher import LiveEPGEnricher
-        from ..core.ratings_manager import RatingsManager
-        from ..core.tv_guide_providers import TVGuideRepository
-
-        live_st = LiveEPGEnricher.get_instance().get_cache_stats()
-        rat_st = RatingsManager.get_instance().get_cache_stats()
-        pic_st = get_picon_cache_stats()
-        tvg_st = TVGuideRepository.get_instance().get_total_cache_stats()
-
-        choices = [
-            ("Clear Live Extra EPG Cache ({} shows / {} eps, {})".format(
-                live_st.get("shows_count", 0), live_st.get("episodes_count", 0), live_st["size_fmt"]
-            ), "live"),
-            ("Clear VOD/Series Ratings & Genres ({} titles, {})".format(rat_st["records_count"], rat_st["size_fmt"]), "ratings"),
-            ("Clear Channel Picons Cache ({} files, {})".format(pic_st["count"], pic_st["size_fmt"]), "picons"),
-            ("Clear Alternative TV Guide Cache ({} files, {})".format(tvg_st["count"], tvg_st["size_fmt"]), "tvguide"),
-            ("PURGE ALL Caches & Databases (Complete Reset)", "all"),
-            ("Cancel", "cancel"),
-        ]
-        self.session.openWithCallback(
-            self._onCleanupChoice,
-            ChoiceBox,
-            title="Cache & Database Cleanup (Path: {})".format(os.path.dirname(live_st["path"])),
-            list=choices,
-        )
-
-    def _onCleanupChoice(self, ans):
-        if not ans or ans[1] == "cancel":
-            return
-        act = ans[1]
-        labels = {
-            "live": "Live Extra EPG Info cache (shows, episodes, descriptions & poster links)",
-            "ratings": "VOD & Series Ratings/Genres database",
-            "picons": "Downloaded channel picon cache",
-            "tvguide": "Alternative TV Guide XMLTV/JSON cache",
-            "all": "ALL caches and databases (Extra EPG, Ratings/Genres, Channel Picons, TV Guide & temp files)",
-        }
-        msg = "Are you sure you want to permanently clear:\n\n{}?".format(labels.get(act, act))
-        self.session.openWithCallback(
-            lambda yes: self._executeCleanup(act) if yes else None,
-            MessageBox,
-            msg,
-            MessageBox.TYPE_YESNO,
-            default=False,
-        )
-
-    def _executeCleanup(self, act):
-        from ..core.live_epg_enricher import LiveEPGEnricher
-        from ..core.ratings_manager import RatingsManager
-        from ..core.tv_guide_providers import TVGuideRepository
-
-        if act in ("live", "all"):
-            LiveEPGEnricher.get_instance().clear_cache()
-        if act in ("ratings", "all"):
-            RatingsManager.get_instance().clear_cache()
-        if act in ("picons", "all"):
-            clear_picon_cache()
-        if act in ("tvguide", "all"):
-            TVGuideRepository.get_instance().clear_cache()
-        if act == "all":
-            clear_tmp_and_maps()
-
-        self.session.open(
-            MessageBox,
-            "Selected database/cache has been cleanly purged and reset.",
-            MessageBox.TYPE_INFO,
-            timeout=4,
-        )
+        from .cache_manager_screen import CacheManagerScreen
+        self.session.open(CacheManagerScreen)
 
     def save(self):
         self.pvr_cfg["enable_openvix_live_epg_finder"] = bool(self.enableOpenViXFinderCfg.value)
@@ -578,6 +556,10 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         self.pvr_cfg["gapfill_use_rytec"] = bool(self.useRytecCfg.value)
 
         self.pvr_cfg["cache_storage_mode"] = self.cacheStorageCfg.value
+        self.pvr_cfg["cache_auto_purge_enabled"] = bool(self.cacheAutoPurgeCfg.value)
+        self.pvr_cfg["cache_min_free_mb"] = int(self.cacheMinFreeCfg.value)
+        self.pvr_cfg["poster_cache_retention_days"] = int(self.posterRetentionCfg.value)
+        self.pvr_cfg["ai_cache_retention_days"] = int(self.aiRetentionCfg.value)
         self.pvr_cfg["live_info_bg_precache"] = bool(self.bgPrecacheCfg.value)
         self.pvr_cfg["epg_cache_retention_days"] = int(self.retentionCfg.value)
         self.pvr_cfg["ai_epg_provider"] = self.aiProviderCfg.value

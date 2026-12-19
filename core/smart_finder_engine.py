@@ -6,6 +6,7 @@ import re
 import socket
 import threading
 import time
+from urllib.parse import quote
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -23,8 +24,18 @@ except Exception:
     pass
 
 from .pvr_config import (
+    AI_PROVIDER_DISABLED,
+    AI_PROVIDER_GEMINI,
+    AI_PROVIDER_GROQ_GPT120B,
+    AI_PROVIDER_GROQ_GPT20B,
+    AI_PROVIDER_GROQ_QWEN,
+    ETC_DIR,
+    HDD_CACHE_DIR,
+    USB_DIR,
+    format_bytes,
     get_ai_api_key,
     get_cache_root_dir,
+    get_setting,
 )
 from .ratings_manager import (
     clean_iptv_title,
@@ -52,7 +63,6 @@ RATING_THRESHOLDS = [
     {"key": "rating_8", "label": "Rating >= 8.0", "min_score": 8.0},
 ]
 
-AI_CACHE_TTL_SEC = 7 * 86400  # 7 days
 LIVE_SEARCH_TTL_SEC = 180.0   # 3 minutes
 VOD_SEARCH_TTL_SEC = 600.0    # 10 minutes
 
@@ -123,6 +133,7 @@ class SmartFinderEngine:
         self._thread_local = threading.local()
         self._ai_batch_cache = {}  # norm_clean_title -> (timestamp, dict_result)
         self._search_cache = {}    # cache_key -> (monotonic_ts, wall_ts, payload_dict)
+        self._groq_working_model = "qwen/qwen3.8-27b"
         self._ai_cache_file = self._resolve_ai_cache_path()
         self._load_ai_cache()
 
@@ -136,6 +147,12 @@ class SmartFinderEngine:
                 self._ai_cache_file = cur
                 self._load_ai_cache()
 
+    def _ai_ttl_seconds(self):
+        if not bool(get_setting("cache_auto_purge_enabled", False)):
+            return 0.0
+        days = int(get_setting("ai_cache_retention_days", 0) or 0)
+        return (days * 86400.0) if days > 0 else 0.0
+
     def _load_ai_cache(self):
         with self._lock:
             self._ai_batch_cache = {}
@@ -145,11 +162,12 @@ class SmartFinderEngine:
                 with open(self._ai_cache_file, "r", encoding="utf-8") as f:
                     raw = json.load(f)
                 now = time.time()
+                ttl = self._ai_ttl_seconds()
                 if isinstance(raw, dict):
                     self._ai_batch_cache = {
                         k: (float(v[0]), v[1])
                         for k, v in raw.items()
-                        if isinstance(v, (list, tuple)) and len(v) == 2 and (now - float(v[0])) < AI_CACHE_TTL_SEC
+                        if isinstance(v, (list, tuple)) and len(v) == 2 and (ttl <= 0 or (now - float(v[0])) < ttl)
                     }
             except Exception:
                 self._ai_batch_cache = {}
@@ -165,6 +183,30 @@ class SmartFinderEngine:
             except Exception:
                 pass
 
+    def get_cache_stats(self):
+        self._sync_ai_cache_path()
+        with self._lock:
+            cnt = len(self._ai_batch_cache)
+            sz = os.path.getsize(self._ai_cache_file) if os.path.isfile(self._ai_cache_file) else 0
+        return {
+            "count": cnt,
+            "size_bytes": sz,
+            "size_fmt": format_bytes(sz),
+            "path": self._ai_cache_file,
+        }
+
+    def clear_ai_cache(self):
+        with self._lock:
+            self._ai_batch_cache.clear()
+            for root in (USB_DIR, HDD_CACHE_DIR, ETC_DIR):
+                for fn in ("smart_finder_ai_cache.json", "smart_finder_ai_cache.json.tmp"):
+                    p = os.path.join(root, fn)
+                    if os.path.isfile(p):
+                        try:
+                            os.remove(p)
+                        except Exception:
+                            pass
+
     def _title_cache_key(self, title):
         return normalize_compare(clean_iptv_title(str(title or "")))
 
@@ -174,9 +216,10 @@ class SmartFinderEngine:
         if not nt:
             return None
         now = time.time()
+        ttl = self._ai_ttl_seconds()
         with self._lock:
             entry = self._ai_batch_cache.get(nt)
-            if entry and (now - entry[0]) < AI_CACHE_TTL_SEC:
+            if entry and (ttl <= 0 or (now - entry[0]) < ttl):
                 return dict(entry[1])
         return None
 
@@ -281,11 +324,13 @@ class SmartFinderEngine:
 
     def classify_batch_with_groq(self, events, lang_code="es", cancel_event=None):
         """
-        Send up to 25 unique ambiguous titles in ONE single JSON prompt to Groq Cloud.
-        Results are cached persistently for 7 days under normalized clean title.
+        Send up to 25 unique ambiguous titles in ONE single JSON prompt to the configured
+        AI provider (Groq Cloud with model fallback, or Google Gemini).
+        Persisted indefinitely unless auto-purge is explicitly enabled by user.
         """
         self._sync_ai_cache_path()
         now = time.time()
+        ttl = self._ai_ttl_seconds()
         results = {}
         pending = []
 
@@ -295,7 +340,7 @@ class SmartFinderEngine:
                 if not nt:
                     continue
                 cached = self._ai_batch_cache.get(nt)
-                if cached and (now - cached[0]) < AI_CACHE_TTL_SEC:
+                if cached and (ttl <= 0 or (now - cached[0]) < ttl):
                     results[ev["id"]] = dict(cached[1])
                 else:
                     pending.append((ev, nt))
@@ -303,11 +348,12 @@ class SmartFinderEngine:
         if not pending or (cancel_event and cancel_event.is_set()):
             return results
 
+        provider = str(get_setting("ai_epg_provider", AI_PROVIDER_DISABLED) or AI_PROVIDER_DISABLED).lower()
+        if provider == AI_PROVIDER_DISABLED:
+            return results
+
         api_key = get_ai_api_key()
         if not api_key:
-            return results
-        host = "api.groq.com"
-        if GLOBAL_HOST_BREAKER.is_blocked(host):
             return results
 
         chunk = pending[:25]
@@ -323,53 +369,154 @@ class SmartFinderEngine:
             })
 
         sys_prompt = (
-            "You are an expert TV guide classifier. Given an array of broadcast programs, classify each item strictly.\n"
+            "You are an expert TV guide classifier. Broadcast language hint: {}.\n"
+            "Given an array of broadcast programs, classify each item strictly.\n"
             "Valid types: movie, series, show, talk, documentary, news, sports, kids, music.\n"
             "Valid genres (0 to 3): action, animation, comedy, crime, documentary, drama, family, fantasy, history, horror, music, mystery, romance, scifi, thriller, war, western, reality.\n"
             "Estimate rating (0.0 to 10.0) if well known, else null.\n"
-            "Return ONLY JSON: {\"items\": [{\"id\": ..., \"type\": \"...\", \"genres\": [...], \"rating\": 7.4}]}"
-        )
+            'Return ONLY JSON: {{"items": [{{"id": ..., "type": "...", "genres": [...], "rating": 7.4}}]}}'
+        ).format(str(lang_code or "en"))
+        user_payload_str = json.dumps({"programs": items_payload}, ensure_ascii=False)
 
         sess = self._get_http_session()
-        try:
-            r = sess.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers={"Authorization": "Bearer " + api_key, "Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
-                json={
-                    "model": "qwen/qwen3.8-27b",
+        raw_txt = ""
+        origin_tag = "groq_batch"
+
+        if provider.startswith("groq"):
+            host = "api.groq.com"
+            if GLOBAL_HOST_BREAKER.is_blocked(host):
+                return results
+
+            if provider == AI_PROVIDER_GROQ_GPT120B:
+                candidates = ["openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b"]
+            elif provider == AI_PROVIDER_GROQ_GPT20B:
+                candidates = ["openai/gpt-oss-20b", "qwen/qwen3.8-27b", "openai/gpt-oss-120b"]
+            elif provider == AI_PROVIDER_GROQ_QWEN:
+                candidates = ["qwen/qwen3.8-27b", "openai/gpt-oss-20b", "openai/gpt-oss-120b"]
+            else:
+                first = self._groq_working_model or "qwen/qwen3.8-27b"
+                candidates = [first]
+                for c in ("qwen/qwen3.8-27b", "openai/gpt-oss-20b", "openai/gpt-oss-120b"):
+                    if c not in candidates:
+                        candidates.append(c)
+
+            for cand_model in candidates:
+                if cancel_event and cancel_event.is_set():
+                    return results
+                payload = {
+                    "model": cand_model,
                     "temperature": 0.1,
                     "max_completion_tokens": 1400,
                     "response_format": {"type": "json_object"},
                     "messages": [
                         {"role": "system", "content": sys_prompt},
-                        {"role": "user", "content": json.dumps({"programs": items_payload}, ensure_ascii=False)},
+                        {"role": "user", "content": user_payload_str},
                     ],
-                },
-                timeout=(3.0, 8.0),
-                verify=False,
-            )
-            if r.status_code == 200:
-                GLOBAL_HOST_BREAKER.mark_ok(host)
-                data = r.json() or {}
-                raw_txt = (((data.get("choices") or [{}])[0]).get("message") or {}).get("content", "")
-                parsed = json.loads(raw_txt).get("items") or []
-                with self._lock:
-                    for p in parsed:
-                        pid = p.get("id")
-                        res_obj = {
-                            "types": [str(p.get("type", "show")).lower()],
-                            "genres": [str(g).lower() for g in (p.get("genres") or [])],
-                            "score": float(p["rating"]) if p.get("rating") not in (None, "") else None,
-                            "origin": "groq_batch",
-                        }
-                        results[pid] = res_obj
-                        nt = id_to_nt.get(pid)
-                        if nt:
-                            self._ai_batch_cache[nt] = (now, res_obj)
-                    self._save_ai_cache()
-            r.close()
+                }
+                if "qwen" in cand_model:
+                    payload["reasoning_effort"] = "none"
+                    payload["reasoning_format"] = "hidden"
+                elif "gpt-oss" in cand_model:
+                    payload["reasoning_effort"] = "low"
+                    payload["reasoning_format"] = "hidden"
+
+                try:
+                    r = sess.post(
+                        "https://api.groq.com/openai/v1/chat/completions",
+                        headers={"Authorization": "Bearer " + api_key, "Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
+                        json=payload,
+                        timeout=(3.0, 8.0),
+                        verify=False,
+                    )
+                    code = r.status_code
+                    if code == 200:
+                        GLOBAL_HOST_BREAKER.mark_ok(host)
+                        self._groq_working_model = cand_model
+                        data = r.json() or {}
+                        raw_txt = (((data.get("choices") or [{}])[0]).get("message") or {}).get("content", "")
+                        r.close()
+                        break
+                    elif code in (400, 404, 429):
+                        err_txt = r.text[:140]
+                        r.close()
+                        print("[XStreamityPVR][SmartFinder] Groq {} HTTP {}: {}".format(cand_model, code, err_txt))
+                        continue
+                    else:
+                        print("[XStreamityPVR][SmartFinder] Groq HTTP {}: {}".format(code, r.text[:140]))
+                        r.close()
+                        break
+                except (requests.exceptions.ConnectTimeout, requests.exceptions.ConnectionError):
+                    GLOBAL_HOST_BREAKER.mark_failed(host, immediate=True)
+                    return results
+                except Exception as e:
+                    print("[XStreamityPVR][SmartFinder] Groq batch error ({}): {}".format(cand_model, e))
+                    continue
+
+        elif provider == AI_PROVIDER_GEMINI:
+            host = "generativelanguage.googleapis.com"
+            origin_tag = "gemini_batch"
+            if GLOBAL_HOST_BREAKER.is_blocked(host):
+                return results
+            try:
+                url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=" + quote(api_key)
+                r = sess.post(
+                    url,
+                    headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
+                    json={
+                        "contents": [{"parts": [{"text": sys_prompt + "\n\n" + user_payload_str}]}],
+                        "generationConfig": {
+                            "temperature": 0.1,
+                            "maxOutputTokens": 1400,
+                            "responseMimeType": "application/json",
+                        },
+                    },
+                    timeout=(3.0, 9.0),
+                    verify=False,
+                )
+                if r.status_code == 200:
+                    GLOBAL_HOST_BREAKER.mark_ok(host)
+                    data = r.json() or {}
+                    parts = (((data.get("candidates") or [{}])[0]).get("content") or {}).get("parts") or []
+                    if parts:
+                        raw_txt = parts[0].get("text", "")
+                else:
+                    print("[XStreamityPVR][SmartFinder] Gemini HTTP {}: {}".format(r.status_code, r.text[:140]))
+                r.close()
+            except (requests.exceptions.ConnectTimeout, requests.exceptions.ConnectionError):
+                GLOBAL_HOST_BREAKER.mark_failed(host, immediate=True)
+                return results
+            except Exception as e:
+                print("[XStreamityPVR][SmartFinder] Gemini batch error:", e)
+                return results
+
+        if not raw_txt:
+            return results
+
+        try:
+            clean_json = re.sub(r"^```json\s*|\s*```$", "", raw_txt.strip(), flags=re.I)
+            parsed = json.loads(clean_json).get("items") or []
+            with self._lock:
+                for p in parsed:
+                    pid = p.get("id")
+                    score_val = None
+                    if p.get("rating") not in (None, ""):
+                        try:
+                            score_val = float(p["rating"])
+                        except (TypeError, ValueError):
+                            score_val = None
+                    res_obj = {
+                        "types": [str(p.get("type", "show")).lower()],
+                        "genres": [str(g).lower() for g in (p.get("genres") or [])],
+                        "score": score_val,
+                        "origin": origin_tag,
+                    }
+                    results[pid] = res_obj
+                    nt = id_to_nt.get(pid)
+                    if nt:
+                        self._ai_batch_cache[nt] = (now, res_obj)
+                self._save_ai_cache()
         except Exception as e:
-            print("[XStreamityPVR][SmartFinder] Groq batch error:", e)
+            print("[XStreamityPVR][SmartFinder] AI JSON parse error:", e)
 
         return results
 

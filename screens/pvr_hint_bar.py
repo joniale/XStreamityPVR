@@ -56,7 +56,7 @@ class PVRHintBar(Screen):
 
     def setHint(self, text):
         txt = str(text or "")
-        self._is_filter = txt.startswith("FILTER ACTIVE:")
+        self._is_filter = txt.startswith(("FILTER ACTIVE:", "FILTER:"))
         try:
             self["hint_text"].setText(txt)
             self["hint_text_flt"].setText(txt)

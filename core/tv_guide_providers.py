@@ -70,6 +70,17 @@ _RE_TRAILING_COUNTRY = re.compile(
     re.IGNORECASE,
 )
 
+# Region-scoped aliases to avoid cross-country collisions (e.g. ES "Tele 5" vs DE "TELE 5")
+_REGIONAL_ALIASES = {
+    "es": {
+        "tele 5": "telecinco",
+        "tele5": "telecinco",
+    },
+    "de": {
+        "tele5": "tele 5",
+    },
+}
+
 _CHANNEL_ALIASES = {
     # Spain (Movistar+ / Koala / TDT / EPGShare / EPG.pw)
     "tve 1": "la 1",
@@ -94,7 +105,6 @@ _CHANNEL_ALIASES = {
     "tve internacional": "tve internacional",
     "a3": "antena 3",
     "antena3": "antena 3",
-    "tele 5": "telecinco",
     "t5": "telecinco",
     "la sexta": "lasexta",
     "laseptima": "lasexta",
@@ -171,7 +181,6 @@ _CHANNEL_ALIASES = {
     "nitro": "nitro",
     "rtl nitro": "nitro",
     "sixx": "sixx",
-    "tele 5": "tele 5",
     "bayerisches fernsehen": "br",
     "br fernsehen": "br",
     "br fernsehen sued": "br",
@@ -243,6 +252,15 @@ def get_tvguide_cache_dir():
     return path
 
 
+def _bundle_region_from_key(bkey):
+    k = str(bkey or "").lower()
+    if k == "es_tdt" or k.endswith("_es"):
+        return "es"
+    if k.endswith("_de") or k.endswith("_at"):
+        return "de"
+    return ""
+
+
 def _strip_accents(text):
     try:
         s = unicodedata.normalize("NFKD", str(text))
@@ -298,7 +316,7 @@ def infer_channel_region(channel_name, fallback_lang="en"):
     de_markers = {
         "das erste", "zdf", "rtl", "sat 1", "prosieben", "kabel eins", "vox",
         "rtl zwei", "zdfneo", "zdfinfo", "3sat", "kika", "phoenix", "wdr", "ndr",
-        "swr", "br", "mdr", "hr", "rbb", "nitro", "sixx", "super rtl",
+        "swr", "br", "mdr", "hr", "rbb", "nitro", "sixx", "super rtl", "tele 5",
     }
     es_markers = {
         "la 1", "la 2", "antena 3", "cuatro", "telecinco", "lasexta", "24 horas",
@@ -459,6 +477,21 @@ class TVGuideRepository:
         ):
             if cand and cand not in target_map:
                 target_map[cand] = val
+
+    def _candidate_keys(self, norm_ch, region=""):
+        keys = []
+        reg_map = _REGIONAL_ALIASES.get(region, {}) if region else {}
+        seeds = [norm_ch]
+        for s in (norm_ch, norm_ch.replace(" ", ""), strip_regional_variant(norm_ch)):
+            mapped = reg_map.get(s)
+            if mapped and mapped not in seeds:
+                seeds.append(mapped)
+        for seed in seeds:
+            stripped = strip_regional_variant(seed)
+            for cand in (seed, seed.replace(" ", ""), stripped, stripped.replace(" ", "")):
+                if cand and cand not in keys:
+                    keys.append(cand)
+        return keys
 
     def _build_fast_index(self, idx):
         aliases = idx.pop("_aliases", {}) if isinstance(idx, dict) else {}
@@ -919,7 +952,6 @@ class TVGuideRepository:
         norm_ch = normalize_channel_name(channel_name)
         if not norm_ch:
             return ""
-        reg_stripped = strip_regional_variant(norm_ch)
         reg = cfg_snap["region"]
         if reg not in ("es", "de"):
             reg = infer_channel_region(channel_name)
@@ -931,8 +963,9 @@ class TVGuideRepository:
             if not bundle:
                 continue
             icons = bundle.get("icons") or {}
-            for cand in (norm_ch, norm_ch.replace(" ", ""), reg_stripped, reg_stripped.replace(" ", "")):
-                if cand and icons.get(cand):
+            b_reg = _bundle_region_from_key(bkey)
+            for cand in self._candidate_keys(norm_ch, region=b_reg):
+                if icons.get(cand):
                     return icons[cand]
         return ""
 
@@ -962,7 +995,8 @@ class TVGuideRepository:
             bundle = self._get_bundle_nonblocking(bkey, allow_initial_sync=False)
             if not bundle:
                 continue
-            entry = self._lookup_in_bundle(bundle, norm_ch, fuzzy=False)
+            b_reg = _bundle_region_from_key(bkey)
+            entry = self._lookup_in_bundle(bundle, norm_ch, fuzzy=False, region=b_reg)
             if not entry or not entry[1]:
                 continue
             evs = entry[1]
@@ -974,27 +1008,21 @@ class TVGuideRepository:
                     break
         return best_evs
 
-    def _lookup_in_bundle(self, bundle, norm_ch, fuzzy=False):
+    def _lookup_in_bundle(self, bundle, norm_ch, fuzzy=False, region=""):
         if not bundle or not norm_ch:
             return None
         fast = bundle["fast"]
-        reg_stripped = strip_regional_variant(norm_ch)
-        for cand in (
-            norm_ch,
-            norm_ch.replace(" ", ""),
-            reg_stripped,
-            reg_stripped.replace(" ", ""),
-        ):
-            if cand:
-                hit = fast.get(cand)
-                if hit:
-                    return hit
+        for cand in self._candidate_keys(norm_ch, region=region):
+            hit = fast.get(cand)
+            if hit:
+                return hit
 
         if not fuzzy:
             return None
 
         raw = bundle["raw"]
-        probe = reg_stripped or norm_ch
+        reg_map = _REGIONAL_ALIASES.get(region, {}) if region else {}
+        probe = reg_map.get(norm_ch) or strip_regional_variant(norm_ch) or norm_ch
         best_k = None
         best_score = 0.0
         for k in raw.keys():
@@ -1056,7 +1084,8 @@ class TVGuideRepository:
                 if not b_pair or not b_pair[0]:
                     continue
                 bundle, src_label = b_pair
-                entry = self._lookup_in_bundle(bundle, norm_ch, fuzzy=False)
+                b_reg = _bundle_region_from_key(bkey)
+                entry = self._lookup_in_bundle(bundle, norm_ch, fuzzy=False, region=b_reg)
                 if not entry:
                     continue
                 cur, nxt = self._pick_now_and_next_bisect(entry, at_ts)
@@ -1098,7 +1127,8 @@ class TVGuideRepository:
             bundle = self._get_bundle_nonblocking(key, allow_initial_sync=allow_initial_sync)
             if not bundle:
                 continue
-            entry = self._lookup_in_bundle(bundle, norm_ch, fuzzy=fuzzy)
+            b_reg = _bundle_region_from_key(key)
+            entry = self._lookup_in_bundle(bundle, norm_ch, fuzzy=fuzzy, region=b_reg)
             if not entry:
                 continue
             cur, nxt = self._pick_now_and_next_bisect(entry, at_ts)

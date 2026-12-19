@@ -1029,6 +1029,10 @@ class RatingsManager:
                     existing_uid_rec["tmdb_score"] = tmdb_info["tmdb_score"]
                 if not existing_uid_rec.get("tmdb_desc") and tmdb_info.get("tmdb_desc"):
                     existing_uid_rec["tmdb_desc"] = tmdb_info["tmdb_desc"]
+                if not existing_uid_rec.get("poster_url") and tmdb_info.get("poster_url"):
+                    existing_uid_rec["poster_url"] = tmdb_info["poster_url"]
+                if not existing_uid_rec.get("backdrop_url") and tmdb_info.get("backdrop_url"):
+                    existing_uid_rec["backdrop_url"] = tmdb_info["backdrop_url"]
                 existing_uid_rec["updated_at"] = time.time()
                 self._save_record(existing_uid_rec, uid)
                 return existing_uid_rec
@@ -1049,9 +1053,18 @@ class RatingsManager:
         existing_shared = self._get_by_cache_key(cache_key) if not force else None
         if existing_shared and self.is_record_sufficient(existing_shared):
             if not include_scrapers or not existing_shared.get("fast_only"):
+                changed = False
                 if "genre_ids" not in existing_shared:
                     existing_shared["genre_ids"] = list(tmdb_info.get("genre_ids", []))
                     existing_shared["genres"] = list(tmdb_info.get("genres", []))
+                    changed = True
+                if not existing_shared.get("poster_url") and tmdb_info.get("poster_url"):
+                    existing_shared["poster_url"] = tmdb_info["poster_url"]
+                    changed = True
+                if not existing_shared.get("backdrop_url") and tmdb_info.get("backdrop_url"):
+                    existing_shared["backdrop_url"] = tmdb_info["backdrop_url"]
+                    changed = True
+                if changed:
                     self._save_record(existing_shared, uid)
                 else:
                     self._link_uid(uid, cache_key)
@@ -1064,6 +1077,10 @@ class RatingsManager:
             if "genre_ids" not in rec:
                 rec["genre_ids"] = list(tmdb_info.get("genre_ids", []))
                 rec["genres"] = list(tmdb_info.get("genres", []))
+            if not rec.get("poster_url") and tmdb_info.get("poster_url"):
+                rec["poster_url"] = tmdb_info["poster_url"]
+            if not rec.get("backdrop_url") and tmdb_info.get("backdrop_url"):
+                rec["backdrop_url"] = tmdb_info["backdrop_url"]
         else:
             rec = {
                 "cache_key": cache_key,
@@ -1075,6 +1092,8 @@ class RatingsManager:
                 "year": canon_year,
                 "genre_ids": list(tmdb_info.get("genre_ids", [])),
                 "genres": list(tmdb_info.get("genres", [])),
+                "poster_url": tmdb_info.get("poster_url", ""),
+                "backdrop_url": tmdb_info.get("backdrop_url", ""),
                 "tmdb_score": tmdb_info.get("tmdb_score"),
                 "tmdb_desc": tmdb_info.get("tmdb_desc", ""),
                 "imdb_score": None,
@@ -1263,6 +1282,10 @@ class RatingsManager:
         tmdb_score = round(float(vote), 1) if vote not in (None, 0, 0.0, "0", "0.0") else None
         overview = str(d.get("overview") or "").strip()
         imdb_id = str((d.get("external_ids") or {}).get("imdb_id") or d.get("imdb_id") or "").strip()
+        poster_path = d.get("poster_path") or ""
+        backdrop_path = d.get("backdrop_path") or ""
+        poster_url = "https://image.tmdb.org/t/p/w400{}".format(poster_path) if poster_path else ""
+        backdrop_url = "https://image.tmdb.org/t/p/w780{}".format(backdrop_path) if backdrop_path else ""
 
         raw_genres = d.get("genres") or []
         genre_ids = [int(g["id"]) for g in raw_genres if isinstance(g, dict) and g.get("id") is not None]
@@ -1284,6 +1307,8 @@ class RatingsManager:
             "year": rel_year,
             "genre_ids": genre_ids,
             "genres": genres,
+            "poster_url": poster_url,
+            "backdrop_url": backdrop_url,
             "tmdb_score": tmdb_score,
             "tmdb_desc": overview,
         }
@@ -1636,34 +1661,8 @@ def restore_active_ratings_screen(session, on_closed=None):
 
 
 def _open_cache_mgmt_dialog(session, mgr):
-    from Screens.MessageBox import MessageBox
-    stats = mgr.get_cache_stats()
-    msg = (
-        "Ratings & Genres Cache Storage Status:\n\n"
-        "• Total cached titles: {records}\n"
-        "• Playlist links: {links}\n"
-        "• Disk space occupied: {size}\n"
-        "• Cache file location:\n  {path}\n\n"
-        "Multi-source ratings + genres use only ~1 KB per title.\n\n"
-        "Are you sure you want to completely PURGE / RESET the entire ratings cache?"
-    ).format(
-        records=stats["records_count"],
-        links=stats["links_count"],
-        size=stats["size_fmt"],
-        path=stats["path"],
-    )
-
-    def _on_confirm(yes):
-        if yes:
-            mgr.clear_cache()
-            session.open(
-                MessageBox,
-                "Ratings & genres cache has been completely purged and reset.",
-                MessageBox.TYPE_INFO,
-                timeout=4,
-            )
-
-    session.openWithCallback(_on_confirm, MessageBox, msg, MessageBox.TYPE_YESNO, default=False)
+    from ..screens.cache_manager_screen import CacheManagerScreen
+    session.open(CacheManagerScreen)
 
 
 def _prompt_after_crawl(session, playlist, media_type, scope_name, items):
@@ -1774,7 +1773,7 @@ def open_recursive_ratings_dialog(session, playlist, media_type, category_name, 
         choices.append(("Select multiple folders ({} categories)...".format(len(visible_cats)), "multi"))
     choices.extend([
         ("Download ratings & genres for ALL visible folders", "all"),
-        ("Ratings Cache Management ({} cached - {})".format(stats["records_count"], stats["size_fmt"]), "cache_mgmt"),
+        ("Cache & Artwork Manager ({} cached - {})".format(stats["records_count"], stats["size_fmt"]), "cache_mgmt"),
         ("Cancel", "cancel"),
     ])
 

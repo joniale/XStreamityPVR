@@ -378,8 +378,6 @@ class EPGGapFiller:
         self._mark_self_injecting(10.0)
         now = int(time.time())
         existing_intervals = self._read_existing_intervals(epgcache, sref_str)
-        is_orphan = not self._channel_needs_gapfill(existing_intervals, now)
-        # Wait: is_orphan is True when channel NEEDS gap-fill
         needs_fill = self._channel_needs_gapfill(existing_intervals, now)
         if not needs_fill:
             return 0, len(existing_intervals), False
