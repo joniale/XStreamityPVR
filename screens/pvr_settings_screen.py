@@ -247,6 +247,7 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         self.fetchRtCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("ratings_fetch_rt", True))))
         self.fetchFaCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("ratings_fetch_fa", True))))
 
+        self.enableOpenViXFinderCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("enable_openvix_live_epg_finder", True))))
         self.enableOpenViXLiveInfoCfg = NoSave(ConfigYesNo(default=bool(self.pvr_cfg.get("enable_openvix_live_info", True))))
         ovix_key_choices = [
             ("stop_live", "STOP Button on Live TV (Idle when no Timeshift - Recommended)"),
@@ -350,6 +351,7 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
 
         self.list = [
             getConfigListEntry("Backup & Restore (Export/Import Playlists, Keys & Plugins):", self.backupActionCfg),
+            getConfigListEntry("[Experimental] Enable Smart Live EPG Finder in OpenViX:", self.enableOpenViXFinderCfg),
             getConfigListEntry("Enable 1-Button Extra EPG Info in OpenViX TV:", self.enableOpenViXLiveInfoCfg),
             getConfigListEntry("OpenViX Extra EPG Info Hotkey (Direct 1-Press):", self.openViXLiveKeyCfg),
             getConfigListEntry("OpenViX Central EPG Gap-Filler (Empty Slots Only):", self.gapFillModeCfg),
@@ -566,6 +568,7 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         )
 
     def save(self):
+        self.pvr_cfg["enable_openvix_live_epg_finder"] = bool(self.enableOpenViXFinderCfg.value)
         self.pvr_cfg["openvix_epg_gapfill_mode"] = self.gapFillModeCfg.value
         self.pvr_cfg["gapfill_interval_hours"] = int(self.gapFillIntervalCfg.value)
         self.pvr_cfg["gapfill_skip_adult"] = bool(self.gapFillSkipAdultCfg.value)

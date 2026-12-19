@@ -66,6 +66,7 @@ DEFAULT_PVR_SETTINGS = {
     "intercept_openvix_iptv_rec": False,
     "enable_openvix_live_info": True,
     "openvix_live_info_key": "stop_live",
+    "enable_openvix_live_epg_finder": True,
     "openvix_epg_gapfill_mode": EPG_GAPFILL_AUTO,
     "gapfill_interval_hours": 6,
     "gapfill_skip_adult": True,

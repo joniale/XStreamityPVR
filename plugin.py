@@ -482,6 +482,26 @@ def open_live_extra_epg_ext(session, **kwargs):
         print("[XStreamityPVR] open_live_extra_epg_ext error:", e)
 
 
+def open_smart_epg_finder_ext(session, **kwargs):
+    try:
+        from .core.pvr_config import get_setting
+        from Screens.MessageBox import MessageBox
+        if not get_setting("enable_openvix_live_epg_finder", True):
+            session.open(
+                MessageBox,
+                "Smart Live EPG Finder is disabled in XStreamityPVR -> PVR Settings.",
+                MessageBox.TYPE_INFO,
+                timeout=4,
+            )
+            return
+        from . import xstreamity_globals as glob
+        from .screens.smart_finder_scope import SmartFinderScopeScreen
+        pl = glob.active_playlist if (glob.active_playlist and glob.active_playlist.get("playlist_info")) else {}
+        session.open(SmartFinderScopeScreen, "live", pl)
+    except Exception as e:
+        print("[XStreamityPVR] open_smart_epg_finder_ext error:", e)
+
+
 # ------------------------------------------------------------------
 # Menus / autostart / boot
 # ------------------------------------------------------------------
@@ -622,6 +642,13 @@ def Plugins(**kwargs):
         fnc=open_live_extra_epg_ext,
         needsRestart=False,
     )
+    smart_finder_ext = PluginDescriptor(
+        name=_("XStreamityPVR: Smart Live EPG Finder"),
+        description=_("Filter Live TV EPG / VOD / Series by show type, genre, and rating (AND/OR)"),
+        where=PluginDescriptor.WHERE_EXTENSIONSMENU,
+        fnc=open_smart_epg_finder_ext,
+        needsRestart=False,
+    )
 
     boot_start = PluginDescriptor(name=pluginname, description=description, where=[PluginDescriptor.WHERE_AUTOSTART, PluginDescriptor.WHERE_SESSIONSTART], fnc=bootstart, needsRestart=True)
 
@@ -631,6 +658,7 @@ def Plugins(**kwargs):
     result.append(extensions_menu)
     result.append(extra_epg_ext)
     result.append(extra_epg_eventinfo)
+    result.append(smart_finder_ext)
 
     if cfg.main.value:
         result.append(main_menu)

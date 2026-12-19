@@ -200,6 +200,7 @@ class XStreamity_MainMenu(Screen):
         if self.playlists_all:
             self.list.extend([
                 [1, _("Playlists")],
+                [13, _("Smart Content Finder (Live / VOD / Series)")],
                 [10, _("EPG Global Search & Schedule")],
                 [11, _("PVR Timers & AutoTimers")],
                 [7, _("Download Queue (PVR)")],
@@ -213,6 +214,7 @@ class XStreamity_MainMenu(Screen):
         else:
             self.list.extend([
                 [3, _("Add Playlist")],
+                [13, _("Smart Content Finder (Live / VOD / Series)")],
                 [12, _("Backup & Restore (Export / Import)")],
                 [11, _("PVR Timers & AutoTimers")],
                 [7, _("Download Queue (PVR)")],
@@ -264,6 +266,29 @@ class XStreamity_MainMenu(Screen):
         from .screens.backup_restore_screen import BackupRestoreScreen
         self.session.openWithCallback(self.start, BackupRestoreScreen)
 
+    def smartFinder(self):
+        from .screens.smart_finder_scope import SmartFinderScopeScreen
+        choices = [
+            ("Live TV EPG (Bouquets / Channels)", "live"),
+            ("VOD Movies (Requires Playlist)", "vod"),
+            ("TV Series (Requires Playlist)", "series"),
+        ]
+
+        def _on_mode(ans):
+            if not ans:
+                return
+            mode = ans[1]
+            if mode == "live":
+                pl = glob.active_playlist if (glob.active_playlist and glob.active_playlist.get("playlist_info")) else (self.playlists_all[0] if self.playlists_all else {})
+                self.session.openWithCallback(self.start, SmartFinderScopeScreen, "live", pl)
+            else:
+                self._pick_playlist_then(
+                    "Select Playlist for Smart Finder ({})".format(mode.upper()),
+                    lambda pl, m=mode: self.session.openWithCallback(self.start, SmartFinderScopeScreen, m, pl),
+                )
+
+        self.session.openWithCallback(_on_mode, ChoiceBox, title="Smart Content Finder - Choose Section", list=choices)
+
     def _pick_playlist_then(self, title, on_chosen):
         if glob.active_playlist and glob.active_playlist.get("playlist_info"):
             on_chosen(glob.active_playlist)
@@ -313,6 +338,8 @@ class XStreamity_MainMenu(Screen):
                 self.timersScreen()
             elif index == 12:
                 self.backupRestore()
+            elif index == 13:
+                self.smartFinder()
 
     def quit(self, data=None):
         try:
@@ -434,6 +461,7 @@ def buildListEntry(index, title):
         10: "playlists.png",
         11: "settings.png",
         12: "settings.png",
+        13: "playlists.png",
     }
 
     png = None

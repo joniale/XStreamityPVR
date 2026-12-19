@@ -281,6 +281,8 @@ class XStreamity_Live_Categories(Screen):
             "2": self.restoreActiveRatings,
             "3": self.openEPGSearch,
             "4": self.openTimersScreen,
+            "7": self.openSmartFinder,
+            "bluelong": self.openSmartFinder,
             "greenlong": self.returnToPlayingFullscreen,
             "subtitleSelection": self.returnToPlayingFullscreen,
             "OKLong": self.returnToPlayingFullscreen,
@@ -317,6 +319,7 @@ class XStreamity_Live_Categories(Screen):
             "2": self.restoreActiveRatings,
             "3": self.openEPGSearch,
             "4": self.openTimersScreen,
+            "bluelong": self.openSmartFinder,
             "greenlong": self.returnToPlayingFullscreen,
             "subtitleSelection": self.returnToPlayingFullscreen,
             "OKLong": self.returnToPlayingFullscreen,
@@ -2503,6 +2506,10 @@ class XStreamity_Live_Categories(Screen):
     def openTimersScreen(self):
         from .screens.timers_screen import TimersScreen
         self.session.open(TimersScreen, glob.active_playlist)
+
+    def openSmartFinder(self):
+        from .screens.smart_finder_scope import SmartFinderScopeScreen
+        self.session.open(SmartFinderScopeScreen, "live", glob.active_playlist)
 
     def openLiveExtraInfo(self):
         if self.level != 2 or not self["main_list"].getCurrent():
