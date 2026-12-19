@@ -193,7 +193,7 @@ class XStreamity_Live_Categories(Screen):
         self.pin = False
 
         self.sortindex = 0
-        self.sortText = _("Sort: A-Z")
+        self.sortText = _("Sort: Original")
 
         self.epgtimeshift = 0
         self.level = 1
@@ -1025,7 +1025,7 @@ class XStreamity_Live_Categories(Screen):
                 self["key_blue"].setText(_("Search"))
 
             if not glob.nextlist[-1]["sort"]:
-                self.sortText = _("Sort: A-Z")
+                self.sortText = _("Sort: Original")
                 glob.nextlist[-1]["sort"] = self.sortText
 
             self["key_yellow"].setText(_(glob.nextlist[-1]["sort"]))
@@ -1508,19 +1508,47 @@ class XStreamity_Live_Categories(Screen):
         self.selectedlist.setIndex(0)
         self.selectionChanged()
 
+    def _clean_alpha_key(self, text):
+        import unicodedata
+        try:
+            s = unicodedata.normalize("NFKD", str(text or "")).encode("ascii", "ignore").decode("ascii").lower()
+        except Exception:
+            s = str(text or "").lower()
+        s = re.sub(r"^[^a-z0-9]+", "", s).strip()
+        return s
+
+    def _apply_live_sort_list(self, activelist, sort_mode):
+        rows = list(activelist)
+        if sort_mode in (_("Sort: A-Z"), _("Sort: Z-A")):
+            letters = [x for x in rows if (self._clean_alpha_key(x[1])[:1] or "").isalpha()]
+            others = [x for x in rows if not (self._clean_alpha_key(x[1])[:1] or "").isalpha()]
+            letters.sort(key=lambda x: self._clean_alpha_key(x[1]), reverse=(sort_mode == _("Sort: Z-A")))
+            others.sort(key=lambda x: self._clean_alpha_key(x[1]))
+            return letters + others
+        if sort_mode == _("Sort: Added") and self.level != 1:
+            def _added_int(x):
+                try:
+                    return int(str(x[5] or "0").strip())
+                except Exception:
+                    return 0
+            rows.sort(key=lambda x: (-_added_int(x), self._clean_alpha_key(x[1])))
+            return rows
+        rows.sort(key=lambda x: x[0], reverse=False)
+        return rows
+
     def sort(self):
         if debugs:
             print("*** sort ***")
 
-        current_sort = self["key_yellow"].getText()
-        if not current_sort:
+        cur_label = self["key_yellow"].getText()
+        if not cur_label:
             return
 
         if glob.nextlist[-1]["filter"]:
             activelist = glob.originalChannelList1[:] if self.level == 1 else glob.originalChannelList2[:]
             activelist = [channel for channel in activelist if str(self.filterresult).lower() in str(channel[1]).lower()]
         else:
-            activelist = self.list1 if self.level == 1 else self.list2
+            activelist = self.list1[:] if self.level == 1 else self.list2[:]
 
         sortlist = [_("Sort: A-Z"), _("Sort: Z-A")]
         if self.level == 1:
@@ -1528,38 +1556,22 @@ class XStreamity_Live_Categories(Screen):
         else:
             sortlist.extend([_("Sort: Added"), _("Sort: Original")])
 
-        for index, item in enumerate(sortlist):
-            if str(item) == str(self.sortText):
-                self.sortindex = index
-                break
+        cur_idx = sortlist.index(cur_label) if cur_label in sortlist else 0
+        next_idx = (cur_idx + 1) % len(sortlist)
+        target_sort = sortlist[next_idx]
+        self.sortindex = next_idx
 
-        if self["main_list"].getCurrent():
-            self["main_list"].setIndex(0)
-
-        if current_sort == _("Sort: A-Z"):
-            activelist.sort(key=lambda x: x[1].lower(), reverse=False)
-
-        elif current_sort == _("Sort: Z-A"):
-            activelist.sort(key=lambda x: x[1].lower(), reverse=True)
-
-        elif current_sort == _("Sort: Added"):
-            if self.level != 1:
-                activelist.sort(key=lambda x: x[1].lower(), reverse=False)
-                activelist.sort(key=lambda x: (x[5] or ""), reverse=True)
-
-        elif current_sort == _("Sort: Original"):
-            activelist.sort(key=lambda x: x[0], reverse=False)
-
-        next_sort_type = next(islice(cycle(sortlist), self.sortindex + 1, None))
-        self.sortText = str(next_sort_type)
-
+        sorted_list = self._apply_live_sort_list(activelist, target_sort)
+        self.sortText = str(target_sort)
         self["key_yellow"].setText(self.sortText)
-        glob.nextlist[-1]["sort"] = self["key_yellow"].getText()
+        glob.nextlist[-1]["sort"] = self.sortText
+        glob.nextlist[-1]["index"] = 0
+        glob.currentchannellistindex = 0
 
         if self.level == 1:
-            self.list1 = activelist
+            self.list1 = sorted_list
         else:
-            self.list2 = activelist
+            self.list2 = sorted_list
 
         self.buildLists()
 
@@ -1629,8 +1641,8 @@ class XStreamity_Live_Categories(Screen):
                 self.session.openWithCallback(self.search, MessageBox, _("No results found."), type=MessageBox.TYPE_ERROR, timeout=5)
             else:
                 self._pre_search_sort = self["key_yellow"].getText()
-                activelist.sort(key=lambda x: x[1].lower(), reverse=False)
-                self.sortText = _("Sort: Z-A")
+                activelist = self._apply_live_sort_list(activelist, _("Sort: A-Z"))
+                self.sortText = _("Sort: A-Z")
                 glob.nextlist[-1]["sort"] = self.sortText
 
                 if self.level == 1:
@@ -1758,7 +1770,7 @@ class XStreamity_Live_Categories(Screen):
                     self["category_actions"].setEnabled(False)
                     self["channel_actions"].setEnabled(True)
                     self["menu_actions"].setEnabled(False)
-                    self["key_yellow"].setText(_("Sort: A-Z"))
+                    self["key_yellow"].setText(_("Sort: Original"))
 
                     glob.nextlist.append({"next_url": next_url, "index": 0, "level": self.level, "sort": self["key_yellow"].getText(), "filter": ""})
 

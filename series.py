@@ -834,79 +834,100 @@ class XStreamity_Series_Categories(Screen):
         self.getSortOrder()
         self.buildLists()
 
+    def _clean_alpha_key(self, text):
+        try:
+            s = unicodedata.normalize("NFKD", str(text or "")).encode("ascii", "ignore").decode("ascii").lower()
+        except Exception:
+            s = str(text or "").lower()
+        s = re.sub(r"^[^a-z0-9]+", "", s).strip()
+        return s
+
+    def _extract_series_year_int(self, row, rec_map):
+        cands = []
+        rec = rec_map.get("series:" + str(row[2])) if rec_map else None
+        if rec and rec.get("year"):
+            cands.append(str(rec["year"]))
+        if len(row) > 14 and row[14]:
+            cands.append(str(row[14]))
+        if len(row) > 8 and row[8]:
+            cands.append(str(row[8]))
+        if len(row) > 1 and row[1]:
+            matches = re.findall(r"\b(18\d{2}|19\d{2}|20\d{2})\b", str(row[1]))
+            if matches:
+                cands.append(matches[-1])
+        for c in cands:
+            m = re.search(r"\b(18\d{2}|19\d{2}|20\d{2})\b", c)
+            if m:
+                y = int(m.group(1))
+                if 1888 <= y <= 2035:
+                    return y
+        return 0
+
+    def _apply_series_sort_list(self, activelist, sort_mode):
+        rows = list(activelist)
+        if sort_mode in (_("Sort: A-Z"), _("Sort: Z-A")):
+            letters = [x for x in rows if (self._clean_alpha_key(x[1])[:1] or "").isalpha()]
+            others = [x for x in rows if not (self._clean_alpha_key(x[1])[:1] or "").isalpha()]
+            letters.sort(key=lambda x: self._clean_alpha_key(x[1]), reverse=(sort_mode == _("Sort: Z-A")))
+            others.sort(key=lambda x: self._clean_alpha_key(x[1]))
+            return letters + others
+        if sort_mode == _("Sort: Added") and self.level >= 2:
+            def _added_int(x):
+                try:
+                    return int(str(x[10] or "0").strip())
+                except Exception:
+                    return 0
+            rows.sort(key=lambda x: (-_added_int(x), self._clean_alpha_key(x[1])))
+            return rows
+        if sort_mode == _("Sort: Year") and self.level == 2:
+            from .core.ratings_manager import RatingsManager
+            rec_map = RatingsManager.get_instance().get_records_for_uids(["series:" + str(x[2]) for x in rows])
+            rows.sort(key=lambda x: (0 if self._extract_series_year_int(x, rec_map) > 0 else 1, -self._extract_series_year_int(x, rec_map), self._clean_alpha_key(x[1])))
+            return rows
+        if sort_mode in (_("Sort: Rating Hi"), _("Sort: Rating Lo")) and self.level == 2:
+            from .core.pvr_config import get_setting
+            from .core.ratings_manager import RatingsManager
+            rm = RatingsManager.get_instance()
+            r_src = str(get_setting("rating_source", "tmdb") or "tmdb")
+            rec_map = rm.get_records_for_uids(["series:" + str(x[2]) for x in rows])
+            desc = (sort_mode == _("Sort: Rating Hi"))
+            rows.sort(key=lambda x: rm.sort_key_for_score(rec_map.get("series:" + str(x[2])), r_src, x[1], descending=desc))
+            return rows
+        rows.sort(key=lambda x: x[0], reverse=False)
+        return rows
+
     def getSortOrder(self):
         if debugs:
             print("*** getSortOrder ***")
 
         if self.level == 1:
-            self.sortText = cfg.seriescategoryorder.value
             sortlist = [_("Sort: A-Z"), _("Sort: Z-A"), _("Sort: Original")]
+            current_sort = cfg.seriescategoryorder.value or _("Sort: Original")
             activelist = self.list1
         elif self.level == 2:
-            self.sortText = cfg.seriesorder.value
             sortlist = [_("Sort: A-Z"), _("Sort: Z-A"), _("Sort: Added"), _("Sort: Year"), _("Sort: Original"), _("Sort: Rating Hi"), _("Sort: Rating Lo")]
+            saved_sort = glob.nextlist[-1].get("sort", "")
+            current_sort = saved_sort if saved_sort else (cfg.seriesorder.value or _("Sort: Original"))
             activelist = self.list2
         else:
+            self.sortText = _("Sort: Original")
+            self["key_yellow"].setText(self.sortText)
+            glob.nextlist[-1]["sort"] = self.sortText
             return
 
-        current_sort = self.sortText
+        if current_sort not in sortlist:
+            current_sort = _("Sort: Original")
 
-        if not current_sort:
-            return
-
-        self.sortindex = 0
-
-        for index, item in enumerate(sortlist):
-            if str(item) == str(self.sortText):
-                self.sortindex = index
-                break
-
-        if self["main_list"].getCurrent():
-            self["main_list"].setIndex(0)
-
-        if current_sort == _("Sort: A-Z"):
-            activelist.sort(key=lambda x: x[1].lower(), reverse=False)
-
-        elif current_sort == _("Sort: Z-A"):
-            activelist.sort(key=lambda x: x[1].lower(), reverse=True)
-
-        elif current_sort == _("Sort: Added"):
-            activelist.sort(key=lambda x: x[1].lower(), reverse=False)
-            activelist.sort(key=lambda x: (x[10] or ""), reverse=True)
-
-        elif current_sort == _("Sort: Year"):
-            activelist.sort(key=lambda x: x[1].lower(), reverse=False)
-            activelist.sort(key=lambda x: (x[14] or ""), reverse=True)
-
-        elif current_sort in (_("Sort: Rating Hi"), _("Sort: Rating Lo")) and self.level == 2:
-            from .core.pvr_config import get_setting
-            from .core.ratings_manager import RatingsManager
-            rm = RatingsManager.get_instance()
-            r_src = str(get_setting("rating_source", "tmdb") or "tmdb")
-            rec_map = rm.get_records_for_uids(["series:" + str(x[2]) for x in activelist])
-            desc = (current_sort == _("Sort: Rating Hi"))
-            activelist.sort(key=lambda x: rm.sort_key_for_score(rec_map.get("series:" + str(x[2])), r_src, x[1], descending=desc))
-
-        elif current_sort == _("Sort: Original"):
-            activelist.sort(key=lambda x: x[0], reverse=False)
-
-        next_sort_type = next(islice(cycle(sortlist), self.sortindex + 1, None))
-        self.sortText = str(next_sort_type)
-
+        self.sortindex = sortlist.index(current_sort)
+        self.sortText = str(current_sort)
         self["key_yellow"].setText(self.sortText)
-        glob.nextlist[-1]["sort"] = self["key_yellow"].getText()
+        glob.nextlist[-1]["sort"] = self.sortText
 
+        sorted_list = self._apply_series_sort_list(activelist, current_sort)
         if self.level == 1:
-            self.list1 = activelist
-
+            self.list1 = sorted_list
         elif self.level == 2:
-            self.list2 = activelist
-
-        elif self.level == 3:
-            self.list3 = activelist
-
-        elif self.level == 4:
-            self.list4 = activelist
+            self.list2 = sorted_list
 
     def buildLists(self):
         if debugs:
@@ -3018,8 +3039,8 @@ class XStreamity_Series_Categories(Screen):
         if debugs:
             print("*** sort ***")
 
-        current_sort = self["key_yellow"].getText()
-        if not current_sort:
+        cur_label = self["key_yellow"].getText()
+        if not cur_label:
             return
 
         if glob.nextlist[-1]["filter"]:
@@ -3036,69 +3057,45 @@ class XStreamity_Series_Categories(Screen):
                 activelist = self._filterListByGenres(activelist)
         else:
             if self.level == 1:
-                activelist = self.list1
+                activelist = self.list1[:]
             elif self.level == 2:
-                activelist = self.list2
+                activelist = self.list2[:]
             elif self.level == 3:
-                activelist = self.list3
+                activelist = self.list3[:]
             elif self.level == 4:
-                activelist = self.list4
+                activelist = self.list4[:]
 
         if self.level == 1:
             sortlist = [_("Sort: A-Z"), _("Sort: Z-A"), _("Sort: Original")]
-
         elif self.level == 2:
             sortlist = [_("Sort: A-Z"), _("Sort: Z-A"), _("Sort: Added"), _("Sort: Year"), _("Sort: Original"), _("Sort: Rating Hi"), _("Sort: Rating Lo")]
         else:
             sortlist = [_("Sort: A-Z"), _("Sort: Z-A"), _("Sort: Added"), _("Sort: Original")]
 
-        self.sortindex = 0
-        for index, item in enumerate(sortlist):
-            if str(item) == str(self.sortText):
-                self.sortindex = index
-                break
+        cur_idx = sortlist.index(cur_label) if cur_label in sortlist else 0
+        next_idx = (cur_idx + 1) % len(sortlist)
+        target_sort = sortlist[next_idx]
+        self.sortindex = next_idx
 
-        if self["main_list"].getCurrent():
-            self["main_list"].setIndex(0)
-
-        if current_sort == _("Sort: A-Z"):
-            activelist.sort(key=lambda x: x[1].lower(), reverse=False)
-
-        elif current_sort == _("Sort: Z-A"):
-            activelist.sort(key=lambda x: x[1].lower(), reverse=True)
-
-        elif current_sort == _("Sort: Added"):
-            activelist.sort(key=lambda x: x[1].lower(), reverse=False)
-            activelist.sort(key=lambda x: (x[10] or ""), reverse=True)
-
-        elif current_sort == _("Sort: Year"):
-            activelist.sort(key=lambda x: x[1].lower(), reverse=False)
-            activelist.sort(key=lambda x: (x[14] or ""), reverse=True)
-
-        elif current_sort in (_("Sort: Rating Hi"), _("Sort: Rating Lo")) and self.level == 2:
-            self._handleRatingSort(activelist, descending=(current_sort == _("Sort: Rating Hi")), sortlist=sortlist)
+        if target_sort in (_("Sort: Rating Hi"), _("Sort: Rating Lo")) and self.level == 2:
+            self._handleRatingSort(activelist, descending=(target_sort == _("Sort: Rating Hi")), sortlist=sortlist)
             return
 
-        elif current_sort == _("Sort: Original"):
-            activelist.sort(key=lambda x: x[0], reverse=False)
-
-        next_sort_type = next(islice(cycle(sortlist), self.sortindex + 1, None))
-        self.sortText = str(next_sort_type)
-
+        sorted_list = self._apply_series_sort_list(activelist, target_sort)
+        self.sortText = str(target_sort)
         self["key_yellow"].setText(self.sortText)
-        glob.nextlist[-1]["sort"] = self["key_yellow"].getText()
+        glob.nextlist[-1]["sort"] = self.sortText
+        glob.nextlist[-1]["index"] = 0
+        glob.currentchannellistindex = 0
 
         if self.level == 1:
-            self.list1 = activelist
-
+            self.list1 = sorted_list
         elif self.level == 2:
-            self.list2 = activelist
-
+            self.list2 = sorted_list
         elif self.level == 3:
-            self.list3 = activelist
-
+            self.list3 = sorted_list
         elif self.level == 4:
-            self.list4 = activelist
+            self.list4 = sorted_list
 
         self.buildLists()
 
@@ -3147,8 +3144,8 @@ class XStreamity_Series_Categories(Screen):
                 self.session.openWithCallback(self.search, MessageBox, _("No results found."), type=MessageBox.TYPE_ERROR, timeout=5)
             else:
                 self._pre_search_sort = self["key_yellow"].getText()
-                activelist.sort(key=lambda x: x[1].lower(), reverse=False)
-                self.sortText = _("Sort: Z-A")
+                activelist = self._apply_series_sort_list(activelist, _("Sort: A-Z"))
+                self.sortText = _("Sort: A-Z")
                 glob.nextlist[-1]["sort"] = self.sortText
 
                 if self.level == 1:
@@ -3280,7 +3277,7 @@ class XStreamity_Series_Categories(Screen):
                     self["channel_actions"].setEnabled(True)
                     self["menu_actions"].setEnabled(False)
 
-                    self["key_yellow"].setText(_("Sort: A-Z"))
+                    self["key_yellow"].setText(cfg.seriesorder.value or _("Sort: Original"))
 
                     glob.nextlist.append({"next_url": next_url, "index": 0, "level": self.level, "sort": self["key_yellow"].getText(), "filter": ""})
 
@@ -3322,7 +3319,7 @@ class XStreamity_Series_Categories(Screen):
                     self["category_actions"].setEnabled(False)
                     self["channel_actions"].setEnabled(True)
                     self["menu_actions"].setEnabled(False)
-                    self["key_yellow"].setText(_("Sort: A-Z"))
+                    self["key_yellow"].setText(_("Sort: Original"))
 
                     glob.nextlist.append({"next_url": next_url, "index": 0, "level": self.level, "sort": self["key_yellow"].getText(), "filter": ""})
 
@@ -3341,7 +3338,7 @@ class XStreamity_Series_Categories(Screen):
                     self["channel_actions"].setEnabled(True)
                     self["menu_actions"].setEnabled(False)
 
-                    self["key_yellow"].setText(_("Sort: A-Z"))
+                    self["key_yellow"].setText(_("Sort: Original"))
                     glob.nextlist.append({"next_url": next_url, "index": 0, "level": self.level, "sort": self["key_yellow"].getText(), "filter": ""})
                     self.createSetup()
                 else:
@@ -3906,11 +3903,7 @@ class XStreamity_Series_Categories(Screen):
         rec_map = rm.get_records_for_uids(["series:" + str(x[2]) for x in activelist])
         activelist.sort(key=lambda x: rm.sort_key_for_score(rec_map.get("series:" + str(x[2])), r_src, x[1], descending=descending))
         self.list2 = activelist
-        if advance_sort and sortlist:
-            next_sort_type = next(islice(cycle(sortlist), self.sortindex + 1, None))
-            self.sortText = str(next_sort_type)
-        else:
-            self.sortText = _("Sort: Rating Lo") if descending else _("Sort: A-Z")
+        self.sortText = _("Sort: Rating Hi") if descending else _("Sort: Rating Lo")
         self["key_yellow"].setText(self.sortText)
         glob.nextlist[-1]["sort"] = self.sortText
         glob.nextlist[-1]["index"] = 0

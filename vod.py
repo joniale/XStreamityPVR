@@ -816,71 +816,94 @@ class XStreamity_Vod_Categories(Screen):
         self.getSortOrder()
         self.buildLists()
 
+    def _clean_alpha_key(self, text):
+        try:
+            s = unicodedata.normalize("NFKD", str(text or "")).encode("ascii", "ignore").decode("ascii").lower()
+        except Exception:
+            s = str(text or "").lower()
+        s = re.sub(r"^[^a-z0-9]+", "", s).strip()
+        return s
+
+    def _extract_vod_year_int(self, row, rec_map):
+        cands = []
+        rec = rec_map.get("vod:" + str(row[2])) if rec_map else None
+        if rec and rec.get("year"):
+            cands.append(str(rec["year"]))
+        if len(row) > 9 and row[9]:
+            cands.append(str(row[9]))
+        if len(row) > 1 and row[1]:
+            matches = re.findall(r"\b(18\d{2}|19\d{2}|20\d{2})\b", str(row[1]))
+            if matches:
+                cands.append(matches[-1])
+        for c in cands:
+            m = re.search(r"\b(18\d{2}|19\d{2}|20\d{2})\b", c)
+            if m:
+                y = int(m.group(1))
+                if 1888 <= y <= 2035:
+                    return y
+        return 0
+
+    def _apply_vod_sort_list(self, activelist, sort_mode):
+        rows = list(activelist)
+        if sort_mode in (_("Sort: A-Z"), _("Sort: Z-A")):
+            letters = [x for x in rows if (self._clean_alpha_key(x[1])[:1] or "").isalpha()]
+            others = [x for x in rows if not (self._clean_alpha_key(x[1])[:1] or "").isalpha()]
+            letters.sort(key=lambda x: self._clean_alpha_key(x[1]), reverse=(sort_mode == _("Sort: Z-A")))
+            others.sort(key=lambda x: self._clean_alpha_key(x[1]))
+            return letters + others
+        if sort_mode == _("Sort: Added") and self.level == 2:
+            def _added_int(x):
+                try:
+                    return int(str(x[4] or "0").strip())
+                except Exception:
+                    return 0
+            rows.sort(key=lambda x: (-_added_int(x), self._clean_alpha_key(x[1])))
+            return rows
+        if sort_mode == _("Sort: Year") and self.level == 2:
+            from .core.ratings_manager import RatingsManager
+            rec_map = RatingsManager.get_instance().get_records_for_uids(["vod:" + str(x[2]) for x in rows])
+            rows.sort(key=lambda x: (0 if self._extract_vod_year_int(x, rec_map) > 0 else 1, -self._extract_vod_year_int(x, rec_map), self._clean_alpha_key(x[1])))
+            return rows
+        if sort_mode in (_("Sort: Rating Hi"), _("Sort: Rating Lo")) and self.level == 2:
+            from .core.pvr_config import get_setting
+            from .core.ratings_manager import RatingsManager
+            rm = RatingsManager.get_instance()
+            r_src = str(get_setting("rating_source", "tmdb") or "tmdb")
+            rec_map = rm.get_records_for_uids(["vod:" + str(x[2]) for x in rows])
+            desc = (sort_mode == _("Sort: Rating Hi"))
+            rows.sort(key=lambda x: rm.sort_key_for_score(rec_map.get("vod:" + str(x[2])), r_src, x[1], descending=desc))
+            return rows
+        rows.sort(key=lambda x: x[0], reverse=False)
+        return rows
+
     def getSortOrder(self):
         if debugs:
             print("*** getSortOrder ***")
 
         if self.level == 1:
-            self.sortText = cfg.vodcategoryorder.value
             sortlist = [_("Sort: A-Z"), _("Sort: Z-A"), _("Sort: Original")]
+            current_sort = cfg.vodcategoryorder.value or _("Sort: Original")
             activelist = self.list1
         else:
-            # Use the saved sort if already set, otherwise fall back to config
-            saved_sort = glob.nextlist[-1].get("sort", "")
-            self.sortText = saved_sort if saved_sort else cfg.vodstreamorder.value
             sortlist = [_("Sort: A-Z"), _("Sort: Z-A"), _("Sort: Added"), _("Sort: Year"), _("Sort: Original"), _("Sort: Rating Hi"), _("Sort: Rating Lo")]
+            saved_sort = glob.nextlist[-1].get("sort", "")
+            current_sort = saved_sort if saved_sort else (cfg.vodstreamorder.value or _("Sort: Original"))
             activelist = self.list2
 
-        current_sort = self.sortText
+        if current_sort not in sortlist:
+            current_sort = _("Sort: Original")
 
-        if not current_sort:
-            return
-
-        for index, item in enumerate(sortlist):
-            if str(item) == str(self.sortText):
-                self.sortindex = index
-                break
-
-        if self["main_list"].getCurrent():
-            self["main_list"].setIndex(0)
-
-        if current_sort == _("Sort: A-Z"):
-            activelist.sort(key=lambda x: x[1].lower(), reverse=False)
-
-        elif current_sort == _("Sort: Z-A"):
-            activelist.sort(key=lambda x: x[1].lower(), reverse=True)
-
-        elif current_sort == _("Sort: Added"):
-            activelist.sort(key=lambda x: x[1].lower(), reverse=False)
-            activelist.sort(key=lambda x: (x[4] or ""), reverse=True)
-
-        elif current_sort == _("Sort: Year"):
-            activelist.sort(key=lambda x: x[1].lower(), reverse=False)
-            activelist.sort(key=lambda x: (x[9] or ""), reverse=True)
-
-        elif current_sort in (_("Sort: Rating Hi"), _("Sort: Rating Lo")) and self.level == 2:
-            from .core.pvr_config import get_setting
-            from .core.ratings_manager import RatingsManager
-            rm = RatingsManager.get_instance()
-            r_src = str(get_setting("rating_source", "tmdb") or "tmdb")
-            rec_map = rm.get_records_for_uids(["vod:" + str(x[2]) for x in activelist])
-            desc = (current_sort == _("Sort: Rating Hi"))
-            activelist.sort(key=lambda x: rm.sort_key_for_score(rec_map.get("vod:" + str(x[2])), r_src, x[1], descending=desc))
-
-        elif current_sort == _("Sort: Original"):
-            activelist.sort(key=lambda x: x[0], reverse=False)
-
-        next_sort_type = next(islice(cycle(sortlist), self.sortindex + 1, None))
-        self.sortText = str(next_sort_type)
-
+        # Keep button label matching the ACTUAL active sort mode (WYSIWYG)
+        self.sortindex = sortlist.index(current_sort)
+        self.sortText = str(current_sort)
         self["key_yellow"].setText(self.sortText)
-        glob.nextlist[-1]["sort"] = self["key_yellow"].getText()
+        glob.nextlist[-1]["sort"] = self.sortText
 
+        sorted_list = self._apply_vod_sort_list(activelist, current_sort)
         if self.level == 1:
-            self.list1 = activelist
+            self.list1 = sorted_list
         else:
-            self.list2 = activelist
-        self.sortindex = 0
+            self.list2 = sorted_list
 
     def buildLists(self):
         if debugs:
@@ -2615,8 +2638,8 @@ class XStreamity_Vod_Categories(Screen):
         if debugs:
             print("*** sort ***")
 
-        current_sort = self["key_yellow"].getText()
-        if not current_sort:
+        cur_label = self["key_yellow"].getText()
+        if not cur_label:
             return
 
         if glob.nextlist[-1]["filter"]:
@@ -2625,52 +2648,33 @@ class XStreamity_Vod_Categories(Screen):
             if self.level == 2 and getattr(self, "_active_genre_filters", None):
                 activelist = self._filterListByGenres(activelist)
         else:
-            activelist = self.list1 if self.level == 1 else self.list2
+            activelist = self.list1[:] if self.level == 1 else self.list2[:]
 
         if self.level == 1:
             sortlist = [_("Sort: A-Z"), _("Sort: Z-A"), _("Sort: Original")]
         else:
             sortlist = [_("Sort: A-Z"), _("Sort: Z-A"), _("Sort: Added"), _("Sort: Year"), _("Sort: Original"), _("Sort: Rating Hi"), _("Sort: Rating Lo")]
 
-        for index, item in enumerate(sortlist):
-            if str(item) == str(self.sortText):
-                self.sortindex = index
-                break
+        cur_idx = sortlist.index(cur_label) if cur_label in sortlist else 0
+        next_idx = (cur_idx + 1) % len(sortlist)
+        target_sort = sortlist[next_idx]
+        self.sortindex = next_idx
 
-        if self["main_list"].getCurrent():
-            self["main_list"].setIndex(0)
-
-        if current_sort == _("Sort: A-Z"):
-            activelist.sort(key=lambda x: x[1].lower(), reverse=False)
-
-        elif current_sort == _("Sort: Z-A"):
-            activelist.sort(key=lambda x: x[1].lower(), reverse=True)
-
-        elif current_sort == _("Sort: Added"):
-            activelist.sort(key=lambda x: x[1].lower(), reverse=False)
-            activelist.sort(key=lambda x: (x[4] or ""), reverse=True)
-
-        elif current_sort == _("Sort: Year"):
-            activelist.sort(key=lambda x: x[1].lower(), reverse=False)
-            activelist.sort(key=lambda x: (x[9] or ""), reverse=True)
-
-        elif current_sort in (_("Sort: Rating Hi"), _("Sort: Rating Lo")) and self.level == 2:
-            self._handleRatingSort(activelist, descending=(current_sort == _("Sort: Rating Hi")), sortlist=sortlist)
+        if target_sort in (_("Sort: Rating Hi"), _("Sort: Rating Lo")) and self.level == 2:
+            self._handleRatingSort(activelist, descending=(target_sort == _("Sort: Rating Hi")), sortlist=sortlist)
             return
 
-        elif current_sort == _("Sort: Original"):
-            activelist.sort(key=lambda x: x[0], reverse=False)
-
-        next_sort_type = next(islice(cycle(sortlist), self.sortindex + 1, None))
-        self.sortText = str(next_sort_type)
-
+        sorted_list = self._apply_vod_sort_list(activelist, target_sort)
+        self.sortText = str(target_sort)
         self["key_yellow"].setText(self.sortText)
-        glob.nextlist[-1]["sort"] = self["key_yellow"].getText()
+        glob.nextlist[-1]["sort"] = self.sortText
+        glob.nextlist[-1]["index"] = 0
+        glob.currentchannellistindex = 0
 
         if self.level == 1:
-            self.list1 = activelist
+            self.list1 = sorted_list
         else:
-            self.list2 = activelist
+            self.list2 = sorted_list
 
         self.buildLists()
 
@@ -2741,8 +2745,8 @@ class XStreamity_Vod_Categories(Screen):
                 self.session.openWithCallback(self.search, MessageBox, _("No results found."), type=MessageBox.TYPE_ERROR, timeout=5)
             else:
                 self._pre_search_sort = self["key_yellow"].getText()
-                activelist.sort(key=lambda x: x[1].lower(), reverse=False)
-                self.sortText = _("Sort: Z-A")
+                activelist = self._apply_vod_sort_list(activelist, _("Sort: A-Z"))
+                self.sortText = _("Sort: A-Z")
                 glob.nextlist[-1]["sort"] = self.sortText
 
                 if self.level == 1:
@@ -3386,11 +3390,7 @@ class XStreamity_Vod_Categories(Screen):
         rec_map = rm.get_records_for_uids(["vod:" + str(x[2]) for x in activelist])
         activelist.sort(key=lambda x: rm.sort_key_for_score(rec_map.get("vod:" + str(x[2])), r_src, x[1], descending=descending))
         self.list2 = activelist
-        if advance_sort and sortlist:
-            next_sort_type = next(islice(cycle(sortlist), self.sortindex + 1, None))
-            self.sortText = str(next_sort_type)
-        else:
-            self.sortText = _("Sort: Rating Lo") if descending else _("Sort: A-Z")
+        self.sortText = _("Sort: Rating Hi") if descending else _("Sort: Rating Lo")
         self["key_yellow"].setText(self.sortText)
         glob.nextlist[-1]["sort"] = self.sortText
         glob.nextlist[-1]["index"] = 0
