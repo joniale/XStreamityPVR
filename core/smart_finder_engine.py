@@ -66,6 +66,12 @@ RATING_THRESHOLDS = [
 LIVE_SEARCH_TTL_SEC = 180.0   # 3 minutes
 VOD_SEARCH_TTL_SEC = 600.0    # 10 minutes
 
+_RE_CH_PREFIX = re.compile(r"^(?:\[[^\]]+\]|\([^\)]+\)|[a-z]{2,4}\s*[\|\:\-\/]+\s*)+", re.IGNORECASE)
+_RE_CH_QUALITY = re.compile(
+    r"\b(?:uhd|4k|8k|fhd|hd|sd|hevc|h265|h\.?265|h264|h\.?264|raw|vip|backup|alt|live|\d+fps|de|es|at|ch|uk|us)\b",
+    re.IGNORECASE,
+)
+
 _RE_SERIES_SIGNS = re.compile(
     r"\b(?:s\d{1,2}\s*[.\-_x/]?\s*e\d{1,3}|t\d{1,2}\s*[.\-_x/]?\s*[ec]\d{1,3}|\d{1,2}\s*[x×]\s*\d{1,3}|"
     r"temporada|staffel|folge|episodio|cap[ií]tulo|cap\.?|e\d{1,4}\s+folge)\b",
@@ -115,6 +121,49 @@ _GENRE_KEYWORDS_ES_DE = {
     "western": ("western", "oeste", "vaqueros", "cowboy"),
     "reality": ("reality", "concurso", "talent", "show", "supervivientes", "gran hermano", "masterchef", "duell"),
 }
+
+
+def normalize_channel_base(ch_name):
+    """
+    Strip quality/country tags so SD/HD/FHD/UHD/HEVC variants of the same channel
+    share a single relational key (e.g. 'RTL Zwei FHD DE' -> 'rtl zwei').
+    """
+    s = str(ch_name or "").strip()
+    if not s:
+        return ""
+    s = _RE_CH_PREFIX.sub("", s)
+    s = _RE_CH_QUALITY.sub(" ", s)
+    s = re.sub(r"[^a-z0-9\s]+", " ", s.lower())
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def duration_bucket(dur_sec):
+    """Classify event duration into coarse buckets for memoization & collision safety."""
+    d = int(dur_sec or 0)
+    if d <= 0:
+        return "unk"
+    if d < 900:
+        return "short"      # < 15 min
+    if d < 4200:
+        return "episode"    # 15 - 69 min
+    return "movie"          # >= 70 min
+
+
+def is_duration_compatible(dur_sec, kind_group):
+    """Guard against homonym collisions (e.g. 8-min short or 30-min news matching a 2h movie)."""
+    d = int(dur_sec or 0)
+    if d <= 0:
+        return True
+    if kind_group == "movie":
+        return d >= 3600    # >= 60 min
+    if kind_group == "tv":
+        return d <= 9000    # <= 150 min
+    return True
+
+
+def _fast_unescape(text):
+    s = str(text or "")
+    return html.unescape(s) if "&" in s else s
 
 
 class SmartFinderEngine:
@@ -210,6 +259,19 @@ class SmartFinderEngine:
     def _title_cache_key(self, title):
         return normalize_compare(clean_iptv_title(str(title or "")))
 
+    def snapshot_ai_cache(self):
+        """
+        Return a lock-free, syscall-free snapshot {norm_clean_title: dict_result}
+        for tight scanning loops (eliminates per-event stat()/makedirs() overhead).
+        """
+        self._sync_ai_cache_path()
+        now = time.time()
+        ttl = self._ai_ttl_seconds()
+        with self._lock:
+            if ttl <= 0:
+                return {k: v[1] for k, v in self._ai_batch_cache.items()}
+            return {k: v[1] for k, v in self._ai_batch_cache.items() if (now - v[0]) < ttl}
+
     def get_cached_ai_for_title(self, title):
         self._sync_ai_cache_path()
         nt = self._title_cache_key(title)
@@ -260,10 +322,10 @@ class SmartFinderEngine:
         return sess
 
     def classify_live_event_deterministic(self, ch_name, title, desc="", duration_sec=0, start_ts=0):
-        raw_t = str(title or "").strip()
-        raw_d = str(desc or "").strip()
+        raw_t = _fast_unescape(title).strip()
+        raw_d = _fast_unescape(desc).strip()
         dur_m = int(duration_sec or 0) // 60 if duration_sec else 0
-        comb = html.unescape(raw_t + " " + raw_d).lower()
+        comb = (raw_t + " " + raw_d).lower() if raw_d else raw_t.lower()
         ch_low = str(ch_name or "").lower()
 
         types = set()
@@ -294,8 +356,10 @@ class SmartFinderEngine:
 
         genres = set()
         for gkey, kws in _GENRE_KEYWORDS_ES_DE.items():
-            if any(kw in comb for kw in kws):
-                genres.add(gkey)
+            for kw in kws:
+                if kw in comb:
+                    genres.add(gkey)
+                    break
 
         if not genres:
             if any(k in ch_low for k in ("comedy", "comedia")):
@@ -522,8 +586,11 @@ class SmartFinderEngine:
 
     def match_criteria(self, item_props, selected_criteria):
         """
-        Evaluate criteria against item properties.
-        selected_criteria: dict of {key: "AND" | "OR"}
+        Evaluate 4-state criteria against item properties.
+        selected_criteria: dict of {key: "AND" | "OR" | "OPT"}
+          - AND : Mandatory (MUST match all AND keys)
+          - OR  : Group OR  (MUST match at least 1 OR key when any OR is selected)
+          - OPT : Optional  (SHOULD boost — never filters out; marks is_full=True when matched)
         Returns (matched: bool, is_full: bool, matched_keys: list, score_label: str)
         """
         if not selected_criteria:
@@ -531,6 +598,7 @@ class SmartFinderEngine:
 
         and_criteria = [k for k, mode in selected_criteria.items() if mode == "AND"]
         or_criteria = [k for k, mode in selected_criteria.items() if mode == "OR"]
+        opt_criteria = [k for k, mode in selected_criteria.items() if mode == "OPT"]
 
         matched_keys = []
         item_types = set(item_props.get("types") or [])
@@ -550,19 +618,38 @@ class SmartFinderEngine:
                 return item_score is not None and item_score >= 8.0
             return False
 
+        # 1. Mandatory AND checks
         for k in and_criteria:
             if _test_single(k):
                 matched_keys.append(k)
             else:
                 return False, False, [], ""
 
+        # 2. Group OR checks (at least 1 must match when any OR is selected)
+        or_matched = []
         if or_criteria:
             or_matched = [k for k in or_criteria if _test_single(k)]
-            matched_keys.extend(or_matched)
             if not or_matched:
                 return False, False, [], ""
-            is_full = len(or_matched) == len(or_criteria)
-            score_lbl = "[{}/{} OR]".format(len(or_matched), len(or_criteria)) if not is_full else "[Full OR]"
-            return True, is_full, matched_keys, score_lbl
+            matched_keys.extend(or_matched)
 
-        return True, True, matched_keys, "[AND]"
+        # 3. Optional OPT boost checks (never filter out!)
+        opt_matched = []
+        if opt_criteria:
+            opt_matched = [k for k in opt_criteria if _test_single(k)]
+            matched_keys.extend(opt_matched)
+
+        or_all = (len(or_matched) == len(or_criteria)) if or_criteria else True
+        opt_all = (len(opt_matched) == len(opt_criteria)) if opt_criteria else True
+        is_full = or_all and opt_all
+
+        parts = []
+        if and_criteria:
+            parts.append("AND")
+        if or_criteria:
+            parts.append("Full OR" if or_all else "{}/{} OR".format(len(or_matched), len(or_criteria)))
+        if opt_criteria:
+            parts.append("+{}/{} OPT".format(len(opt_matched), len(opt_criteria)))
+
+        score_lbl = "[{}]".format(" | ".join(parts)) if parts else "[ALL]"
+        return True, is_full, matched_keys, score_lbl

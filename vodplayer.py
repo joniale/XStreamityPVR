@@ -795,7 +795,8 @@ class XStreamity_VodPlayer(
         self._cleanupTimer("timerRecent")
         self._cleanupTimer("timerWatched")
 
-        glob.nextlist[-1]["index"] = glob.currentchannellistindex
+        if glob.nextlist:
+            glob.nextlist[-1]["index"] = glob.currentchannellistindex
         try:
             setResumePoint(self.session)
         except Exception as e:
