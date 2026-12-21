@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import time
+from urllib.parse import unquote
 
 from Screens.ChoiceBox import ChoiceBox
 from Screens.MessageBox import MessageBox
@@ -10,6 +11,60 @@ from enigma import eEPGCache
 from .connection_manager import ConnectionManager, STATE_LIVE_PLAYBACK
 from .live_pvr_session import LivePVRSessionManager
 from .pvr_config import get_setting, is_single_connection_enforced
+
+
+def _extract_stream_id_token(url):
+    try:
+        clean = unquote(str(url or "")).split("?")[0].rstrip("/")
+        tail = clean.rpartition("/")[-1]
+        if "." in tail:
+            tail = tail.partition(".")[0]
+        return tail if tail.isdigit() else ""
+    except Exception:
+        return ""
+
+
+def _resolve_recording_service_ref(session, playlist, stream_url, explicit_sref=""):
+    """
+    Preserve the full Enigma2/bouquet service reference (SID:TSID:ONID:NS) so
+    returning to the channel after recording keeps EPG, picon and bouquet identity.
+    """
+    if explicit_sref:
+        return str(explicit_sref).strip()
+
+    target_url = unquote(str(stream_url or "")).split("?")[0].rstrip("/").lower()
+    target_id = _extract_stream_id_token(stream_url)
+
+    # 1. Reuse currently playing Enigma2 service ref if it matches this stream
+    try:
+        cur_sref = session.nav.getCurrentlyPlayingServiceReference()
+        if cur_sref is not None:
+            ref_str = cur_sref.toString()
+            low = ref_str.lower()
+            if "127.0.0.1" not in low:
+                unq = unquote(ref_str).lower()
+                if (target_url and target_url in unq) or (target_id and ("/{}.".format(target_id) in unq or "/{}".format(target_id) in unq)):
+                    return ref_str
+    except Exception:
+        pass
+
+    # 2. Check XStreamityPVR active channel list for a matching URL with DVB/EPG identity
+    try:
+        from .. import xstreamity_globals as glob
+        from ..utils import build_playing_service_ref
+        ch_list = getattr(glob, "currentchannellist", None) or []
+        stype = str(((playlist or {}).get("player_info") or {}).get("livetype") or "4097")
+        if str(stream_url or "").split("?")[0].lower().endswith(".m3u8") and stype == "1":
+            stype = "4097"
+        for row in ch_list:
+            if len(row) > 7 and str(row[3] or "").strip() == str(stream_url or "").strip():
+                built = build_playing_service_ref(row[7], stype, stream_url)
+                if built:
+                    return built
+    except Exception:
+        pass
+
+    return ""
 
 
 def start_buffer_record_play(
@@ -24,8 +79,10 @@ def start_buffer_record_play(
     watch_after_buffer=True,
     on_before_open_player=None,
     on_done=None,
+    service_ref="",
 ):
     pvr_mgr = LivePVRSessionManager.get_instance()
+    resolved_sref = _resolve_recording_service_ref(session, playlist, stream_url, explicit_sref=service_ref)
 
     if pvr_mgr.is_recording():
         from ..screens.pvr_player import PVRPlayerScreen
@@ -40,20 +97,23 @@ def start_buffer_record_play(
             ),
             on_stop_and_continue=lambda: _launch_countdown(
                 session, pvr_mgr, playlist, stream_url, channel_name, epg_title, epg_desc,
-                category_name, user_agent, watch_after_buffer, on_before_open_player, on_done
+                category_name, user_agent, watch_after_buffer, on_before_open_player, on_done,
+                service_ref=resolved_sref,
             ),
         )
         return
 
     _launch_countdown(
         session, pvr_mgr, playlist, stream_url, channel_name, epg_title, epg_desc,
-        category_name, user_agent, watch_after_buffer, on_before_open_player, on_done
+        category_name, user_agent, watch_after_buffer, on_before_open_player, on_done,
+        service_ref=resolved_sref,
     )
 
 
 def _launch_countdown(
     session, pvr_mgr, playlist, stream_url, channel_name, epg_title, epg_desc,
-    category_name, user_agent, watch_after_buffer, on_close_underlying, on_done
+    category_name, user_agent, watch_after_buffer, on_close_underlying, on_done,
+    service_ref="",
 ):
     from ..screens.countdown_buffer import CountdownBufferScreen
     from ..screens.dummy_mode import DummyModeScreen
@@ -110,7 +170,12 @@ def _launch_countdown(
         epg_title=epg_title,
         epg_desc=epg_desc,
         category_name=category_name,
-        channel_info={"channel_name": channel_name, "epg_title": epg_title, "category_name": category_name},
+        channel_info={
+            "channel_name": channel_name,
+            "epg_title": epg_title,
+            "category_name": category_name,
+            "service_ref": str(service_ref or ""),
+        },
         user_agent=user_agent,
     )
 
@@ -152,7 +217,9 @@ def handle_live_record_menu(
     on_legacy_timer=None,
     on_before_open_player=None,
     on_done=None,
+    service_ref="",
 ):
+    resolved_sref = _resolve_recording_service_ref(session, playlist, stream_url, explicit_sref=service_ref)
     pvr_mgr = LivePVRSessionManager.get_instance()
     if pvr_mgr.is_recording():
         from ..screens.pvr_player import PVRPlayerScreen
@@ -166,7 +233,8 @@ def handle_live_record_menu(
             ),
             on_stop_and_continue=lambda: handle_live_record_menu(
                 session, playlist, stream_url, channel_name, epg_title, epg_desc,
-                category_name, user_agent, on_legacy_timer, on_before_open_player, on_done
+                category_name, user_agent, on_legacy_timer, on_before_open_player, on_done,
+                service_ref=resolved_sref,
             ),
         )
         return
@@ -189,12 +257,14 @@ def handle_live_record_menu(
                 session, playlist, stream_url, channel_name, epg_title, epg_desc,
                 category_name=category_name, user_agent=user_agent,
                 watch_after_buffer=True, on_before_open_player=on_before_open_player, on_done=on_done,
+                service_ref=resolved_sref,
             )
         elif ans[1] == "bg_rec":
             start_buffer_record_play(
                 session, playlist, stream_url, channel_name, epg_title, epg_desc,
                 category_name=category_name, user_agent=user_agent,
                 watch_after_buffer=False, on_before_open_player=on_before_open_player, on_done=on_done,
+                service_ref=resolved_sref,
             )
         elif ans[1] == "timer" and on_legacy_timer:
             on_legacy_timer()
@@ -275,6 +345,17 @@ def open_live_extra_info(
     from ..screens.live_extra_info import LiveExtraInfoScreen
     from ..screens.timer_editor import TimerEditorScreen
 
+    explicit_sref = ""
+    if dvb_sref is not None:
+        try:
+            explicit_sref = dvb_sref.toString()
+        except Exception:
+            explicit_sref = ""
+    if not explicit_sref and isinstance(now_context, dict):
+        srefs = now_context.get("service_refs") or []
+        if srefs:
+            explicit_sref = str(srefs[0] or "")
+
     def _on_record(info, is_next):
         ch_name = str(info.get("channel_name", now_context.get("channel_name", "Live TV"))).strip()
         epg_t = str(info.get("display_title") or info.get("epg_title") or "").strip()
@@ -309,6 +390,7 @@ def open_live_extra_info(
                     epg_title=epg_t,
                     epg_desc=epg_d,
                     category_name=category_name,
+                    service_ref=explicit_sref,
                     on_legacy_timer=lambda: session.open(
                         TimerEditorScreen,
                         {

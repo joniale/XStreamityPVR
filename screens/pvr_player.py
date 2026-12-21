@@ -1,4 +1,6 @@
 # -*- coding: utf-8 -*-
+import time
+
 from Components.ActionMap import ActionMap
 from Components.Label import Label
 from Components.ServiceEventTracker import ServiceEventTracker
@@ -42,6 +44,7 @@ class PVRPlayerScreen(Screen):
         self._play_offset_sec = 0.0
         self._closing = False
         self._last_byte_offset = 0
+        self._play_started_at = 0.0
 
         self["infobar_bg"] = Label("")
         self["infobar_bar"] = Label("")
@@ -95,6 +98,7 @@ class PVRPlayerScreen(Screen):
 
     def _startPlayback(self):
         self.pvr_mgr.ensure_indicator(self.session)
+        self._play_offset_sec = 0.0
         self._playFromByte(0)
         self._showInfobar(6)
         self._tick_timer.start(1000, False)
@@ -108,12 +112,18 @@ class PVRPlayerScreen(Screen):
 
     def _playFromByte(self, start_byte):
         self._last_byte_offset = max(0, int(start_byte))
+        self._play_started_at = time.monotonic()
         url = self.pvr_mgr.get_local_stream_url(start_byte=self._last_byte_offset)
         ch = self.pvr_mgr.channel_info.get("channel_name", "PVR Channel")
         epg = self.pvr_mgr.channel_info.get("epg_title", "")
         sref = eServiceReference(4097, 0, url)
         sref.setName("{} - {}".format(ch, epg) if epg else ch)
         self._paused = False
+        print(
+            "[XStreamityPVR][PVRPlayer] playFromByte={} offset_sec={:.1f}".format(
+                self._last_byte_offset, self._play_offset_sec
+            )
+        )
         try:
             self.session.nav.playService(sref)
         except Exception as e:
@@ -125,7 +135,20 @@ class PVRPlayerScreen(Screen):
         if self.pvr_mgr.is_recording():
             stats = self.pvr_mgr.get_stats()
             bw = int(stats.get("bytes_written", 0) or 0)
-            resume_byte = max(0, bw - 524288)
+            served = int(getattr(self.pvr_mgr, "last_served_bytes", 0) or 0)
+            dt = time.monotonic() - self._play_started_at
+            print(
+                "[XStreamityPVR][PVRPlayer] evEOF dt={:.2f}s last_start={} served={} written={}".format(
+                    dt, self._last_byte_offset, served, bw
+                )
+            )
+            # Ignore spurious EOF shortly after opening; always resume from current position, never live edge
+            if dt < 1.5 and self._last_byte_offset == 0:
+                resume_byte = 0
+            elif served > self._last_byte_offset + 188 * 200:
+                resume_byte = max(0, min(served - 188 * 200, max(0, bw - 65536)))
+            else:
+                resume_byte = self._last_byte_offset
             print("[XStreamityPVR][PVRPlayer] Resuming growing stream at byte", resume_byte)
             self._playFromByte(resume_byte)
         else:

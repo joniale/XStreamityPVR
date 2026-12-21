@@ -364,6 +364,7 @@ def install_openvix_hooks(session):
                     epg_title=epg_title,
                     epg_desc=epg_desc,
                     category_name="OpenViX Bouquet",
+                    service_ref=iptv_info["service_ref_str"],
                 )
 
             pvr_mgr = LivePVRSessionManager.get_instance()
@@ -504,6 +505,12 @@ def install_openvix_hooks(session):
                         epg_title=evt_title,
                         epg_description=evt_desc,
                         category_name="OpenViX Timer",
+                        channel_info={
+                            "channel_name": ch_name,
+                            "epg_title": evt_title,
+                            "category_name": "OpenViX Timer",
+                            "service_ref": iptv_info["service_ref_str"],
+                        },
                         is_timer=True,
                     )
                     if ok:
@@ -540,6 +547,7 @@ def install_openvix_hooks(session):
                         epg_desc=evt_desc,
                         category_name="OpenViX Timer",
                         watch_after_buffer=True,
+                        service_ref=iptv_info["service_ref_str"],
                     )
 
                 ext_playing = cm.check_external_iptv_service()

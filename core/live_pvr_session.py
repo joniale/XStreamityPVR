@@ -54,6 +54,19 @@ class LocalGrowingTSServer:
         mgr = self.session_mgr
 
         class TailHandler(http.server.BaseHTTPRequestHandler):
+            def do_HEAD(self):
+                rec = mgr.get_active_recorder()
+                fpath = rec.filepath if rec else mgr.last_filepath
+                if not fpath or not os.path.isfile(fpath):
+                    self.send_error(404, "Recording file not found")
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp2t")
+                self.send_header("Accept-Ranges", "none")
+                self.send_header("Cache-Control", "no-cache, no-store")
+                self.send_header("Connection", "close")
+                self.end_headers()
+
             def do_GET(self):
                 parsed = urlparse(self.path)
                 qs = parse_qs(parsed.query)
@@ -69,12 +82,23 @@ class LocalGrowingTSServer:
                     self.send_error(404, "Recording file not found")
                     return
 
+                fsize_init = os.path.getsize(fpath)
+                print(
+                    "[XStreamityPVR][TailServer] GET start_byte={} file_size={} path={}".format(
+                        start_byte, fsize_init, os.path.basename(fpath)
+                    )
+                )
+
                 self.send_response(200)
                 self.send_header("Content-Type", "video/mp2t")
+                self.send_header("Accept-Ranges", "none")
                 self.send_header("Cache-Control", "no-cache, no-store")
                 self.send_header("Connection", "close")
                 self.end_headers()
 
+                sent = 0
+                t0 = time.monotonic()
+                effective_start = 0
                 try:
                     with open(fpath, "rb") as f:
                         if start_byte > 0:
@@ -87,13 +111,20 @@ class LocalGrowingTSServer:
                                 if probe[i] == TS_SYNC_BYTE and probe[i + 188] == TS_SYNC_BYTE:
                                     aligned = i
                                     break
-                            f.seek(seek_pos + aligned)
+                            effective_start = seek_pos + aligned
+                            f.seek(effective_start)
+                        else:
+                            f.seek(0)
+
+                        mgr.last_served_bytes = effective_start
 
                         while not mgr.is_shutting_down():
                             chunk = f.read(65536)
                             if chunk:
                                 self.wfile.write(chunk)
                                 self.wfile.flush()
+                                sent += len(chunk)
+                                mgr.last_served_bytes = effective_start + sent
                             else:
                                 active_rec = mgr.get_active_recorder()
                                 if active_rec is not None and active_rec.is_recording:
@@ -103,9 +134,17 @@ class LocalGrowingTSServer:
                                     if tail:
                                         self.wfile.write(tail)
                                         self.wfile.flush()
+                                        sent += len(tail)
+                                        mgr.last_served_bytes = effective_start + sent
                                     break
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     pass
+                finally:
+                    print(
+                        "[XStreamityPVR][TailServer] Closed after sent={} bytes (start={}, dt={:.1f}s)".format(
+                            sent, effective_start, time.monotonic() - t0
+                        )
+                    )
 
             def log_message(self, format, *args):
                 pass
@@ -151,6 +190,7 @@ class LivePVRSessionManager:
         self.last_channel_name = ""
         self.last_servicetype = "4097"
         self.last_service_ref = ""
+        self.last_served_bytes = 0
         self.channel_info = {}
         self.playlist = {}
         self._pending_max_dur_minutes = None
@@ -185,6 +225,7 @@ class LivePVRSessionManager:
     def _build_recorded_sref(self):
         if not HAS_ENIGMA or eServiceReference is None:
             return None
+        # Prefer exact original Enigma2/bouquet service ref (preserves EPG, picon and bouquet identity)
         if self.last_service_ref:
             try:
                 low = self.last_service_ref.lower()
@@ -193,8 +234,8 @@ class LivePVRSessionManager:
                     if self.last_channel_name:
                         sref.setName(self.last_channel_name)
                     return sref
-            except Exception:
-                pass
+            except Exception as e:
+                print("[XStreamityPVR][Session] Failed to parse last_service_ref:", e)
         if not self.last_stream_url:
             return None
         try:
@@ -238,6 +279,7 @@ class LivePVRSessionManager:
             except Exception:
                 pass
             try:
+                print("[XStreamityPVR][Session] Resuming service ref:", sref.toString())
                 session.nav.playService(sref)
                 nowref = session.nav.getCurrentlyPlayingServiceReference() or sref
                 ref_str = nowref.toString()
@@ -254,7 +296,7 @@ class LivePVRSessionManager:
         return True
 
     def resume_recorded_channel(self, session, delay_sec=None):
-        """Return playback to the exact channel that was being recorded."""
+        """Return playback to the exact channel (and EPG identity) that was being recorded."""
         sref = self._build_recorded_sref()
         if sref is None:
             return False
@@ -319,6 +361,7 @@ class LivePVRSessionManager:
             self.last_channel_name = str(channel_name or "").strip()
             self.last_servicetype = _resolve_servicetype(playlist, stream_url)
             self.last_service_ref = str(self.channel_info.get("service_ref", "") or "").strip()
+            self.last_served_bytes = 0
             self._external_on_error = on_error
             self._external_on_stopped = on_stopped
 
