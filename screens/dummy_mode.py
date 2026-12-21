@@ -6,9 +6,11 @@ from datetime import datetime
 
 from Components.ActionMap import ActionMap
 from Components.Label import Label
+from Screens.ChoiceBox import ChoiceBox
 from Screens.MessageBox import MessageBox
 from Screens.Screen import Screen
 from enigma import eTimer
+import Tools.Notifications as Notifications
 
 from ..core.connection_manager import ConnectionManager
 from ..core.live_pvr_session import LivePVRSessionManager
@@ -41,6 +43,7 @@ class DummyModeScreen(Screen):
         self.conn_mgr = ConnectionManager.get_instance()
         self.pvr_mgr = LivePVRSessionManager.get_instance()
         self.keep_recording = bool(keep_recording)
+        self._was_recording = bool(self.keep_recording or self.pvr_mgr.is_recording())
 
         self["header_title"] = Label("DUMMY CHANNEL MODE ACTIVE")
         self["clock_label"] = Label("--:--:--")
@@ -77,7 +80,8 @@ class DummyModeScreen(Screen):
         pass
 
     def _onEnter(self):
-        self.conn_mgr.enter_dummy_mode(keep_recordings=self.keep_recording or self.pvr_mgr.is_recording())
+        self._was_recording = bool(self.keep_recording or self.pvr_mgr.is_recording())
+        self.conn_mgr.enter_dummy_mode(keep_recordings=self._was_recording)
         self.refreshStatus()
         self._tick_timer.start(1000, False)
 
@@ -92,9 +96,22 @@ class DummyModeScreen(Screen):
     def handleOk(self):
         if self.pvr_mgr.is_recording():
             from .pvr_player import PVRPlayerScreen
+
+            # Re-open Safe Mode or Standby via notification queue if requested from PVRPlayerScreen
+            def _after_pvr_closed(action=None):
+                if action == "open_dummy":
+                    Notifications.AddNotification(DummyModeScreen, keep_recording=True)
+                elif action == "open_standby":
+                    try:
+                        from Screens import Standby
+                        Notifications.AddNotification(Standby.Standby)
+                    except Exception as e:
+                        print("[XStreamityPVR][DummyMode] Standby error:", e)
+
             self.conn_mgr.exit_dummy_mode()
             self.close()
-            self.session.open(PVRPlayerScreen, self.pvr_mgr)
+            # Open PVRPlayerScreen via Notifications to respect OpenViX modal rules after close()
+            Notifications.AddNotificationWithCallback(_after_pvr_closed, PVRPlayerScreen, self.pvr_mgr)
             return
         self.refreshStatus()
 
@@ -141,6 +158,7 @@ class DummyModeScreen(Screen):
         self["clock_label"].setText(datetime.now().strftime("%H:%M:%S"))
 
         if self.pvr_mgr.is_recording():
+            self._was_recording = True
             stats = self.pvr_mgr.get_stats()
             ch = stats.get("channel", "Channel")
             mb = float(stats.get("mb_written", 0.0) or 0.0)
@@ -152,7 +170,7 @@ class DummyModeScreen(Screen):
                 "Press OK at any time to re-open the local PVR Player and watch from the recorded file.\n"
                 "Do NOT download VODs via SSH while this recording is active."
             )
-            self["footer_hint"].setText("Press OK to watch recording in PVR Player  |  EXIT to leave Safe Mode")
+            self["footer_hint"].setText("Press OK: Watch in PVR Player  |  EXIT: Stop / Keep / Cancel Menu")
         else:
             self["header_title"].setText("DUMMY CHANNEL MODE ACTIVE")
             summary = self.conn_mgr.get_status_summary()
@@ -193,9 +211,26 @@ class DummyModeScreen(Screen):
             )
 
     def confirmExit(self):
-        msg = "Exit Dummy Channel Mode and return to IPTV menus?"
         if self.pvr_mgr.is_recording():
-            msg = "A background PVR recording is still running.\nExit Safe Mode (recording will continue in background)?"
+            ch = self.pvr_mgr.channel_info.get("channel_name", "Live Channel")
+            choices = [
+                ("1. Cancel (Stay in Safe Mode)", "cancel"),
+                ("2. Open PVR Player to watch '{}'".format(ch), "watch"),
+                ("3. Stop recording and return to live '{}'".format(ch[:28]), "stop_exit"),
+                ("4. Keep recording in background and exit Safe Mode", "bg_exit"),
+            ]
+            self.session.openWithCallback(
+                self._onRecordingExitChoice,
+                ChoiceBox,
+                title="Background Recording Active on '{}' - Choose Action".format(ch[:40]),
+                list=choices,
+            )
+            return
+
+        msg = "Exit Dummy Channel Mode and return to IPTV menus?"
+        if self._was_recording and self.pvr_mgr.last_stream_url:
+            ch = self.pvr_mgr.last_channel_name or "recorded channel"
+            msg = "Recording has finished.\nExit Safe Mode and return to live '{}'?".format(ch)
         self.session.openWithCallback(
             self._onExitConfirmed,
             MessageBox,
@@ -204,7 +239,24 @@ class DummyModeScreen(Screen):
             default=False,
         )
 
+    def _onRecordingExitChoice(self, ans=None):
+        if not ans or ans[1] == "cancel":
+            return
+        act = ans[1]
+        if act == "watch":
+            self.handleOk()
+        elif act == "stop_exit":
+            self.pvr_mgr.stop_recording("USER_STOP_SAFE_MODE")
+            self.conn_mgr.exit_dummy_mode()
+            self.pvr_mgr.resume_recorded_channel(self.session)
+            self.close()
+        elif act == "bg_exit":
+            self.conn_mgr.exit_dummy_mode()
+            self.close()
+
     def _onExitConfirmed(self, answer):
         if answer:
             self.conn_mgr.exit_dummy_mode()
+            if self._was_recording and not self.pvr_mgr.is_recording():
+                self.pvr_mgr.resume_recorded_channel(self.session, delay_sec=0.3)
             self.close()

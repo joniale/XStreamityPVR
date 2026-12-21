@@ -9,6 +9,25 @@ from urllib.parse import parse_qs, urlparse
 from .pvr_config import get_setting
 from .stream_recorder import StreamRecorder, TS_SYNC_BYTE
 
+try:
+    from enigma import eServiceReference, eTimer
+    HAS_ENIGMA = True
+except ImportError:
+    eServiceReference = None
+    eTimer = None
+    HAS_ENIGMA = False
+
+
+def _resolve_servicetype(playlist, stream_url):
+    pi = (playlist or {}).get("player_info") or {}
+    stype = str(pi.get("livetype") or "4097").strip()
+    url_low = str(stream_url or "").split("?")[0].lower()
+    if url_low.endswith(".m3u8") and stype == "1":
+        stype = "4097"
+    if stype not in ("1", "4097", "5001", "5002", "8193"):
+        stype = "4097"
+    return stype
+
 
 class _ReusableThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
@@ -126,7 +145,12 @@ class LivePVRSessionManager:
         self._ts_server = LocalGrowingTSServer(self)
         self._shutting_down = False
         self._rec_indicator_ctrl = None
+        self._resume_timer = None
         self.last_filepath = ""
+        self.last_stream_url = ""
+        self.last_channel_name = ""
+        self.last_servicetype = "4097"
+        self.last_service_ref = ""
         self.channel_info = {}
         self.playlist = {}
         self._pending_max_dur_minutes = None
@@ -157,6 +181,94 @@ class LivePVRSessionManager:
         return "http://127.0.0.1:{}/stream.ts?start_byte={}&t={}".format(
             port, int(max(0, start_byte)), int(time.time() * 1000)
         )
+
+    def _build_recorded_sref(self):
+        if not HAS_ENIGMA or eServiceReference is None:
+            return None
+        if self.last_service_ref:
+            try:
+                low = self.last_service_ref.lower()
+                if "http" in low or self.last_service_ref.startswith(("1:", "4097:", "5001:", "5002:", "8193:")):
+                    sref = eServiceReference(self.last_service_ref)
+                    if self.last_channel_name:
+                        sref.setName(self.last_channel_name)
+                    return sref
+            except Exception:
+                pass
+        if not self.last_stream_url:
+            return None
+        try:
+            sref = eServiceReference(int(self.last_servicetype or 4097), 0, self.last_stream_url)
+            if self.last_channel_name:
+                sref.setName(self.last_channel_name)
+            return sref
+        except Exception as e:
+            print("[XStreamityPVR][Session] Failed to build recorded sref:", e)
+            return None
+
+    def cancel_pending_resume(self):
+        if self._resume_timer is not None:
+            try:
+                self._resume_timer.stop()
+            except Exception:
+                pass
+            self._resume_timer = None
+
+    def _schedule_play_sref(self, session, sref, delay_sec=None):
+        """Must be called on the Enigma2 main thread."""
+        if not HAS_ENIGMA or eTimer is None or session is None or sref is None:
+            return False
+
+        self.cancel_pending_resume()
+        if delay_sec is None:
+            delay_sec = float(get_setting("release_delay_sec", 1.5) or 1.5)
+        delay_ms = max(150, int(float(delay_sec) * 1000))
+
+        self._resume_timer = eTimer()
+
+        def _fire():
+            self.cancel_pending_resume()
+            # Never open a live stream if a new recording or dummy mode started in the meantime
+            if self.is_recording():
+                return
+            try:
+                from .connection_manager import ConnectionManager
+                if ConnectionManager.get_instance().is_dummy_mode():
+                    return
+            except Exception:
+                pass
+            try:
+                session.nav.playService(sref)
+                nowref = session.nav.getCurrentlyPlayingServiceReference() or sref
+                ref_str = nowref.toString()
+                from .. import xstreamity_globals as glob
+                glob.currentPlayingServiceRef = nowref
+                glob.currentPlayingServiceRefString = ref_str
+                glob.newPlayingServiceRef = nowref
+                glob.newPlayingServiceRefString = ref_str
+            except Exception as e:
+                print("[XStreamityPVR][Session] playService error:", e)
+
+        self._resume_timer.callback.append(_fire)
+        self._resume_timer.start(delay_ms, True)
+        return True
+
+    def resume_recorded_channel(self, session, delay_sec=None):
+        """Return playback to the exact channel that was being recorded."""
+        sref = self._build_recorded_sref()
+        if sref is None:
+            return False
+        return self._schedule_play_sref(session, sref, delay_sec=delay_sec)
+
+    def play_service_after_delay(self, session, ref_str, delay_sec=None):
+        """Tune to a specific service reference (e.g. after zapping away from a recording)."""
+        if not HAS_ENIGMA or eServiceReference is None or not ref_str:
+            return False
+        try:
+            sref = eServiceReference(str(ref_str))
+        except Exception:
+            return False
+        return self._schedule_play_sref(session, sref, delay_sec=delay_sec)
 
     def consume_max_duration_alert(self):
         with self._lock:
@@ -194,6 +306,7 @@ class LivePVRSessionManager:
                     callback_busy("ALREADY_RECORDING", {"channel": self.channel_info.get("channel_name", "")})
                 return False
 
+            self.cancel_pending_resume()
             self._shutting_down = False
             self._pending_max_dur_minutes = None
             self._pending_error = None
@@ -202,6 +315,10 @@ class LivePVRSessionManager:
             self.channel_info.setdefault("channel_name", channel_name)
             self.channel_info.setdefault("epg_title", epg_title)
             self.channel_info.setdefault("category_name", category_name)
+            self.last_stream_url = str(stream_url or "").strip()
+            self.last_channel_name = str(channel_name or "").strip()
+            self.last_servicetype = _resolve_servicetype(playlist, stream_url)
+            self.last_service_ref = str(self.channel_info.get("service_ref", "") or "").strip()
             self._external_on_error = on_error
             self._external_on_stopped = on_stopped
 

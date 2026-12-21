@@ -268,7 +268,9 @@ class PVRPlayerScreen(Screen):
                 self.session.nav.stopService()
             except Exception:
                 pass
-            self.close(None)
+            # Return live playback to the channel that was recorded
+            self.pvr_mgr.resume_recorded_channel(self.session, delay_sec=0.3)
+            self.close("resumed_channel")
             return
 
         single = is_single_connection_enforced(self.pvr_mgr.playlist)
@@ -284,7 +286,7 @@ class PVRPlayerScreen(Screen):
         title = "Recording Active ({}) - 1-Connection Mode Protected".format(ch)
         choices = [
             ("1. Cancel (Continue watching & recording)", "cancel"),
-            ("2. Stop recording and {}".format("switch channel / exit" if action_kind == "zap" else "exit"), "stop_and_exit"),
+            ("2. Stop recording and return to live '{}'".format(ch[:28]), "stop_and_exit"),
             ("3. Keep recording in background (0 extra connections -> Safe Mode)", "bg_dummy"),
             ("4. Keep recording in background (put TV in Standby)", "bg_standby"),
         ]
@@ -300,7 +302,8 @@ class PVRPlayerScreen(Screen):
                 self.session.nav.stopService()
             except Exception:
                 pass
-            self.close(None)
+            self.pvr_mgr.resume_recorded_channel(self.session)
+            self.close("resumed_channel")
         elif act == "bg_dummy":
             try:
                 self.session.nav.stopService()

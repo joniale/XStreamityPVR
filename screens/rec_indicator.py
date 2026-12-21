@@ -2,6 +2,7 @@
 import time
 
 from Components.Label import Label
+from Screens.ChoiceBox import ChoiceBox
 from Screens.MessageBox import MessageBox
 from Screens.Screen import Screen
 from enigma import eTimer
@@ -42,7 +43,8 @@ def _get_rec_dialog(session):
 class RecIndicatorController:
     """
     Keeps the red REC pilot visible across all screens, handles max-duration
-    prompts, and blocks accidental external OpenViX IPTV zapping in 1-conn mode.
+    prompts, and intercepts accidental external OpenViX IPTV zapping in 1-conn mode
+    with an interactive watch/stop/continue menu.
     """
 
     def __init__(self, session, session_mgr):
@@ -52,7 +54,8 @@ class RecIndicatorController:
         self._timer.callback.append(self._tick)
         self._visible = False
         self._dialog_open = False
-        self._last_ext_warn_ts = 0
+        self._ext_guard_open = False
+        self._last_ext_warn_ts = 0.0
 
     def start(self):
         self._tick()
@@ -93,28 +96,72 @@ class RecIndicatorController:
 
                 if is_single_connection_enforced(self.session_mgr.playlist):
                     cm = ConnectionManager.get_instance()
-                    ext = cm.check_external_iptv_service()
-                    if ext:
+                    ext_ref = cm.check_external_iptv_service()
+                    if ext_ref:
                         cm.stop_external_enigma2_service()
                         now = time.monotonic()
-                        if now - self._last_ext_warn_ts > 5.0:
+                        if not self._ext_guard_open and not self._dialog_open and (now - self._last_ext_warn_ts > 3.0):
                             self._last_ext_warn_ts = now
-                            ch = self.session_mgr.channel_info.get("channel_name", "Live IPTV")
-                            Notifications.AddNotification(
-                                MessageBox,
-                                "1-Connection PVR Protection:\nExternal IPTV playback was stopped because '{}' is recording.\n"
-                                "Open XStreamityPVR to watch or stop the recording.".format(ch),
-                                MessageBox.TYPE_WARNING,
-                                timeout=6,
-                            )
+                            self._open_external_zap_menu(ext_ref)
 
                 max_mins = self.session_mgr.consume_max_duration_alert()
-                if max_mins is not None and not self._dialog_open:
+                if max_mins is not None and not self._dialog_open and not self._ext_guard_open:
                     self._open_max_duration_prompt(max_mins)
             else:
                 self._hide()
         except Exception:
             pass
+
+    def _open_external_zap_menu(self, ext_ref):
+        self._ext_guard_open = True
+        ch = self.session_mgr.channel_info.get("channel_name", "Live IPTV")
+        choices = [
+            ("1. Keep recording '{}' in background (Dismiss)".format(ch[:28]), "keep_bg"),
+            ("2. Open PVR Player to watch '{}'".format(ch[:28]), "watch_pvr"),
+            ("3. Stop recording and play this channel", "stop_and_play"),
+            ("4. Stop recording and return to live '{}'".format(ch[:28]), "stop_and_resume"),
+        ]
+
+        def _on_choice(ans=None):
+            try:
+                self._last_ext_warn_ts = time.monotonic()
+                if not ans or ans[1] == "keep_bg":
+                    return
+                act = ans[1]
+                if act == "watch_pvr":
+                    cm = ConnectionManager.get_instance()
+                    if cm.is_dummy_mode():
+                        cm.exit_dummy_mode()
+                    from .pvr_player import PVRPlayerScreen
+                    from .dummy_mode import DummyModeScreen
+
+                    def _after_pvr_closed(action=None):
+                        if action == "open_dummy":
+                            Notifications.AddNotification(DummyModeScreen, keep_recording=True)
+                        elif action == "open_standby":
+                            try:
+                                from Screens import Standby
+                                Notifications.AddNotification(Standby.Standby)
+                            except Exception as e:
+                                print("[XStreamityPVR][RecIndicator] Standby error:", e)
+
+                    Notifications.AddNotificationWithCallback(_after_pvr_closed, PVRPlayerScreen, self.session_mgr)
+                elif act == "stop_and_resume":
+                    self.session_mgr.stop_recording("USER_STOP_GUARD")
+                    self.session_mgr.resume_recorded_channel(self.session)
+                elif act == "stop_and_play":
+                    self.session_mgr.cancel_pending_resume()
+                    self.session_mgr.stop_recording("USER_STOP_EXTERNAL_ZAP")
+                    self.session_mgr.play_service_after_delay(self.session, ext_ref)
+            finally:
+                self._ext_guard_open = False
+
+        Notifications.AddNotificationWithCallback(
+            _on_choice,
+            ChoiceBox,
+            title="1-Connection PVR Protection: '{}' is recording".format(ch[:42]),
+            list=choices,
+        )
 
     def _open_max_duration_prompt(self, max_mins):
         timeout_sec = int(get_setting("max_record_confirm_sec", 60) or 60)

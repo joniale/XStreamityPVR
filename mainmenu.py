@@ -15,6 +15,7 @@ from Screens.Console import Console
 from Screens.MessageBox import MessageBox
 from Screens.Screen import Screen
 from Tools.LoadPixmap import LoadPixmap
+import Tools.Notifications as Notifications
 
 from . import _
 from . import processfiles as loadfiles
@@ -197,6 +198,24 @@ class XStreamity_MainMenu(Screen):
     def createSetup(self):
         self.list = []
 
+        # Surface active recording controls directly at the top of the main menu
+        try:
+            from .core.live_pvr_session import LivePVRSessionManager
+            pvr_mgr = LivePVRSessionManager.get_instance()
+            if pvr_mgr.is_recording():
+                stats = pvr_mgr.get_stats()
+                ch = str(stats.get("channel") or "Live Channel").strip()
+                sec = int(stats.get("elapsed_sec", 0) or 0)
+                h, rem = divmod(sec, 3600)
+                m, s = divmod(rem, 60)
+                mb = float(stats.get("mb_written", 0.0) or 0.0)
+                rec_label = "● REC ACTIVE: {} ({:02d}:{:02d}:{:02d} / {:.0f} MB) - Watch / Stop".format(
+                    ch[:22], h, m, s, mb
+                )
+                self.list.append([14, _(rec_label)])
+        except Exception:
+            pass
+
         if self.playlists_all:
             self.list.extend([
                 [1, _("Playlists")],
@@ -229,6 +248,55 @@ class XStreamity_MainMenu(Screen):
 
         self.drawList = [buildListEntry(x[0], x[1]) for x in self.list]
         self["list"].setList(self.drawList)
+
+    def activeRecordingMenu(self):
+        from .core.live_pvr_session import LivePVRSessionManager
+        pvr_mgr = LivePVRSessionManager.get_instance()
+        if not pvr_mgr.is_recording():
+            self.createSetup()
+            return
+
+        ch = pvr_mgr.channel_info.get("channel_name", "Live Channel")
+        choices = [
+            ("1. Open PVR Player (Watch while recording)", "watch"),
+            ("2. Keep recording in background (Safe Mode)", "safe_mode"),
+            ("3. Stop recording and return to live '{}'".format(ch[:28]), "stop"),
+            ("4. Cancel", "cancel"),
+        ]
+
+        def _after_pvr_closed(action=None):
+            if action == "open_dummy":
+                from .screens.dummy_mode import DummyModeScreen
+                Notifications.AddNotification(DummyModeScreen, keep_recording=True)
+            elif action == "open_standby":
+                try:
+                    from Screens import Standby
+                    Notifications.AddNotification(Standby.Standby)
+                except Exception as e:
+                    print("[XStreamityPVR][MainMenu] Standby error:", e)
+            self.createSetup()
+
+        def _on_choice(ans=None):
+            if not ans or ans[1] == "cancel":
+                return
+            act = ans[1]
+            if act == "watch":
+                from .screens.pvr_player import PVRPlayerScreen
+                self.session.openWithCallback(_after_pvr_closed, PVRPlayerScreen, pvr_mgr)
+            elif act == "safe_mode":
+                from .screens.dummy_mode import DummyModeScreen
+                self.session.openWithCallback(self.start, DummyModeScreen, keep_recording=True)
+            elif act == "stop":
+                pvr_mgr.stop_recording("USER_STOP_MENU")
+                pvr_mgr.resume_recorded_channel(self.session)
+                self.createSetup()
+
+        self.session.openWithCallback(
+            _on_choice,
+            ChoiceBox,
+            title="Active PVR Recording: {}".format(ch[:45]),
+            list=choices,
+        )
 
     def playlists(self):
         from . import playlists
@@ -279,7 +347,6 @@ class XStreamity_MainMenu(Screen):
                 return
             mode = ans[1]
             if mode == "live":
-                pl = glob.active_playlist if (glob.active_playlist and glob.active_playlist.get("playlist_info")) else (self.playlists_all[0] if self.playlists_all else {})
                 self._pick_playlist_then(
                     "Select Playlist for Smart Finder (LIVE)",
                     lambda pl: self.session.openWithCallback(self.start, SmartFinderScopeScreen, "live", pl, origin="xstreamity", lock_mode=True),
@@ -319,7 +386,9 @@ class XStreamity_MainMenu(Screen):
 
         if current_entry:
             index = current_entry[0]
-            if index == 1:
+            if index == 14:
+                self.activeRecordingMenu()
+            elif index == 1:
                 self.playlists()
             elif index == 2:
                 self.settings()
@@ -352,7 +421,7 @@ class XStreamity_MainMenu(Screen):
                 ch = pvr_mgr.channel_info.get("channel_name", "Live Channel")
                 choices = [
                     ("1. Cancel (Stay in XStreamityPVR)", "cancel"),
-                    ("2. Stop recording and exit plugin", "stop_exit"),
+                    ("2. Stop recording and return to live '{}'".format(ch[:28]), "stop_exit"),
                     ("3. Keep recording in background (exit to idle OpenViX)", "bg_exit"),
                 ]
                 self.session.openWithCallback(
@@ -374,11 +443,14 @@ class XStreamity_MainMenu(Screen):
         if ans[1] == "stop_exit":
             try:
                 from .core.live_pvr_session import LivePVRSessionManager
-                LivePVRSessionManager.get_instance().stop_recording("USER_EXIT_PLUGIN")
+                pvr_mgr = LivePVRSessionManager.get_instance()
+                pvr_mgr.stop_recording("USER_EXIT_PLUGIN")
+                pvr_mgr.resume_recorded_channel(self.session)
             except Exception:
                 pass
             self.clearData()
-            self.playOriginalChannel()
+            clearCaches()
+            self.close()
         elif ans[1] == "bg_exit":
             try:
                 self.session.nav.stopService()
@@ -465,6 +537,7 @@ def buildListEntry(index, title):
         11: "settings.png",
         12: "settings.png",
         13: "playlists.png",
+        14: "live.png",
     }
 
     png = None
