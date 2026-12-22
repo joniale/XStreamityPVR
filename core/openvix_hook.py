@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 import re
 import time
+import types
 from urllib.parse import unquote
 
 from Components.ActionMap import ActionMap
@@ -55,6 +56,7 @@ _MULTI_CHAR_DIVIDER_PREFIXES = (
     "--", "**", "==", "##", "<<", ">>", "••", "··", "||", "::", "~~",
 )
 _WRAP_DIVIDER_CHARS = frozenset("-_=*#~•·|▬─━═■▪◆●○┃│░▓█")
+_INVISIBLE_STRIP_CHARS = "\ufeff\u200b\u200c\u200d\xa0 \t\r\n"
 _DUMMY_URL_SUBSTRINGS = (
     "example.com",
     "example.m3u8",
@@ -68,7 +70,7 @@ _DUMMY_URL_SUBSTRINGS = (
 
 def _is_decorative_label(text):
     """Return True if a service name is a visual divider/label (e.g. '▬ Germany [DE] ▬')."""
-    s = str(text or "").strip()
+    s = str(text or "").strip(_INVISIBLE_STRIP_CHARS)
     if not s:
         return True
     if _DECORATIVE_NAME_RE.match(s):
@@ -191,7 +193,19 @@ def _rebind_actionmap_key(target_screen, map_keys, action_name, wrapper_fn):
             print("[XStreamityPVR][OpenViXHook] Rebind note ({}/{}): {}".format(key, action_name, e))
 
 
-def _patch_live_instances(rec_wrapper, epgsearch_wrapper, imdb_wrapper, providers_wrapper, num_wrapper=None):
+def _bind_method_on_instance(target_screen, attr_name, wrapper_fn):
+    if target_screen is None:
+        return
+    try:
+        setattr(target_screen, attr_name, types.MethodType(wrapper_fn, target_screen))
+        print("[XStreamityPVR][OpenViXHook] Bound {}.{} on instance.".format(
+            target_screen.__class__.__name__, attr_name
+        ))
+    except Exception as e:
+        print("[XStreamityPVR][OpenViXHook] Bind instance note ({}): {}".format(attr_name, e))
+
+
+def _patch_live_instances(rec_wrapper, epgsearch_wrapper, imdb_wrapper, providers_wrapper, num_wrapper=None, recall_wrapper=None):
     seen_csels = set()
     try:
         from Screens.InfoBar import InfoBar
@@ -202,6 +216,8 @@ def _patch_live_instances(rec_wrapper, epgsearch_wrapper, imdb_wrapper, provider
             _rebind_actionmap_key(ib, ("InstantExtensionsActions", "InfobarExtensions"), "openIMDB", imdb_wrapper)
             if num_wrapper is not None:
                 _rebind_actionmap_key(ib, ("NumberActions",), "0", num_wrapper)
+            if recall_wrapper is not None:
+                _bind_method_on_instance(ib, "recallPrevService", recall_wrapper)
             _attach_infobar_hotkey_map(ib)
 
             csel = getattr(ib, "servicelist", None)
@@ -410,13 +426,13 @@ def is_real_playable_channel(service):
 
     names_to_check = []
     try:
-        sn = str(ServiceReference(service).getServiceName() or "").strip()
+        sn = str(ServiceReference(service).getServiceName() or "").strip(_INVISIBLE_STRIP_CHARS)
         if sn:
             names_to_check.append(sn)
     except Exception:
         pass
     if len(parts) > 11:
-        tn = ":".join(parts[11:]).strip()
+        tn = ":".join(parts[11:]).strip(_INVISIBLE_STRIP_CHARS)
         if tn and tn not in names_to_check:
             names_to_check.append(tn)
 
@@ -464,10 +480,23 @@ def _find_first_playable_in_bouquet(serviceHandler, bouquet_ref, skipped_counter
     svc = servicelist.getNext()
     while svc.valid():
         if is_real_playable_channel(svc):
-            return eServiceReference(svc.toString())
+            res = eServiceReference(svc.toString())
+            try:
+                ch_name = str(ServiceReference(svc).getServiceName() or "").strip()
+                if ch_name:
+                    res.setName(ch_name)
+            except Exception:
+                pass
+            return res
         skipped_counter[0] += 1
-        if skipped_counter[0] <= 5:
-            print("[XStreamityPVR][OpenViXHook] Key 0 Panic skipped non-playable entry: {}".format(svc.toString()[:120]))
+        if skipped_counter[0] <= 10:
+            try:
+                s_name = str(ServiceReference(svc).getServiceName() or "").strip()
+            except Exception:
+                s_name = ""
+            print("[XStreamityPVR][OpenViXHook] Key 0 Panic skipped entry '{}' ({})".format(
+                s_name, svc.toString()[:120]
+            ))
         svc = servicelist.getNext()
     return None
 
@@ -530,7 +559,7 @@ def _execute_panic_to_service(infobar, service, bouquet, rootbouquet):
         except Exception:
             pass
 
-    # 2. Clear history (match OpenViX InfoBarNumberZap.recallPrevService lines 1163-1170)
+    # 2. Clear history (match OpenViX InfoBarNumberZap.recallPrevService)
     csel = getattr(infobar, "servicelist", None)
     if csel is not None:
         try:
@@ -673,8 +702,71 @@ def install_openvix_hooks(session):
         orig_recall_prev_service = InfoBarNumberZap.recallPrevService
         orig_key_number_global = InfoBarNumberZap.keyNumberGlobal
 
+        def _hooked_recall_prev_service(self, reply):
+            panic_on = bool(getattr(config.usage, "panicbutton", None) and config.usage.panicbutton.value)
+            print("[XStreamityPVR][OpenViXHook] _hooked_recall_prev_service reply={} panicbutton={}".format(
+                reply, panic_on
+            ))
+            if reply and panic_on:
+                # 1-Connection recording safety guard
+                pvr_mgr = LivePVRSessionManager.get_instance()
+                if pvr_mgr.is_recording() and is_single_connection_enforced(pvr_mgr.playlist):
+                    sess = getattr(self, "session", None) or _ROOT_SESSION
+                    ch = pvr_mgr.channel_info.get("channel_name", "Live Channel")
+                    if sess is not None:
+                        prompt_active_recording_guard(
+                            sess,
+                            ch,
+                            on_watch_existing=None,
+                            on_stop_and_continue=lambda _s=self: _hooked_recall_prev_service(_s, True),
+                        )
+                        return
+
+                try:
+                    real_svc, real_bq, root_bq = find_first_real_playable_service(self)
+                    if real_svc and real_bq:
+                        print(
+                            "[XStreamityPVR][OpenViXHook] Key 0 Panic: zapping to first real channel '{}' ({}) in '{}'".format(
+                                real_svc.getName(), real_svc.toString(), real_bq.toString()
+                            )
+                        )
+                        _execute_panic_to_service(self, real_svc, real_bq, root_bq)
+                        return
+                    print("[XStreamityPVR][OpenViXHook] Key 0 Panic: no real channel found in bouquets, using OpenViX default.")
+                except Exception as e:
+                    print("[XStreamityPVR][OpenViXHook] Smart Panic error:", e)
+
+            return orig_recall_prev_service(self, reply)
+
+        def _hooked_key_number_global(self, number=0):
+            if number == 0:
+                panic_on = bool(getattr(config.usage, "panicbutton", None) and config.usage.panicbutton.value)
+                print("[XStreamityPVR][OpenViXHook] _hooked_key_number_global(0) panicbutton={}".format(panic_on))
+                # 1. Respect Permanent Timeshift pointer seek if active
+                pvr_dlg = getattr(self, "pvrStateDialog", None)
+                if pvr_dlg is not None and "PTSSeekPointer" in pvr_dlg and hasattr(self, "timeshiftEnabled") and self.timeshiftEnabled() and hasattr(self, "isSeekable") and self.isSeekable():
+                    return orig_key_number_global(self, number)
+                # 2. Respect OpenViX zap-block timer
+                pts_timer = getattr(self, "pts_blockZap_timer", None)
+                if pts_timer is not None and pts_timer.isActive():
+                    return None
+                # 3. Respect Picture in Picture if active
+                if hasattr(self, "pipHandles0Action") and self.pipHandles0Action():
+                    return orig_key_number_global(self, number)
+                # 4. Smart Panic Button: invoke our hook directly, bypassing any pre-bound self.recallPrevService
+                if panic_on:
+                    cb = lambda reply, _s=self: _hooked_recall_prev_service(_s, reply)
+                    if hasattr(self, "checkTimeshiftRunning"):
+                        self.checkTimeshiftRunning(cb)
+                    else:
+                        _hooked_recall_prev_service(self, True)
+                    return None
+            return orig_key_number_global(self, number)
+
         def _hooked_infobar_init(self, *args, **kwargs):
             orig_infobar_init(self, *args, **kwargs)
+            _rebind_actionmap_key(self, ("NumberActions",), "0", _hooked_key_number_global)
+            _bind_method_on_instance(self, "recallPrevService", _hooked_recall_prev_service)
             _attach_infobar_hotkey_map(self)
             csel = getattr(self, "servicelist", None)
             if csel is not None:
@@ -693,58 +785,6 @@ def install_openvix_hooks(session):
             except Exception:
                 pass
             return orig_stop_timeshift(self, *args, **kwargs)
-
-        def _hooked_key_number_global(self, number=0):
-            if number == 0:
-                # 1. Respect Permanent Timeshift pointer seek if active
-                pvr_dlg = getattr(self, "pvrStateDialog", None)
-                if pvr_dlg is not None and "PTSSeekPointer" in pvr_dlg and hasattr(self, "timeshiftEnabled") and self.timeshiftEnabled() and hasattr(self, "isSeekable") and self.isSeekable():
-                    return orig_key_number_global(self, number)
-                # 2. Respect OpenViX zap-block timer
-                pts_timer = getattr(self, "pts_blockZap_timer", None)
-                if pts_timer is not None and pts_timer.isActive():
-                    return None
-                # 3. Respect Picture in Picture if active
-                if hasattr(self, "pipHandles0Action") and self.pipHandles0Action():
-                    return orig_key_number_global(self, number)
-                # 4. Smart Panic Button: trigger recallPrevService even if history <= 1
-                if getattr(config.usage, "panicbutton", None) and config.usage.panicbutton.value:
-                    if hasattr(self, "checkTimeshiftRunning"):
-                        self.checkTimeshiftRunning(self.recallPrevService)
-                        return None
-            return orig_key_number_global(self, number)
-
-        def _hooked_recall_prev_service(self, reply):
-            if reply and getattr(config.usage, "panicbutton", None) and config.usage.panicbutton.value:
-                # 1-Connection recording safety guard
-                pvr_mgr = LivePVRSessionManager.get_instance()
-                if pvr_mgr.is_recording() and is_single_connection_enforced(pvr_mgr.playlist):
-                    sess = getattr(self, "session", None) or _ROOT_SESSION
-                    ch = pvr_mgr.channel_info.get("channel_name", "Live Channel")
-                    if sess is not None:
-                        prompt_active_recording_guard(
-                            sess,
-                            ch,
-                            on_watch_existing=None,
-                            on_stop_and_continue=lambda: self.recallPrevService(True),
-                        )
-                        return
-
-                try:
-                    real_svc, real_bq, root_bq = find_first_real_playable_service(self)
-                    if real_svc and real_bq:
-                        print(
-                            "[XStreamityPVR][OpenViXHook] Key 0 Panic: zapping to first real channel '{}' in '{}'".format(
-                                real_svc.toString(), real_bq.toString()
-                            )
-                        )
-                        _execute_panic_to_service(self, real_svc, real_bq, root_bq)
-                        return
-                    print("[XStreamityPVR][OpenViXHook] Key 0 Panic: no real channel found in bouquets, using OpenViX default.")
-                except Exception as e:
-                    print("[XStreamityPVR][OpenViXHook] Smart Panic error:", e)
-
-            return orig_recall_prev_service(self, reply)
 
         def _hooked_instant_record(self, serviceRef=None):
             if not get_setting("intercept_openvix_iptv_rec", False):
@@ -1023,6 +1063,7 @@ def install_openvix_hooks(session):
             _hooked_show_imdb,
             _hooked_show_providers,
             num_wrapper=_hooked_key_number_global,
+            recall_wrapper=_hooked_recall_prev_service,
         )
 
         RTModule.RecordTimer.doActivate = _hooked_do_activate

@@ -63,7 +63,7 @@ TAB_DEFS = [
     ("gapfill", "4: Gap-Fill", "OpenViX EPG Gap-Filler & TV Guide Sources"),
     ("ai_ratings", "5: AI & Ratings", "AI EPG Assistant & Multi-Source Ratings"),
     ("cache_tools", "6: Cache & Tools", "Storage, Cache Retention & Backup Tools"),
-    ("all", "7: All (47)", "All Settings (Grouped View)"),
+    ("all", "7: All (49)", "All Settings (Grouped View)"),
 ]
 
 
@@ -221,7 +221,7 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
 
     def _initConfig(self):
         # ------------------------------------------------------------------
-        # Create all 47 Config objects once (so switching tabs preserves edits)
+        # Create all 49 Config objects once (so switching tabs preserves edits)
         # ------------------------------------------------------------------
         self.backupActionCfg = NoSave(ConfigSelection(default="open", choices=[("open", "Press OK to Open Export / Import Tool")]))
         self.cacheMgrActionCfg = NoSave(ConfigSelection(default="open", choices=[("open", "Press OK to Manage / Purge Artwork & DB Caches")]))
@@ -400,6 +400,8 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
             cur_ail = "auto"
         self.aiLangCfg = NoSave(ConfigSelection(default=cur_ail, choices=ai_lang_choices))
         self.aiApiKeyCfg = NoSave(ConfigText(default=str(self.pvr_cfg.get("ai_api_key", "") or ""), fixed_size=False))
+        self.omdbApiKeyCfg = NoSave(ConfigText(default=str(self.pvr_cfg.get("omdb_api_key", "") or ""), fixed_size=False))
+        self.mdblistApiKeyCfg = NoSave(ConfigText(default=str(self.pvr_cfg.get("mdblist_api_key", "") or ""), fixed_size=False))
 
         rating_choices = [
             (RATING_SOURCE_TMDB, "TMDB (0-10)"),
@@ -500,12 +502,12 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         self.aiRetentionCfg = NoSave(ConfigSelection(default=cur_airet, choices=ai_ret_choices))
 
         # ------------------------------------------------------------------
-        # Register detailed help documentation for ALL 47 entries
+        # Register detailed help documentation for ALL 49 entries
         # ------------------------------------------------------------------
         self._registerAllHelp()
 
         # ------------------------------------------------------------------
-        # Group entries logically into 6 functional tabs (47 total entries)
+        # Group entries logically into 6 functional tabs (49 total entries)
         # ------------------------------------------------------------------
         self._groups = {
             "recording": [
@@ -550,6 +552,8 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
                 getConfigListEntry("AI EPG Assistant (Priority Parser when enabled):", self.aiProviderCfg),
                 getConfigListEntry("AI & Extra EPG Language:", self.aiLangCfg),
                 getConfigListEntry("AI API Key (OK to type or /etc/.../ai_key.txt):", self.aiApiKeyCfg),
+                getConfigListEntry("OMDb API Key (VPN-safe IMDb/RT, optional):", self.omdbApiKeyCfg),
+                getConfigListEntry("MDBList API Key (VPN-safe Multi-Ratings, optional):", self.mdblistApiKeyCfg),
                 getConfigListEntry("Default VOD/Series Rating Source:", self.ratingSourceCfg),
                 getConfigListEntry("Default VOD/Series Description Source:", self.descSourceCfg),
                 getConfigListEntry("Ratings & Descriptions Language:", self.ratingsLangCfg),
@@ -955,6 +959,24 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
             dynamic_fn=lambda c: "Status: API key set in settings (hidden)." if str(c.value or "").strip() else "Status: Empty (falls back to ai_key.txt if present).",
         )
         self._reg_help(
+            self.omdbApiKeyCfg,
+            "OMDb API Key (VPN-safe IMDb / RT)",
+            "Optional (Free at omdbapi.com)",
+            "Free OMDb API key (1,000 req/day). Responds directly behind VPNs where TMDB/IMDb/RT scraping time out.\n"
+            "• Adds IMDb rating, Rotten Tomatoes Critics %, official poster & plot by IMDb ID (or rescues unmatched titles).\n"
+            "• Press OK to enter via virtual keyboard, or save in /etc/enigma2/xstreamitypvr/omdb_key.txt.",
+            dynamic_fn=lambda c: "Status: OMDb key set in settings (hidden)." if str(c.value or "").strip() else "Status: Empty (falls back to omdb_key.txt if present).",
+        )
+        self._reg_help(
+            self.mdblistApiKeyCfg,
+            "MDBList API Key (VPN-safe Multi-Ratings)",
+            "Optional (Free at mdblist.com)",
+            "Free MDBList API key (1,000 req/day). Responds directly behind VPNs where TMDB and scrapers are blocked.\n"
+            "• Fetches aggregated IMDb, TMDB, Rotten Tomatoes Critics & Audience scores in a single fast request.\n"
+            "• Press OK to enter via virtual keyboard, or save in /etc/enigma2/xstreamitypvr/mdblist_key.txt.",
+            dynamic_fn=lambda c: "Status: MDBList key set in settings (hidden)." if str(c.value or "").strip() else "Status: Empty (falls back to mdblist_key.txt if present).",
+        )
+        self._reg_help(
             self.ratingSourceCfg,
             "Default VOD/Series Rating Source",
             "Default: TMDB (0-10)",
@@ -962,7 +984,7 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
             "• If the preferred source has no score for an item, other cached sources can still appear as fallback.",
             values={
                 "tmdb": "The Movie Database community score (0.0–10.0).",
-                "imdb": "IMDb score via Cinemeta (0.0–10.0).",
+                "imdb": "IMDb score via Cinemeta / OMDb / MDBList (0.0–10.0).",
                 "rt_critic": "Rotten Tomatoes Tomatometer critics percentage (0–100%).",
                 "rt_audience": "Rotten Tomatoes Popcornmeter audience percentage (0–100%).",
                 "filmaffinity": "FilmAffinity user rating (0.0–10.0).",
@@ -976,7 +998,7 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
             "• Automatically falls back to another cached provider if the preferred one has no description.",
             values={
                 "tmdb": "Localized TMDB synopsis (matches your TMDB/Ratings language).",
-                "imdb": "IMDb / Cinemeta synopsis (usually English).",
+                "imdb": "IMDb / Cinemeta / OMDb synopsis (usually English).",
                 "rt": "Rotten Tomatoes synopsis (English).",
                 "filmaffinity": "FilmAffinity synopsis (Spanish or English depending on language).",
             },
@@ -1151,7 +1173,7 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
 
         if tab_key == "all":
             self.list = self._buildAllEntries()
-            count_txt = "47 settings"
+            count_txt = "49 settings"
         else:
             self.list = list(self._groups.get(tab_key, []))
             count_txt = "{} item(s)".format(len(self.list))
@@ -1175,7 +1197,7 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
             self["help_title"].setText(str(curr[0]).strip("─ "))
             self["help_default"].setText("Section Header")
             self["help_body"].setText(
-                "This line groups related settings together inside the 'All (47)' view.\n"
+                "This line groups related settings together inside the 'All (49)' view.\n"
                 "Use UP/DOWN to move to a setting, or press [1]-[6] / CH- / CH+ to switch directly to a focused category tab."
             )
             self["help_current"].setText("▶ Header row (no editable value)")
@@ -1207,7 +1229,7 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         self["help_current"].setText("▶ Current value: {}".format(cur_txt))
 
     # ------------------------------------------------------------------
-    # Actions & Persistence (100% unchanged JSON schema)
+    # Actions & Persistence (100% unchanged JSON schema + OMDb/MDBList keys)
     # ------------------------------------------------------------------
     def openBackupRestore(self):
         from .backup_restore_screen import BackupRestoreScreen
@@ -1342,6 +1364,8 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
         self.pvr_cfg["ai_epg_provider"] = self.aiProviderCfg.value
         self.pvr_cfg["ai_epg_language"] = self.aiLangCfg.value
         self.pvr_cfg["ai_api_key"] = str(self.aiApiKeyCfg.value or "").strip()
+        self.pvr_cfg["omdb_api_key"] = str(self.omdbApiKeyCfg.value or "").strip()
+        self.pvr_cfg["mdblist_api_key"] = str(self.mdblistApiKeyCfg.value or "").strip()
 
         self.pvr_cfg["enable_openvix_live_info"] = bool(self.enableOpenViXLiveInfoCfg.value)
         self.pvr_cfg["openvix_live_info_key"] = self.openViXLiveKeyCfg.value
@@ -1374,6 +1398,11 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
 
         save_pvr_settings(self.pvr_cfg)
         try:
+            from ..core.tv_guide_providers import GLOBAL_HOST_BREAKER
+            GLOBAL_HOST_BREAKER.clear_all()
+        except Exception:
+            pass
+        try:
             from ..core.openvix_hook import refresh_openvix_infobar_hotkeys
             refresh_openvix_infobar_hotkeys()
         except Exception:
@@ -1382,3 +1411,4 @@ class PVRSettingsScreen(ConfigListScreen, Screen):
 
     def cancel(self):
         self.close()
+# EOF

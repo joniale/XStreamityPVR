@@ -496,6 +496,11 @@ def _get_relational_db_cached(force=False):
                     break
                 except Exception:
                     pass
+        if score is None and rmap.get(RATING_SOURCE_RT_CRITIC):
+            try:
+                score = round(float(str(rmap[RATING_SOURCE_RT_CRITIC]).rstrip('%')) / 10.0, 1)
+            except Exception:
+                pass
         kind = str(sh.get("kind", "show") or "show").lower()
         if kind == "movie":
             t_set = ["movie"]

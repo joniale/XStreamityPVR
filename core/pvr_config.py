@@ -12,6 +12,8 @@ PVR_ROOT_DIR = "/media/hdd/movie/pvrstreamity"
 
 PVR_SETTINGS_FILE = os.path.join(ETC_DIR, "pvr_settings.json")
 AI_KEY_FILE = os.path.join(ETC_DIR, "ai_key.txt")
+OMDB_KEY_FILE = os.path.join(ETC_DIR, "omdb_key.txt")
+MDBLIST_KEY_FILE = os.path.join(ETC_DIR, "mdblist_key.txt")
 TIMERS_FILE = os.path.join(ETC_DIR, "timers.json")
 AUTOTIMERS_FILE = os.path.join(ETC_DIR, "autotimers.json")
 QUEUE_FILE = os.path.join(ETC_DIR, "queue.json")
@@ -85,6 +87,8 @@ DEFAULT_PVR_SETTINGS = {
     "ai_epg_provider": AI_PROVIDER_GROQ_AUTO,
     "ai_epg_language": "auto",
     "ai_api_key": "",
+    "omdb_api_key": "",
+    "mdblist_api_key": "",
     "tv_guide_region": "auto",
     "alt_epg_refresh_days": 1,
     "alt_epg_auto_bg": True,
@@ -110,17 +114,29 @@ _cfg_cache = None
 _cfg_cache_mtime = -1.0
 
 
-def get_ai_api_key():
-    key = str(get_setting("ai_api_key", "") or "").strip()
+def _read_secret_key(setting_name, fallback_file):
+    key = str(get_setting(setting_name, "") or "").strip()
     if key:
         return key
-    if os.path.isfile(AI_KEY_FILE):
+    if os.path.isfile(fallback_file):
         try:
-            with open(AI_KEY_FILE, "r", encoding="utf-8") as f:
+            with open(fallback_file, "r", encoding="utf-8") as f:
                 return f.read().strip()
         except Exception:
             pass
     return ""
+
+
+def get_ai_api_key():
+    return _read_secret_key("ai_api_key", AI_KEY_FILE)
+
+
+def get_omdb_api_key():
+    return _read_secret_key("omdb_api_key", OMDB_KEY_FILE)
+
+
+def get_mdblist_api_key():
+    return _read_secret_key("mdblist_api_key", MDBLIST_KEY_FILE)
 
 
 def get_effective_epg_language_code():

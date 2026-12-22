@@ -149,6 +149,7 @@ def _format_artwork_caption(info, ctx):
         (RATING_SOURCE_TMDB, "TMDB"),
         (RATING_SOURCE_FA, "FA"),
         (RATING_SOURCE_RT_CRITIC, "RT"),
+        (RATING_SOURCE_RT_AUDIENCE, "RT-A"),
     ):
         if rmap.get(rk):
             parts.append("★ {} {}".format(rlbl, rmap[rk]))
@@ -215,7 +216,7 @@ class LiveExtraInfoScreen(Screen):
         <!-- Bottom-Left Artwork Card + Useful Show/Rating Tags -->
         <eLabel position="100,252" size="376,556" backgroundColor="#00161b22" zPosition="2" />
         <widget name="cover_img" position="108,260" size="360,540" zPosition="3" transparent="1" alphatest="blend" />
-        <widget name="artwork_caption" position="100,816" size="376,34" font="Regular;20" foregroundColor="#79c0ff" backgroundColor="#100d1117" halign="center" transparent="1" zPosition="3" />
+        <widget name="artwork_caption" position="100,816" size="376,34" font="Regular;20" foregroundColor="#79c0ff" backgroundColor="#00161b22" halign="center" transparent="1" zPosition="3" />
 
         <!-- Center Content Area: Title, Episode, Ratings, Facts, Credits, Auto-Scrolling Overview -->
         <widget name="title_label" position="516,246" size="1304,52" font="Regular;40" foregroundColor="#f0f6fc" backgroundColor="#100d1117" transparent="1" zPosition="3" />
@@ -635,7 +636,7 @@ class LiveExtraInfoScreen(Screen):
         self["credits_label"].setText("")
         self["badges_label"].setText("Loading...")
         self["artwork_caption"].setText(_format_artwork_caption(None, ctx))
-        self["status_label"].setText("Checking USB cache, TMDB, Cinemeta, TVMaze & FilmAffinity...")
+        self["status_label"].setText("Checking USB cache, Cinemeta, AI, TMDB & OMDb/MDBList...")
         self._setTextLines(epg_d or "Searching program information...")
         self._update_clock_and_timing(force_badge=True)
 
@@ -779,8 +780,9 @@ class LiveExtraInfoScreen(Screen):
                         if req_id == self._req_id:
                             self._pending_result = updated
                             self._pending_status = ""
-                    if updated.get("fa_poster") and (not self._got_cover or not self._got_backdrop):
-                        self._prepareImagesAsync(updated, req_id, cancel_ev, fallback_url=updated["fa_poster"])
+                    fallback_art = updated.get("omdb_poster") or updated.get("fa_poster")
+                    if fallback_art and (not self._got_cover or not self._got_backdrop):
+                        self._prepareImagesAsync(updated, req_id, cancel_ev, fallback_url=fallback_art)
                 else:
                     with self._lock:
                         if req_id == self._req_id:
@@ -962,6 +964,7 @@ class LiveExtraInfoScreen(Screen):
         cover_candidates = [
             info.get("rpdb_poster"),
             info.get("cover_url"),
+            info.get("omdb_poster"),
             info.get("imdb_poster"),
             info.get("fa_poster"),
             info.get("episode_still_url"),
@@ -972,6 +975,7 @@ class LiveExtraInfoScreen(Screen):
             info.get("backdrop_url"),
             info.get("episode_still_url"),
             info.get("cover_url"),
+            info.get("omdb_poster"),
             info.get("rpdb_poster"),
             info.get("imdb_poster"),
             info.get("fa_poster"),
@@ -1371,3 +1375,4 @@ class LiveExtraInfoScreen(Screen):
 
     def closeScreen(self):
         self.close()
+# EOF

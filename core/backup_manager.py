@@ -14,6 +14,8 @@ import time
 from . import pvr_config
 from .pvr_config import (
     AI_KEY_FILE,
+    MDBLIST_KEY_FILE,
+    OMDB_KEY_FILE,
     AUTOTIMERS_FILE,
     CACHE_STORAGE_FLASH,
     CACHE_STORAGE_HDD,
@@ -347,7 +349,7 @@ def _collect_playlist_files():
             fp = os.path.join(ETC_DIR, fn)
             if not os.path.isfile(fp):
                 continue
-            if (fn.endswith(".txt") and fn != "ai_key.txt") or fn == "x-playlists.json" or fn.endswith("-data.json"):
+            if (fn.endswith(".txt") and fn not in ("ai_key.txt", "omdb_key.txt", "mdblist_key.txt")) or fn == "x-playlists.json" or fn.endswith("-data.json"):
                 etc_files.append(fp)
                 seen.add(os.path.realpath(fp))
 
@@ -501,7 +503,7 @@ def discover_exportable_modules():
             "scope": "flash",
         })
 
-    cfg_files = [p for p in (PVR_SETTINGS_FILE, AI_KEY_FILE, TIMERS_FILE, AUTOTIMERS_FILE, _RESUMEPOINTS_FILE) if os.path.isfile(p)]
+    cfg_files = [p for p in (PVR_SETTINGS_FILE, AI_KEY_FILE, OMDB_KEY_FILE, MDBLIST_KEY_FILE, TIMERS_FILE, AUTOTIMERS_FILE, _RESUMEPOINTS_FILE) if os.path.isfile(p)]
     enigma_xspvr = _read_enigma_settings_by_prefixes(("config.plugins.XStreamityPVR.",))
     cfg_sz = sum(os.path.getsize(p) for p in cfg_files) + sum(len(k) + len(v) + 2 for k, v in enigma_xspvr.items())
     available.append({
@@ -908,7 +910,7 @@ def main(archive_path):
         if "xstreamitypvr_config" in mods:
             sd = os.path.join(staging, "xstreamitypvr_config")
             os.makedirs(ETC_DIR, exist_ok=True)
-            for fn in ("pvr_settings.json", "ai_key.txt", "timers.json", "autotimers.json", "resumepoints.pkl"):
+            for fn in ("pvr_settings.json", "ai_key.txt", "omdb_key.txt", "mdblist_key.txt", "timers.json", "autotimers.json", "resumepoints.pkl"):
                 sp = os.path.join(sd, fn)
                 if os.path.isfile(sp):
                     shutil.copy2(sp, os.path.join(ETC_DIR, fn))
@@ -1203,7 +1205,7 @@ def export_backup_archive(selected_keys, dest_dir=None, filename=None, include_i
             mod_dir = os.path.join(staging, "xstreamitypvr_config")
             os.makedirs(mod_dir, exist_ok=True)
             cnt = 0
-            for src in (PVR_SETTINGS_FILE, AI_KEY_FILE, TIMERS_FILE, AUTOTIMERS_FILE, _RESUMEPOINTS_FILE):
+            for src in (PVR_SETTINGS_FILE, AI_KEY_FILE, OMDB_KEY_FILE, MDBLIST_KEY_FILE, TIMERS_FILE, AUTOTIMERS_FILE, _RESUMEPOINTS_FILE):
                 if os.path.isfile(src):
                     shutil.copy2(src, os.path.join(mod_dir, os.path.basename(src)))
                     cnt += 1
@@ -1556,7 +1558,7 @@ def restore_backup_archive(archive_path, selected_keys):
             src_dir = os.path.join(staging, "xstreamitypvr_config")
             if os.path.isdir(src_dir):
                 os.makedirs(ETC_DIR, exist_ok=True)
-                for fn in ("pvr_settings.json", "ai_key.txt", "timers.json", "autotimers.json", "resumepoints.pkl"):
+                for fn in ("pvr_settings.json", "ai_key.txt", "omdb_key.txt", "mdblist_key.txt", "timers.json", "autotimers.json", "resumepoints.pkl"):
                     sp = os.path.join(src_dir, fn)
                     if os.path.isfile(sp):
                         shutil.copy2(sp, os.path.join(ETC_DIR, fn))
