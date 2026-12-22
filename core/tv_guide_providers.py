@@ -69,6 +69,10 @@ _RE_TRAILING_COUNTRY = re.compile(
     r"\s+(?:de|es|at|ch|uk|us|fr|it|pt|nl|pl|tr|ru)$",
     re.IGNORECASE,
 )
+_RE_LEADING_ARTICLE = re.compile(
+    r"^(?:the|a|an|der|die|das|el|la|los|las|un|una|le|les|il|lo|ein|eine)\s+",
+    re.IGNORECASE,
+)
 
 # Region-scoped aliases to avoid cross-country collisions (e.g. ES "Tele 5" vs DE "TELE 5")
 _REGIONAL_ALIASES = {
@@ -269,6 +273,57 @@ def _strip_accents(text):
         return str(text)
 
 
+def _slot_titles_match(title_a, title_b):
+    a = _strip_accents(str(title_a or "")).lower()
+    b = _strip_accents(str(title_b or "")).lower()
+    a = re.sub(r"[^a-z0-9\s]+", " ", a)
+    b = re.sub(r"[^a-z0-9\s]+", " ", b)
+    a = _RE_LEADING_ARTICLE.sub("", re.sub(r"\s+", " ", a).strip())
+    b = _RE_LEADING_ARTICLE.sub("", re.sub(r"\s+", " ", b).strip())
+    if not a or not b:
+        return False
+    if a == b or (len(a) >= 4 and (a in b or b in a)):
+        return True
+    return difflib.SequenceMatcher(None, a, b).ratio() >= 0.62
+
+
+def _extract_xmltv_date_year(elem):
+    raw_date = (elem.findtext("date") or "").strip()
+    if not raw_date:
+        return ""
+    m = re.search(r"\b(19\d{2}|20\d{2})\b", raw_date)
+    if not m:
+        return ""
+    try:
+        yr = int(m.group(1))
+        if 1915 <= yr <= datetime.now().year + 1:
+            return str(yr)
+    except Exception:
+        pass
+    return ""
+
+
+def _extract_xmltv_credits(elem):
+    credits_el = elem.find("credits")
+    if credits_el is None:
+        return "", ""
+    dirs = []
+    for d in credits_el.findall("director"):
+        txt = (d.text or "").strip()
+        if txt and txt not in dirs:
+            dirs.append(txt)
+        if len(dirs) >= 2:
+            break
+    acts = []
+    for a in credits_el.findall("actor"):
+        txt = (a.text or "").strip()
+        if txt and txt not in acts:
+            acts.append(txt)
+        if len(acts) >= 4:
+            break
+    return ", ".join(dirs)[:120], ", ".join(acts)[:200]
+
+
 def normalize_channel_name(name):
     if not name:
         return ""
@@ -360,6 +415,8 @@ class TVGuideRepository:
     Multi-Source Streaming Alternative TV Guide Repository with O(1) RAM index
     + O(log N) bisect. Supports Koala 15d, TDTChannels, EPGShare01 (DE/AT/ES),
     EPG.pw (DE/ES), and local /etc/epgimport Rytec feeds with HostBreaker safety.
+    Extracts XMLTV <date> and <credits> (<director>/<actor>) and merges complementary
+    metadata across sources inside lookup_schedule().
     """
 
     _instance = None
@@ -759,7 +816,10 @@ class TVGuideRepository:
                                     ep_sys = (ep_el.attrib.get("system", "") or "").strip().lower() if ep_el is not None else ""
                                     ic_el = elem.find("icon")
                                     icon = ic_el.attrib.get("src", "").strip() if ic_el is not None else ""
-                                    idx.setdefault(norm, []).append({
+                                    yr = _extract_xmltv_date_year(elem)
+                                    dirs_str, acts_str = _extract_xmltv_credits(elem)
+
+                                    ev_obj = {
                                         "s": s_ts,
                                         "e": e_ts,
                                         "t": title,
@@ -769,7 +829,14 @@ class TVGuideRepository:
                                         "g": cat,
                                         "ep": ep_n,
                                         "eps": ep_sys,
-                                    })
+                                    }
+                                    if yr:
+                                        ev_obj["y"] = yr
+                                    if dirs_str:
+                                        ev_obj["dir"] = dirs_str
+                                    if acts_str:
+                                        ev_obj["act"] = acts_str
+                                    idx.setdefault(norm, []).append(ev_obj)
                             if root is not None:
                                 root.clear()
 
@@ -1100,6 +1167,9 @@ class TVGuideRepository:
                         "genre": cur.get("g", ""),
                         "ep_num": cur.get("ep", ""),
                         "ep_sys": cur.get("eps", ""),
+                        "year": cur.get("y", ""),
+                        "director": cur.get("dir", ""),
+                        "cast": cur.get("act", ""),
                         "start_ts": float(cur.get("s", 0)),
                         "end_ts": float(cur.get("e", 0)),
                         "next_title": nxt.get("t", "") if nxt else "",
@@ -1111,6 +1181,12 @@ class TVGuideRepository:
         return results
 
     def lookup_schedule(self, channel_name, at_ts=None, region_hint="auto", fallback_lang="en", allow_initial_sync=True, fuzzy=True):
+        """
+        Multi-source schedule lookup with complementary metadata merging.
+        Checks all enabled bundles for the same channel and time slot so missing
+        year, director, cast, genre, episode-num, icon or richer descriptions are
+        filled in from secondary sources (e.g. EPGShare01 DE + EPG.pw DE + Rytec DE).
+        """
         if region_hint == "disabled":
             return None
         at_ts = float(at_ts or time.time())
@@ -1123,6 +1199,8 @@ class TVGuideRepository:
             reg = "all"
 
         best_result = None
+        sources_used = []
+
         for key, src_label in self._ordered_keys_for_region(reg):
             bundle = self._get_bundle_nonblocking(key, allow_initial_sync=allow_initial_sync)
             if not bundle:
@@ -1132,28 +1210,63 @@ class TVGuideRepository:
             if not entry:
                 continue
             cur, nxt = self._pick_now_and_next_bisect(entry, at_ts)
-            if cur:
-                res = {
-                    "source": src_label,
-                    "matched_channel": entry[0],
-                    "title": cur.get("t", ""),
-                    "subtitle": cur.get("st", ""),
-                    "desc": cur.get("d", ""),
-                    "icon": cur.get("c", ""),
-                    "genre": cur.get("g", ""),
-                    "ep_num": cur.get("ep", ""),
-                    "ep_sys": cur.get("eps", ""),
-                    "start_ts": float(cur.get("s", 0)),
-                    "end_ts": float(cur.get("e", 0)),
-                    "next_title": nxt.get("t", "") if nxt else "",
-                    "next_desc": nxt.get("d", "") if nxt else "",
-                    "next_start_ts": float(nxt.get("s", 0)) if nxt else 0.0,
-                    "next_end_ts": float(nxt.get("e", 0)) if nxt else 0.0,
-                }
-                if res["desc"] or res["icon"]:
-                    return res
-                if best_result is None:
-                    best_result = res
+            if not cur:
+                continue
+
+            cand = {
+                "source": src_label,
+                "matched_channel": entry[0],
+                "title": cur.get("t", ""),
+                "subtitle": cur.get("st", ""),
+                "desc": cur.get("d", ""),
+                "icon": cur.get("c", ""),
+                "genre": cur.get("g", ""),
+                "ep_num": cur.get("ep", ""),
+                "ep_sys": cur.get("eps", ""),
+                "year": cur.get("y", ""),
+                "director": cur.get("dir", ""),
+                "cast": cur.get("act", ""),
+                "start_ts": float(cur.get("s", 0)),
+                "end_ts": float(cur.get("e", 0)),
+                "next_title": nxt.get("t", "") if nxt else "",
+                "next_desc": nxt.get("d", "") if nxt else "",
+                "next_start_ts": float(nxt.get("s", 0)) if nxt else 0.0,
+                "next_end_ts": float(nxt.get("e", 0)) if nxt else 0.0,
+            }
+
+            if best_result is None:
+                best_result = cand
+                sources_used.append(src_label)
+                continue
+
+            # Only merge complementary metadata when it refers to the same broadcast slot and title
+            same_slot = abs(cand["start_ts"] - best_result["start_ts"]) <= 300.0
+            if not same_slot or not _slot_titles_match(best_result["title"], cand["title"]):
+                continue
+
+            enriched = False
+            if len(cand["desc"]) > len(best_result["desc"]) + 15:
+                best_result["desc"] = cand["desc"]
+                enriched = True
+            for field in ("subtitle", "icon", "genre", "ep_num", "ep_sys", "year", "director", "cast"):
+                if not best_result.get(field) and cand.get(field):
+                    best_result[field] = cand[field]
+                    enriched = True
+            if cand.get("next_title") and (
+                not best_result.get("next_title")
+                or len(cand.get("next_desc", "")) > len(best_result.get("next_desc", "")) + 15
+            ):
+                best_result["next_title"] = cand["next_title"]
+                best_result["next_desc"] = cand["next_desc"]
+                best_result["next_start_ts"] = cand["next_start_ts"]
+                best_result["next_end_ts"] = cand["next_end_ts"]
+                enriched = True
+
+            if enriched and src_label not in sources_used:
+                sources_used.append(src_label)
+
+        if best_result is not None and sources_used:
+            best_result["source"] = " + ".join(sources_used)
         return best_result
 
     def lookup_wikipedia(self, query_title, lang="es", cancel_event=None):

@@ -30,6 +30,16 @@ _LIVE_INFO_KEY_TO_ACTION = {
     "yellow_infobar": "yellow",
 }
 
+# Hotkeys safe to bind inside OpenViX ChannelSelection (Yellow is reserved for Providers / channel_providers mode)
+_CSEL_ALLOWED_KEY_MODES = (
+    "stop_live",
+    "info_long",
+    "epg_long",
+    "subtitle_long",
+    "help_long",
+    "text_btn",
+)
+
 
 def extract_iptv_info_from_sref(sref):
     """
@@ -143,6 +153,7 @@ def _rebind_actionmap_key(target_screen, map_keys, action_name, wrapper_fn):
 
 
 def _patch_live_instances(rec_wrapper, epgsearch_wrapper, imdb_wrapper, providers_wrapper):
+    seen_csels = set()
     try:
         from Screens.InfoBar import InfoBar
         ib = getattr(InfoBar, "instance", None)
@@ -155,14 +166,17 @@ def _patch_live_instances(rec_wrapper, epgsearch_wrapper, imdb_wrapper, provider
             csel = getattr(ib, "servicelist", None)
             if csel is not None:
                 _rebind_actionmap_key(csel, ("ChannelSelectBaseActions",), "showProviders", providers_wrapper)
+                _attach_csel_hotkey_map(csel)
+                seen_csels.add(id(csel))
     except Exception as e:
         print("[XStreamityPVR][OpenViXHook] Patch InfoBar note:", e)
 
     try:
         from Screens.ChannelSelection import ChannelSelection
         csel_inst = getattr(ChannelSelection, "instance", None)
-        if csel_inst is not None:
+        if csel_inst is not None and id(csel_inst) not in seen_csels:
             _rebind_actionmap_key(csel_inst, ("ChannelSelectBaseActions",), "showProviders", providers_wrapper)
+            _attach_csel_hotkey_map(csel_inst)
     except Exception as e:
         print("[XStreamityPVR][OpenViXHook] Patch ChannelSelection note:", e)
 
@@ -192,47 +206,127 @@ def _on_infobar_live_info_hotkey(ib, act_name):
     return 0
 
 
-def _sync_infobar_hotkey_map(ib):
-    if ib is None or "XStreamityPVRHotkeyActions" not in ib:
-        return
-    am = ib["XStreamityPVRHotkeyActions"]
-    enabled = bool(get_setting("enable_openvix_live_info", True))
-    key_mode = str(get_setting("openvix_live_info_key", "stop_live") or "stop_live")
-    action_id = _LIVE_INFO_KEY_TO_ACTION.get(key_mode)
+def _get_highlighted_sref_from_csel(csel):
+    sref = None
+    try:
+        if hasattr(csel, "getCurrentSelection"):
+            sref = csel.getCurrentSelection()
+        if sref is None and hasattr(csel, "servicelist") and hasattr(csel.servicelist, "getCurrent"):
+            sref = csel.servicelist.getCurrent()
+    except Exception:
+        sref = None
+    return sref
 
-    if enabled and action_id:
-        am.actions = {
-            action_id: lambda _ib=ib, _act=action_id: _on_infobar_live_info_hotkey(_ib, _act)
-        }
+
+def _on_csel_live_info_hotkey(csel, act_name):
+    if not get_setting("enable_openvix_live_info", True):
+        return 0
+
+    sess = getattr(csel, "session", None) or _ROOT_SESSION
+    if sess is None or getattr(sess, "current_dialog", None) is not csel:
+        return 0
+
+    try:
+        sref = _get_highlighted_sref_from_csel(csel)
+        if sref is None:
+            return 0
+        flags = getattr(sref, "flags", 0)
+        # Skip bouquets, directories, and channel separator markers without zapping
+        skip_mask = getattr(eServiceReference, "flagDirectory", 7) | 7 | getattr(eServiceReference, "isMarker", 64)
+        if flags & skip_mask:
+            return 0
+        open_live_extra_info_from_sref(sess, sref)
+        return 1
+    except Exception as e:
+        print("[XStreamityPVR][OpenViXHook] ChannelSelection hotkey error ({}): {}".format(act_name, e))
+    return 0
+
+
+def _sync_action_map(screen, map_name, action_id, handler_fn, label):
+    if screen is None or map_name not in screen:
+        return
+    am = screen[map_name]
+    was_bound = bool(getattr(am, "bound", False))
+    if was_bound:
+        try:
+            am.execEnd()
+        except Exception:
+            pass
+
+    if action_id:
+        am.actions = {action_id: handler_fn}
         am.setEnabled(True)
-        if getattr(ib, "execing", False) and not getattr(am, "bound", False):
+        if getattr(screen, "execing", False):
             try:
                 am.execBegin()
             except Exception:
                 pass
-        print("[XStreamityPVR][OpenViXHook] Active Live Info shortcut on InfoBar: '{}' (mode={}).".format(action_id, key_mode))
+        print("[XStreamityPVR][OpenViXHook] Active Live Info shortcut on {}: '{}'.".format(label, action_id))
     else:
         am.actions = {}
         am.setEnabled(False)
 
 
+def _sync_infobar_hotkey_map(ib):
+    enabled = bool(get_setting("enable_openvix_live_info", True))
+    key_mode = str(get_setting("openvix_live_info_key", "stop_live") or "stop_live")
+    action_id = _LIVE_INFO_KEY_TO_ACTION.get(key_mode) if enabled else None
+    handler = (lambda _ib=ib, _act=action_id: _on_infobar_live_info_hotkey(_ib, _act)) if action_id else None
+    _sync_action_map(ib, "XStreamityPVRHotkeyActions", action_id, handler, "InfoBar")
+
+
+def _sync_csel_hotkey_map(csel):
+    enabled = bool(get_setting("enable_openvix_live_info", True))
+    key_mode = str(get_setting("openvix_live_info_key", "stop_live") or "stop_live")
+    action_id = _LIVE_INFO_KEY_TO_ACTION.get(key_mode) if (enabled and key_mode in _CSEL_ALLOWED_KEY_MODES) else None
+    handler = (lambda _cs=csel, _act=action_id: _on_csel_live_info_hotkey(_cs, _act)) if action_id else None
+    _sync_action_map(csel, "XStreamityPVRCSelHotkeyActions", action_id, handler, "ChannelSelection")
+
+
 def _attach_infobar_hotkey_map(ib):
     if ib is None:
         return
-    if "XStreamityPVRHotkeyActions" not in ib:
-        ib["XStreamityPVRHotkeyActions"] = ActionMap(["ButtonSetupActions"], {}, prio=-15)
-    _sync_infobar_hotkey_map(ib)
+    try:
+        if "XStreamityPVRHotkeyActions" not in ib:
+            ib["XStreamityPVRHotkeyActions"] = ActionMap(["ButtonSetupActions"], {}, prio=-15)
+        _sync_infobar_hotkey_map(ib)
+    except Exception as e:
+        print("[XStreamityPVR][OpenViXHook] _attach_infobar_hotkey_map note:", e)
+
+
+def _attach_csel_hotkey_map(csel):
+    if csel is None:
+        return
+    try:
+        if "XStreamityPVRCSelHotkeyActions" not in csel:
+            csel["XStreamityPVRCSelHotkeyActions"] = ActionMap(["ButtonSetupActions"], {}, prio=-15)
+        _sync_csel_hotkey_map(csel)
+    except Exception as e:
+        print("[XStreamityPVR][OpenViXHook] _attach_csel_hotkey_map note:", e)
 
 
 def refresh_openvix_infobar_hotkeys():
-    """Update live InfoBar single-button Extra EPG Info shortcut immediately after saving Settings."""
+    """Update live InfoBar and ChannelSelection Extra EPG Info shortcuts immediately after saving Settings."""
+    seen_csels = set()
     try:
         from Screens.InfoBar import InfoBar
         ib = getattr(InfoBar, "instance", None)
         if ib is not None:
             _attach_infobar_hotkey_map(ib)
+            csel = getattr(ib, "servicelist", None)
+            if csel is not None:
+                _attach_csel_hotkey_map(csel)
+                seen_csels.add(id(csel))
     except Exception as e:
-        print("[XStreamityPVR][OpenViXHook] refresh_openvix_infobar_hotkeys note:", e)
+        print("[XStreamityPVR][OpenViXHook] refresh_openvix_infobar_hotkeys InfoBar note:", e)
+
+    try:
+        from Screens.ChannelSelection import ChannelSelection
+        csel_inst = getattr(ChannelSelection, "instance", None)
+        if csel_inst is not None and id(csel_inst) not in seen_csels:
+            _attach_csel_hotkey_map(csel_inst)
+    except Exception as e:
+        print("[XStreamityPVR][OpenViXHook] refresh_openvix_infobar_hotkeys ChannelSelection note:", e)
 
 
 def _install_epgimport_post_hook():
@@ -308,11 +402,12 @@ def install_openvix_hooks(session):
     try:
         from Screens.InfoBar import InfoBar
         from Screens.InfoBarGenerics import InfoBarExtensions, InfoBarInstantRecord
-        from Screens.ChannelSelection import ChannelSelectionBase
+        from Screens.ChannelSelection import ChannelSelection, ChannelSelectionBase
         from Components.Timeshift import InfoBarTimeshift
         import RecordTimer as RTModule
 
         orig_infobar_init = InfoBar.__init__
+        orig_csel_init = ChannelSelection.__init__
         orig_stop_timeshift = InfoBarTimeshift.stopTimeshift
         orig_instant_record = InfoBarInstantRecord.instantRecord
         orig_do_activate = RTModule.RecordTimer.doActivate
@@ -324,6 +419,13 @@ def install_openvix_hooks(session):
         def _hooked_infobar_init(self, *args, **kwargs):
             orig_infobar_init(self, *args, **kwargs)
             _attach_infobar_hotkey_map(self)
+            csel = getattr(self, "servicelist", None)
+            if csel is not None:
+                _attach_csel_hotkey_map(csel)
+
+        def _hooked_csel_init(self, *args, **kwargs):
+            orig_csel_init(self, *args, **kwargs)
+            _attach_csel_hotkey_map(self)
 
         def _hooked_stop_timeshift(self, *args, **kwargs):
             global _LAST_TIMESHIFT_STOP_TS
@@ -417,17 +519,14 @@ def install_openvix_hooks(session):
             if get_setting("enable_openvix_live_info", True) and get_setting("openvix_live_info_key", "stop_live") == "channel_providers":
                 sess = getattr(self, "session", None) or session
                 try:
-                    sref = None
-                    if hasattr(self, "getCurrentSelection"):
-                        sref = self.getCurrentSelection()
-                    if sref is None and hasattr(self, "servicelist") and hasattr(self.servicelist, "getCurrent"):
-                        sref = self.servicelist.getCurrent()
+                    sref = _get_highlighted_sref_from_csel(self)
                     if sref is None:
                         sref = sess.nav.getCurrentlyPlayingServiceReference()
 
                     if sref is not None:
                         flags = getattr(sref, "flags", 0)
-                        if not (flags & (eServiceReference.flagDirectory | 7)):
+                        skip_mask = getattr(eServiceReference, "flagDirectory", 7) | 7 | getattr(eServiceReference, "isMarker", 64)
+                        if not (flags & skip_mask):
                             open_live_extra_info_from_sref(sess, sref)
                             return
                 except Exception as e:
@@ -600,6 +699,7 @@ def install_openvix_hooks(session):
             return orig_entry_activate(entry_self)
 
         InfoBar.__init__ = _hooked_infobar_init
+        ChannelSelection.__init__ = _hooked_csel_init
         InfoBarTimeshift.stopTimeshift = _hooked_stop_timeshift
         InfoBarInstantRecord.instantRecord = _hooked_instant_record
         InfoBarExtensions.showEPGSearch = _hooked_show_epg_search
