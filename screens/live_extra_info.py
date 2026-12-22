@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 from concurrent.futures import ThreadPoolExecutor
 import os
+import re
 import tempfile
 import threading
 import time
@@ -34,6 +35,40 @@ from ..plugin import common_path, dir_tmp, skin_directory
 # Visible lines fit inside the description box area
 VISIBLE_LINES = 9
 MAX_TIMELINE_EVENTS = 150
+
+_RE_SE_PREFIX = re.compile(r"^\s*S\d{1,2}\s*[/.\-_x]?\s*E\d{1,3}\s*$", re.I)
+
+
+def _clean_ep_display_title(raw_title):
+    """Strip Rytec '║' compound metadata (e.g. 'S5/E22 ║ Title ║ Series ║ ...')."""
+    s = str(raw_title or "").strip()
+    if not s:
+        return ""
+    if "║" in s:
+        parts = [p.strip() for p in s.split("║") if p.strip()]
+        for p in parts:
+            if not _RE_SE_PREFIX.match(p):
+                return p
+        return parts[0] if parts else s
+    return s
+
+
+def _norm_cmp_snip(text):
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", str(text or "").lower())).strip()
+
+
+def _is_redundant_text(candidate, container):
+    nc = _norm_cmp_snip(candidate)
+    if not nc:
+        return True
+    nk = _norm_cmp_snip(container)
+    if not nk:
+        return False
+    if nc == nk or nc in nk:
+        return True
+    if len(nc) >= 35 and nc[:35] in nk:
+        return True
+    return False
 
 
 def _wrap_text_to_lines(text, max_chars_per_line=82):
@@ -187,10 +222,11 @@ def _format_artwork_caption(info, ctx):
 class LiveExtraInfoScreen(Screen):
     """
     Two-phase progressive Live TV / VOD / Series Information Panel:
+    - Shows BOTH episode-specific info AND generic series overview in default Combined view
+    - Preserves original broadcast EPG text whenever distinct (including short episode teasers)
     - Full EPG timeline browsing with LEFT/RIGHT + [2/INFO/EPG]: Jump to NOW + [3]: First
     - Deduplicates multi-source events at identical time slots
     - Discreet receiver clock & live countdown ('in 1h 05m' / '35m left')
-    - Useful show tags/ratings under poster instead of technical cache labels
     """
 
     skin = """
@@ -257,7 +293,7 @@ class LiveExtraInfoScreen(Screen):
         self._timeline_bg_loaded = False
         self._pending_timeline = None
 
-        self._view_mode = "enriched"  # "enriched" | "series" | "epg"
+        self._view_mode = "enriched"  # "enriched" | "episode" | "series" | "epg"
         self._manual_query = None
 
         self._enricher = LiveEPGEnricher.get_instance()
@@ -384,7 +420,6 @@ class LiveExtraInfoScreen(Screen):
         return merged, chosen_idx
 
     def _find_now_index(self, now_ts=None):
-        """Return index of currently airing event, or first non-ended event, or 0."""
         if not self._events:
             return 0
         now_t = float(now_ts if now_ts is not None else time.time())
@@ -423,10 +458,7 @@ class LiveExtraInfoScreen(Screen):
         if tot <= 1:
             return "UP/DOWN: Scroll | 0: Auto | 1/MENU: Purge & Refresh | YELLOW: View | BLUE: Search"
         now_idx = self._find_now_index()
-        if self._event_index != now_idx:
-            jump_lbl = "[2/INFO: Back to NOW] | 3: First"
-        else:
-            jump_lbl = "2: NOW | 3: First"
+        jump_lbl = "[2/INFO: Back to NOW] | 3: First" if self._event_index != now_idx else "2: NOW | 3: First"
         return "UP/DN: Scroll | L/R: Prev/Next ({}/{}) | {} | 0: Auto | 1/MENU: Purge".format(
             self._event_index + 1, tot, jump_lbl
         )
@@ -449,8 +481,7 @@ class LiveExtraInfoScreen(Screen):
         day_pref = _format_day_prefix(s_ts, now_t)
 
         if s_ts <= now_t < e_ts:
-            rem_txt = _format_rel_delta(e_ts - now_t)
-            return "NOW AIRING  |  {} - {}  •  {} left".format(t1, t2, rem_txt)
+            return "NOW AIRING  |  {} - {}  •  {} left".format(t1, t2, _format_rel_delta(e_ts - now_t))
         if now_t >= e_ts:
             return "FINISHED  |  {}{} - {}".format(day_pref, t1, t2)
 
@@ -494,10 +525,7 @@ class LiveExtraInfoScreen(Screen):
             if os.path.isfile(mp):
                 im = Image.open(mp)
                 im.load()
-                if im.mode in ("RGBA", "LA"):
-                    alpha = im.split()[-1]
-                else:
-                    alpha = im.convert("L")
+                alpha = im.split()[-1] if im.mode in ("RGBA", "LA") else im.convert("L")
                 im.close()
                 return alpha
         except Exception:
@@ -514,11 +542,6 @@ class LiveExtraInfoScreen(Screen):
         self._poll_timer.start(200, False)
 
     def _start_bg_timeline_expand(self):
-        """
-        Extend the EPG timeline in the background using TVGuideRepository
-        (Koala 15d / TDTChannels / EPGShare DE/AT/ES / EPG.pw / Rytec — 0 IPTV conn)
-        so LEFT/RIGHT can keep browsing all available days seamlessly.
-        """
         if self._hide_next_epg or self._timeline_bg_loaded:
             return
         self._timeline_bg_loaded = True
@@ -543,7 +566,7 @@ class LiveExtraInfoScreen(Screen):
                         t = str(ev.get("t", "") or "").strip()
                         if not t or e_ts <= now_t or e_ts <= s_ts:
                             continue
-                        sub = str(ev.get("st", "") or "").strip()
+                        sub = _clean_ep_display_title(ev.get("st", ""))
                         title = "{} - {}".format(t, sub) if (sub and sub.lower() not in t.lower()) else t
                         extra.append({
                             "channel_name": ch_name,
@@ -566,14 +589,11 @@ class LiveExtraInfoScreen(Screen):
 
     def _onCloseCleanup(self):
         self._cancel_event.set()
-        try:
-            self._poll_timer.stop()
-        except Exception:
-            pass
-        try:
-            self._nav_debounce_timer.stop()
-        except Exception:
-            pass
+        for t in (self._poll_timer, self._nav_debounce_timer):
+            try:
+                t.stop()
+            except Exception:
+                pass
         try:
             self.mc.flush(force=True)
         except Exception:
@@ -660,10 +680,7 @@ class LiveExtraInfoScreen(Screen):
                 dp = _format_day_prefix(ns, now_t)
                 in_part = " • in {}".format(_format_rel_delta(ns - now_t)) if ns > now_t else ""
                 t_str = "{}{} - {}{}  ".format(
-                    dp,
-                    datetime.fromtimestamp(ns).strftime("%H:%M"),
-                    datetime.fromtimestamp(ne).strftime("%H:%M"),
-                    in_part,
+                    dp, datetime.fromtimestamp(ns).strftime("%H:%M"), datetime.fromtimestamp(ne).strftime("%H:%M"), in_part
                 )
             nav_hints = []
             if self._event_index > 0:
@@ -685,10 +702,7 @@ class LiveExtraInfoScreen(Screen):
                 dp = _format_day_prefix(ns, now_t)
                 in_part = " • in {}".format(_format_rel_delta(ns - now_t)) if ns > now_t else ""
                 t_str = "{}{} - {}{}  ".format(
-                    dp,
-                    datetime.fromtimestamp(ns).strftime("%H:%M"),
-                    datetime.fromtimestamp(ne).strftime("%H:%M"),
-                    in_part,
+                    dp, datetime.fromtimestamp(ns).strftime("%H:%M"), datetime.fromtimestamp(ne).strftime("%H:%M"), in_part
                 )
             self["next_label"].setText("Next: {}{}  (RIGHT: Next)".format(t_str, nt[:72]))
         elif tot > 1:
@@ -742,11 +756,7 @@ class LiveExtraInfoScreen(Screen):
                 if req_id == self._req_id:
                     self._pending_result = p_info
                     self._pending_status = "AI refining details..."
-            threading.Thread(
-                target=self._prepareImagesAsync,
-                args=(p_info, req_id, cancel_ev),
-                daemon=True,
-            ).start()
+            threading.Thread(target=self._prepareImagesAsync, args=(p_info, req_id, cancel_ev), daemon=True).start()
 
         def _worker():
             try:
@@ -766,11 +776,7 @@ class LiveExtraInfoScreen(Screen):
                         self._pending_result = info
                         self._pending_status = "" if is_complete else "Loading artwork & extra ratings..."
 
-                threading.Thread(
-                    target=self._prepareImagesAsync,
-                    args=(info, req_id, cancel_ev),
-                    daemon=True,
-                ).start()
+                threading.Thread(target=self._prepareImagesAsync, args=(info, req_id, cancel_ev), daemon=True).start()
 
                 if not is_complete and not cancel_ev.is_set():
                     updated = self._enricher.enrich_slow_extras(info, cancel_event=cancel_ev)
@@ -800,8 +806,7 @@ class LiveExtraInfoScreen(Screen):
         if not sig_tuple:
             return False
         with self._lock:
-            prev = self._started_art_sigs.get(slot)
-            if prev == sig_tuple:
+            if self._started_art_sigs.get(slot) == sig_tuple:
                 return False
             self._started_art_sigs[slot] = sig_tuple
             return True
@@ -822,6 +827,7 @@ class LiveExtraInfoScreen(Screen):
         title = str(info.get("display_title") or info.get("epg_title") or "")
         year = str(info.get("year") or ctx.get("year_hint") or "")
         folder = str(info.get("channel_name") or "")
+        sec_name = "live_extra" if not ctx.get("disable_tv_guide") else ("movies" if media_type == "movie" else "series")
 
         def _publish(slot, value):
             if cancel_ev.is_set():
@@ -884,111 +890,49 @@ class LiveExtraInfoScreen(Screen):
             im.close()
             _publish("logo", tmp_out)
 
-        def _proc_cover(urls):
-            sig = (media_type, tmdb_id, imdb_id, title, tuple(u for u in urls if u))
-            if not self._should_fetch_slot("cover", sig):
+        def _proc_slot(slot, kind_s, urls, blur=False):
+            sig = (slot, media_type, tmdb_id, imdb_id, title, tuple(u for u in urls if u))
+            if not self._should_fetch_slot(slot, sig):
                 return
             mp, _tp, src_used = self.mc.download_and_store(
-                urls,
-                kind="poster",
-                media_type=media_type,
-                tmdb_id=tmdb_id,
-                imdb_id=imdb_id,
-                title=title,
-                year=year,
-                section="live_extra" if not ctx.get("disable_tv_guide") else ("movies" if media_type == "movie" else "series"),
-                folder=folder,
-                cancel_event=cancel_ev,
-                use_proxy=True,
+                urls, kind=kind_s, media_type=media_type, tmdb_id=tmdb_id, imdb_id=imdb_id,
+                title=title, year=year, section=sec_name, folder=folder,
+                blur_backdrop=blur, cancel_event=cancel_ev, use_proxy=True,
             )
             if mp and os.path.isfile(mp) and not cancel_ev.is_set():
                 try:
-                    _render_cover_to_slot(mp, src_used)
+                    if slot == "cover":
+                        _render_cover_to_slot(mp, src_used)
+                    elif slot == "backdrop":
+                        _render_backdrop_to_slot(mp)
+                    else:
+                        _render_logo_to_slot(mp)
                 except Exception as e:
-                    print("[XStreamityPVR][LiveExtraInfo] Cover render error:", e)
-
-        def _proc_backdrop(urls):
-            sig = ("bd", media_type, tmdb_id, imdb_id, title, tuple(u for u in urls if u))
-            if not self._should_fetch_slot("backdrop", sig):
-                return
-            mp, _tp, _src_used = self.mc.download_and_store(
-                urls,
-                kind="backdrop",
-                media_type=media_type,
-                tmdb_id=tmdb_id,
-                imdb_id=imdb_id,
-                title=title,
-                year=year,
-                section="live_extra" if not ctx.get("disable_tv_guide") else ("movies" if media_type == "movie" else "series"),
-                folder=folder,
-                blur_backdrop=True,
-                cancel_event=cancel_ev,
-                use_proxy=True,
-            )
-            if mp and os.path.isfile(mp) and not cancel_ev.is_set():
-                try:
-                    _render_backdrop_to_slot(mp)
-                except Exception as e:
-                    print("[XStreamityPVR][LiveExtraInfo] Backdrop render error:", e)
-
-        def _proc_logo(urls):
-            sig = ("lg", media_type, tmdb_id, imdb_id, title, tuple(u for u in urls if u))
-            if not self._should_fetch_slot("logo", sig):
-                return
-            mp, _tp, _src_used = self.mc.download_and_store(
-                urls,
-                kind="logo",
-                media_type=media_type,
-                tmdb_id=tmdb_id,
-                imdb_id=imdb_id,
-                title=title,
-                year=year,
-                section="live_extra" if not ctx.get("disable_tv_guide") else ("movies" if media_type == "movie" else "series"),
-                folder=folder,
-                cancel_event=cancel_ev,
-                use_proxy=True,
-            )
-            if mp and os.path.isfile(mp) and not cancel_ev.is_set():
-                try:
-                    _render_logo_to_slot(mp)
-                except Exception as e:
-                    print("[XStreamityPVR][LiveExtraInfo] Logo render error:", e)
+                    print("[XStreamityPVR][LiveExtraInfo] {} render error: {}".format(slot, e))
 
         if fallback_url:
             if not self._got_cover:
-                _proc_cover([fallback_url])
+                _proc_slot("cover", "poster", [fallback_url])
             if not self._got_backdrop:
-                _proc_backdrop([fallback_url])
+                _proc_slot("backdrop", "backdrop", [fallback_url], blur=True)
             return
 
         cover_candidates = [
-            info.get("rpdb_poster"),
-            info.get("cover_url"),
-            info.get("omdb_poster"),
-            info.get("imdb_poster"),
-            info.get("fa_poster"),
-            info.get("episode_still_url"),
-            info.get("guide_icon"),
-            info.get("picon_url"),
+            info.get("rpdb_poster"), info.get("cover_url"), info.get("omdb_poster"),
+            info.get("imdb_poster"), info.get("fa_poster"), info.get("episode_still_url"),
+            info.get("guide_icon"), info.get("picon_url"),
         ]
         bd_candidates = [
-            info.get("backdrop_url"),
-            info.get("episode_still_url"),
-            info.get("cover_url"),
-            info.get("omdb_poster"),
-            info.get("rpdb_poster"),
-            info.get("imdb_poster"),
-            info.get("fa_poster"),
-            info.get("guide_icon"),
+            info.get("backdrop_url"), info.get("episode_still_url"), info.get("cover_url"),
+            info.get("omdb_poster"), info.get("rpdb_poster"), info.get("imdb_poster"),
+            info.get("fa_poster"), info.get("guide_icon"),
         ]
-        logo_candidates = [
-            info.get("logo_url"),
-        ]
+        logo_candidates = [info.get("logo_url")]
 
         with ThreadPoolExecutor(max_workers=3) as pool:
-            f1 = pool.submit(_proc_cover, cover_candidates)
-            f2 = pool.submit(_proc_backdrop, bd_candidates)
-            f3 = pool.submit(_proc_logo, logo_candidates)
+            f1 = pool.submit(_proc_slot, "cover", "poster", cover_candidates, False)
+            f2 = pool.submit(_proc_slot, "backdrop", "backdrop", bd_candidates, True)
+            f3 = pool.submit(_proc_slot, "logo", "logo", logo_candidates, False)
             f1.result()
             f2.result()
             f3.result()
@@ -1033,26 +977,62 @@ class LiveExtraInfoScreen(Screen):
             self["status_label"].setText(status_msg)
 
         for slot, val in imgs.items():
-            if slot == "cover":
-                path, _src_used = val
-                if path and os.path.isfile(path):
-                    try:
-                        self["cover_img"].instance.setPixmapFromFile(path)
-                    except Exception:
-                        pass
-            elif slot == "backdrop" and val and os.path.isfile(val):
-                try:
+            try:
+                if slot == "cover" and val[0] and os.path.isfile(val[0]):
+                    self["cover_img"].instance.setPixmapFromFile(val[0])
+                elif slot == "backdrop" and val and os.path.isfile(val):
                     self["backdrop_img"].instance.setPixmapFromFile(val)
-                except Exception:
-                    pass
-            elif slot == "logo" and val and os.path.isfile(val):
-                try:
+                elif slot == "logo" and val and os.path.isfile(val):
                     self["logo_img"].instance.setPixmapFromFile(val)
-                except Exception:
-                    pass
+            except Exception:
+                pass
 
         self._update_clock_and_timing(force_badge=False)
         self._tickAutoScroll()
+
+    def _build_combined_body(self, info, ai_tag):
+        """
+        Display BOTH episode-specific details AND generic series overview in the
+        default view, plus distinct original broadcast EPG text (no 30-char cutoff).
+        """
+        kind = str(info.get("kind") or "").lower()
+        ep_code = str(info.get("episode_code") or "").strip()
+        ep_title = _clean_ep_display_title(info.get("episode_title"))
+        ep_ov = str(info.get("episode_overview") or "").strip()
+        series_ov = str(info.get("series_overview") or "").strip()
+        enriched = str(info.get("enriched_desc") or "").strip()
+        epg_desc = str(info.get("epg_desc") or "").strip()
+        orig_desc = str(info.get("orig_epg_desc") or "").strip()
+        raw_epg = orig_desc or epg_desc
+        ai_ep_note = " {}".format(ai_tag) if (info.get("ai_text_used") and ai_tag and ep_ov) else ""
+        ai_gen_note = " {}".format(ai_tag) if (info.get("ai_text_used") and ai_tag and not ep_ov) else ""
+
+        is_tv_ep = (kind == "episode") or bool(ep_code or ep_title or ep_ov)
+        if is_tv_ep:
+            ep_label_parts = [p for p in (ep_code, ep_title) if p]
+            ep_hdr = "[EPISODE: {}]{}".format(" - ".join(ep_label_parts), ai_ep_note) if ep_label_parts else "[EPISODE]{}".format(ai_ep_note)
+            sections = []
+            ep_primary = ep_ov or raw_epg
+            if ep_primary:
+                sections.append("{}\n{}".format(ep_hdr, ep_primary))
+            if series_ov and not _is_redundant_text(series_ov, ep_primary):
+                sections.append("[SERIES OVERVIEW]{}\n{}".format(ai_gen_note, series_ov))
+            if raw_epg and not _is_redundant_text(raw_epg, "\n".join(sections)):
+                sections.append("[EPG Broadcast]\n{}".format(raw_epg))
+
+            header_txt = "Episode + Series Overview" if (ep_primary and series_ov) else ("Episode Synopsis" if ep_primary else "Series Overview")
+            if info.get("ai_text_used") and ai_tag:
+                header_txt += "  {}".format(ai_tag)
+            return header_txt, ("\n\n".join(sections) if sections else "No description available.")
+
+        # Movie / generic show / EPG-only
+        header_txt = "Synopsis / Overview" if enriched else "Program Information"
+        if info.get("ai_text_used") and ai_tag:
+            header_txt += "  {}".format(ai_tag)
+        body = enriched or raw_epg or "No description available."
+        if enriched and raw_epg and not _is_redundant_text(raw_epg, enriched):
+            body = "{}\n\n[EPG Broadcast]\n{}".format(enriched, raw_epg)
+        return header_txt, body
 
     def _renderInfoView(self):
         info = self._current_info
@@ -1127,7 +1107,21 @@ class LiveExtraInfoScreen(Screen):
             cred_line = cred_line[:109].rstrip() + "..."
         self["credits_label"].setText(cred_line)
 
+        ep_title_clean = _clean_ep_display_title(info.get("episode_title"))
+        ep_airdate = str(info.get("episode_airdate") or "").strip()
+        sub_parts = []
+        if info.get("episode_code"):
+            sub_parts.append(info["episode_code"])
+        if ep_title_clean:
+            sub_parts.append(ep_title_clean)
+        if ep_airdate:
+            sub_parts.append(ep_airdate)
+        if not sub_parts and info.get("original_title") and info.get("original_title", "").lower() != (info.get("display_title") or "").lower():
+            sub_parts.append("Orig: {}".format(info["original_title"]))
+        ep_subtitle_line = "  •  ".join(sub_parts)
+
         ai_txt_suffix = "  {}".format(ai_tag) if (info.get("ai_text_used") and ai_tag) else ""
+        has_ep_and_series = bool(info.get("series_overview") and (info.get("episode_overview") or info.get("epg_desc") or info.get("orig_epg_desc")) and (info.get("kind") == "episode" or info.get("episode_code") or ep_title_clean))
 
         if self._view_mode == "epg":
             self["key_yellow"].setText("View: Original Info" if self._hide_next_epg else "View: Original EPG")
@@ -1135,6 +1129,12 @@ class LiveExtraInfoScreen(Screen):
             self["subtitle_label"].setText("Raw Catalog Metadata" if self._hide_next_epg else "Raw Broadcast / EPG Data")
             self["desc_header"].setText("Original Description")
             body = info.get("orig_epg_desc") or info.get("epg_desc") or "No description available."
+        elif self._view_mode == "episode":
+            self["key_yellow"].setText("View: Episode Only")
+            self["title_label"].setText(info.get("display_title") or info.get("epg_title") or info.get("channel_name", ""))
+            self["subtitle_label"].setText(ep_subtitle_line or "Episode Details")
+            self["desc_header"].setText("Episode Synopsis" + ai_txt_suffix)
+            body = info.get("episode_overview") or info.get("orig_epg_desc") or info.get("epg_desc") or "No episode description available."
         elif self._view_mode == "series" and info.get("series_overview"):
             self["key_yellow"].setText("View: Series Overview")
             self["title_label"].setText(info.get("display_title") or "")
@@ -1142,28 +1142,11 @@ class LiveExtraInfoScreen(Screen):
             self["desc_header"].setText("Series Synopsis")
             body = info.get("series_overview") or ""
         else:
-            self["key_yellow"].setText("View: Enriched Info")
+            self["key_yellow"].setText("View: Combined (Ep+Show)" if has_ep_and_series else "View: Enriched Info")
             self["title_label"].setText(info.get("display_title") or info.get("epg_title") or info.get("channel_name", ""))
-            sub_parts = []
-            if info.get("episode_code"):
-                sub_parts.append(info["episode_code"])
-            if info.get("episode_title"):
-                sub_parts.append(info["episode_title"])
-            elif info.get("original_title") and info.get("original_title", "").lower() != (info.get("display_title") or "").lower():
-                sub_parts.append("Orig: {}".format(info["original_title"]))
-            self["subtitle_label"].setText("  •  ".join(sub_parts))
-
-            if info.get("kind") == "episode" and info.get("episode_overview"):
-                self["desc_header"].setText("Episode Synopsis" + ai_txt_suffix)
-            elif info.get("enriched_desc"):
-                self["desc_header"].setText("Synopsis / Overview" + ai_txt_suffix)
-            else:
-                self["desc_header"].setText("Program Information" + ai_txt_suffix)
-
-            body = info.get("enriched_desc") or info.get("epg_desc") or "No description available."
-            if info.get("enriched_desc") and info.get("epg_desc") and info["enriched_desc"] != info["epg_desc"]:
-                if len(info["epg_desc"]) > 30 and info["epg_desc"][:30].lower() not in info["enriched_desc"].lower():
-                    body = "{}\n\n[Source]: {}".format(info["enriched_desc"], info["epg_desc"])
+            self["subtitle_label"].setText(ep_subtitle_line)
+            hdr_txt, body = self._build_combined_body(info, ai_tag)
+            self["desc_header"].setText(hdr_txt)
 
         self._setTextLines(body)
 
@@ -1181,8 +1164,7 @@ class LiveExtraInfoScreen(Screen):
             self["scroll_status"].setText("")
         else:
             cur = self._current_line_offset
-            page_lines = self._all_text_lines[cur : cur + VISIBLE_LINES]
-            visible = "\n".join(page_lines)
+            visible = "\n".join(self._all_text_lines[cur : cur + VISIBLE_LINES])
             cur_p = (cur // 3) + 1
             tot_p = max(1, ((tot - VISIBLE_LINES + 2) // 3) + 1)
             if self._autoscroll_enabled and not self._autoscroll_paused_by_user:
@@ -1258,13 +1240,7 @@ class LiveExtraInfoScreen(Screen):
             "Title: {}"
         ).format(ch, title)
 
-        self.session.openWithCallback(
-            self._onPurgeConfirmed,
-            MessageBox,
-            msg,
-            MessageBox.TYPE_YESNO,
-            default=False,
-        )
+        self.session.openWithCallback(self._onPurgeConfirmed, MessageBox, msg, MessageBox.TYPE_YESNO, default=False)
 
     def _onPurgeConfirmed(self, answer):
         if not answer:
@@ -1278,8 +1254,13 @@ class LiveExtraInfoScreen(Screen):
     def cycleViewMode(self):
         if not self._current_info:
             return
+        info = self._current_info
+        ep_title_clean = _clean_ep_display_title(info.get("episode_title"))
+        is_tv_ep = (info.get("kind") == "episode") or bool(info.get("episode_code") or ep_title_clean or info.get("episode_overview"))
         modes = ["enriched"]
-        if self._current_info.get("series_overview") and self._current_info.get("kind") == "episode":
+        if is_tv_ep and info.get("series_overview"):
+            modes.append("episode")
+        if info.get("series_overview") and is_tv_ep:
             modes.append("series")
         modes.append("epg")
         idx = modes.index(self._view_mode) if self._view_mode in modes else 0
@@ -1326,9 +1307,7 @@ class LiveExtraInfoScreen(Screen):
         self._navigate_to_index(0)
 
     def showPrevProgram(self):
-        if self._hide_next_epg:
-            return
-        if self._event_index <= 0:
+        if self._hide_next_epg or self._event_index <= 0:
             return
         self._navigate_to_index(self._event_index - 1)
 
