@@ -119,7 +119,8 @@ _SKIN_LIVE = """
         <widget name="title" position="96,60" size="1010,48" font="Regular;34" foregroundColor="#f0f6fc" backgroundColor="#00161b22" transparent="1" zPosition="2" />
         <widget name="window_badge" position="1120,60" size="704,48" font="Regular;23" foregroundColor="#3fb950" backgroundColor="#00161b22" halign="right" valign="center" transparent="1" zPosition="2" />
 
-        <widget name="status_bar" position="96,112" size="1728,36" font="Regular;21" foregroundColor="#8b949e" backgroundColor="#00161b22" transparent="1" zPosition="2" />
+        <widget name="status_bar" position="96,112" size="1380,36" font="Regular;21" foregroundColor="#8b949e" backgroundColor="#00161b22" transparent="1" zPosition="2" />
+        <widget name="clock_label" position="1490,112" size="334,36" font="Regular;21" foregroundColor="#79c0ff" backgroundColor="#00161b22" halign="right" valign="center" transparent="1" zPosition="2" />
         <eLabel position="96,154" size="1728,2" backgroundColor="#0030363d" zPosition="2" />
 
         <widget source="results_list" render="Listbox" position="96,166" size="1728,688" foregroundColor="#00e6edf3" backgroundColor="#00161b22" foregroundColorSelected="#00ffffff" backgroundColorSelected="#001f4d7a" scrollbarMode="showOnDemand" enableWrapAround="1" transparent="0" zPosition="2">
@@ -159,7 +160,8 @@ _SKIN_VOD_SERIES = """
         <widget name="title" position="96,60" size="1010,48" font="Regular;34" foregroundColor="#f0f6fc" backgroundColor="#00161b22" transparent="1" zPosition="2" />
         <widget name="window_badge" position="1120,60" size="704,48" font="Regular;23" foregroundColor="#3fb950" backgroundColor="#00161b22" halign="right" valign="center" transparent="1" zPosition="2" />
 
-        <widget name="status_bar" position="96,112" size="1728,36" font="Regular;21" foregroundColor="#8b949e" backgroundColor="#00161b22" transparent="1" zPosition="2" />
+        <widget name="status_bar" position="96,112" size="1380,36" font="Regular;21" foregroundColor="#8b949e" backgroundColor="#00161b22" transparent="1" zPosition="2" />
+        <widget name="clock_label" position="1490,112" size="334,36" font="Regular;21" foregroundColor="#79c0ff" backgroundColor="#00161b22" halign="right" valign="center" transparent="1" zPosition="2" />
         <eLabel position="96,154" size="1728,2" backgroundColor="#0030363d" zPosition="2" />
 
         <widget source="results_list" render="Listbox" position="96,166" size="1728,688" foregroundColor="#00e6edf3" backgroundColor="#00161b22" foregroundColorSelected="#00ffffff" backgroundColorSelected="#001f4d7a" scrollbarMode="showOnDemand" enableWrapAround="1" transparent="0" zPosition="2">
@@ -186,6 +188,56 @@ _SKIN_VOD_SERIES = """
         <widget name="key_blue" position="1366,928" size="458,52" font="Regular;28" foregroundColor="#58a6ff" backgroundColor="#00161b22" halign="right" valign="center" transparent="1" zPosition="2" />
     </screen>
 """
+
+
+def _format_rel_delta(seconds):
+    """Format a positive duration concisely (e.g. '18m', '1h 05m', '2d 6h')."""
+    sec = int(max(0, round(float(seconds or 0))))
+    if sec < 60:
+        return "<1m"
+    mins = sec // 60
+    if mins < 60:
+        return "{}m".format(mins)
+    hrs, rem_m = divmod(mins, 60)
+    if hrs < 24:
+        return "{}h {:02d}m".format(hrs, rem_m) if rem_m else "{}h".format(hrs)
+    days, rem_h = divmod(hrs, 24)
+    return "{}d {}h".format(days, rem_h) if rem_h else "{}d".format(days)
+
+
+def _format_live_time_label(start_ts, end_ts, dur_sec, slot, now_ts):
+    """Build compact right-aligned start time + live countdown label for EPG rows."""
+    dur_m = max(1, int(round(dur_sec / 60.0)))
+    dt = datetime.fromtimestamp(start_ts)
+    now_dt = datetime.fromtimestamp(now_ts)
+    day_diff = (dt.date() - now_dt.date()).days
+
+    if end_ts <= now_ts:
+        return "ENDED ({})".format(dt.strftime("%H:%M"))
+
+    if start_ts <= now_ts < end_ts:
+        rem_txt = _format_rel_delta(end_ts - now_ts)
+        t1 = dt.strftime("%H:%M")
+        t2 = datetime.fromtimestamp(end_ts).strftime("%H:%M")
+        return "LIVE {}-{} · {} left".format(t1, t2, rem_txt)
+
+    in_txt = _format_rel_delta(start_ts - now_ts)
+    hm = dt.strftime("%H:%M")
+    if slot == "next":
+        if day_diff == 0:
+            when_s = "NEXT {}".format(hm)
+        elif day_diff == 1:
+            when_s = "NEXT Tom {}".format(hm)
+        else:
+            when_s = "NEXT {} {}".format(dt.strftime("%d/%m"), hm)
+    else:
+        if day_diff == 0:
+            when_s = "Today {}".format(hm)
+        elif day_diff == 1:
+            when_s = "Tom {} {}".format(dt.strftime("%d/%m"), hm)
+        else:
+            when_s = dt.strftime("%a %d/%m %H:%M")
+    return "{} · in {} ({}m)".format(when_s, in_txt, dur_m)
 
 
 def _get_progress_bar_px(pct):
@@ -522,9 +574,11 @@ def _lookup_relational_match(ch_show_idx, work_idx, ch_base, nt, det_types, dur_
 class SmartFinderResultsScreen(Screen):
     """
     Step 3: High-Performance 2-Stage Progressive Smart Finder Results.
+    - Discreet receiver date/time clock above the schedule column.
+    - Countdown ('in 1h 05m' / '35m left') calculated dynamically against receiver clock.
     - Progress bar shown ONLY on LIVE (NOW) items; NEXT / WEEK rows have clean left-aligned tags.
-    - OpenViX mode opens FullscreenTVScreen Preview (non-native, CH+/CH- through results,
-      EXIT returns cleanly to results, GREEN switches permanently to native OpenViX).
+    - Preserves channel name and bouquet selection when zapping / switching to OpenViX
+      (prevents '1634.ts' filename fallback and '---' channel number).
     """
 
     def __init__(self, session, mode, scopes, criteria_states, playlist=None, use_ai=True, origin="xstreamity"):
@@ -569,11 +623,14 @@ class SmartFinderResultsScreen(Screen):
         self._covers_failed = 0
         self._covers_need_render = False
         self._base_status_text = ""
+        self._last_clock_sec = -1
+        self._last_clock_min = -1
 
         orig_lbl = "OpenViX" if self.origin == "openvix" else "XStreamityPVR"
         self["title"] = Label("Smart Finder Results ({} - {})".format(self.mode.upper(), orig_lbl))
         self["window_badge"] = Label("Scanning...")
         self["status_bar"] = Label("Active Filters: {}".format(_fmt_tag_list(list(self.criteria.keys()))))
+        self["clock_label"] = Label("")
         self["results_list"] = List([], enableWrapAround=True)
 
         if self.mode == "live":
@@ -626,6 +683,8 @@ class SmartFinderResultsScreen(Screen):
         self._poll_timer.callback.append(self._poll)
         self._ui_update_timer = eTimer()
         self._ui_update_timer.callback.append(self._onCoversUpdated)
+        self._clock_timer = eTimer()
+        self._clock_timer.callback.append(self._clockTick)
 
         self.onLayoutFinish.append(self._onReady)
         self.onClose.append(self._cleanup)
@@ -635,12 +694,27 @@ class SmartFinderResultsScreen(Screen):
         try:
             self._poll_timer.stop()
             self._ui_update_timer.stop()
+            self._clock_timer.stop()
         except Exception:
             pass
         try:
             self.mc.flush(force=True)
         except Exception:
             pass
+
+    def _clockTick(self):
+        now_t = time.time()
+        sec_i = int(now_t)
+        min_i = sec_i // 60
+        if sec_i != self._last_clock_sec:
+            self._last_clock_sec = sec_i
+            self["clock_label"].setText(datetime.fromtimestamp(now_t).strftime("%a %d/%m  %H:%M:%S"))
+
+        if min_i != self._last_clock_min:
+            prev_min = self._last_clock_min
+            self._last_clock_min = min_i
+            if prev_min >= 0 and self.mode == "live" and self._stage1_rendered:
+                self.renderResults(preserve_index=True, use_update_list=True)
 
     def _move(self, direction):
         try:
@@ -661,6 +735,8 @@ class SmartFinderResultsScreen(Screen):
 
     def _onReady(self):
         self.setTitle("Smart Finder Results")
+        self._clockTick()
+        self._clock_timer.start(1000, False)
         self._launchSearch(force=False)
 
     def forceRefreshSearch(self):
@@ -681,6 +757,7 @@ class SmartFinderResultsScreen(Screen):
                 self._pool_vod = list(cached.get("pool_vod", []))
                 if self.mode == "live":
                     self._time_window = "now" if self._pool_now else ("next" if self._pool_next else "week")
+                    self._stage1_rendered = True
                 if self.mode in ("vod", "series"):
                     self._hydrate_local_thumbs(self._pool_vod)
                     usb_hits = sum(1 for x in self._pool_vod if x.get("picon") and os.path.isfile(x["picon"]))
@@ -749,6 +826,7 @@ class SmartFinderResultsScreen(Screen):
             if skip_adult and re.search(r"(?:adult|18\+|\+18|xxx)", fname, re.I):
                 continue
             b_label = fname.replace("userbouquet.", "").replace(".tv", "").replace("bouquetmakerxtream_live_", "").replace("_", " ")
+            bouquet_ref = '1:7:1:0:0:0:0:0:0:0:FROM BOUQUET "{}" ORDER BY bouquet'.format(fname)
             try:
                 with open(fp, "r", encoding="utf-8", errors="ignore") as f:
                     for line in f:
@@ -793,7 +871,16 @@ class SmartFinderResultsScreen(Screen):
                             except Exception:
                                 pass
                         evs.sort(key=lambda x: x["s"])
-                        snapshot.append({"sref": sref, "stream_id": "", "stream_url": "", "stream_icon": "", "ch_name": ch_name, "bouquet": b_label, "events": evs})
+                        snapshot.append({
+                            "sref": sref,
+                            "bouquet_ref": bouquet_ref,
+                            "stream_id": "",
+                            "stream_url": "",
+                            "stream_icon": "",
+                            "ch_name": ch_name,
+                            "bouquet": b_label,
+                            "events": evs,
+                        })
             except Exception:
                 continue
         return snapshot
@@ -953,6 +1040,7 @@ class SmartFinderResultsScreen(Screen):
                 evs.sort(key=lambda x: x["s"])
                 snapshot.append({
                     "sref": sref,
+                    "bouquet_ref": "",
                     "stream_id": sid_s,
                     "stream_url": stream_url,
                     "stream_icon": str(st.get("stream_icon", "") or ""),
@@ -1070,6 +1158,7 @@ class SmartFinderResultsScreen(Screen):
                         "id": ev_id,
                         "slot": "live" if i == cur_idx else ("next" if i == next_idx else "week"),
                         "sref": ch["sref"],
+                        "bouquet_ref": ch.get("bouquet_ref", ""),
                         "stream_id": ch.get("stream_id", ""),
                         "stream_url": ch.get("stream_url", ""),
                         "stream_icon": ch.get("stream_icon", ""),
@@ -1666,7 +1755,7 @@ class SmartFinderResultsScreen(Screen):
 
         if self._covers_need_render:
             self._covers_need_render = False
-            self.renderResults(preserve_index=True)
+            self.renderResults(preserve_index=True, use_update_list=True)
 
         with self._lock:
             busy = self._cover_worker_running
@@ -1742,7 +1831,7 @@ class SmartFinderResultsScreen(Screen):
             )
         return self._sort_pool(base_pool)
 
-    def renderResults(self, preserve_index=False):
+    def renderResults(self, preserve_index=False, use_update_list=False):
         prev_idx = self["results_list"].getIndex() or 0
         rows = []
         now = time.time()
@@ -1770,26 +1859,20 @@ class SmartFinderResultsScreen(Screen):
                 row1 = "[{}]  {}{}".format(it["ch_name"][:26], it["title"][:54], rat_s)
                 dur_m = max(1, int(round(it["dur_sec"] / 60.0)))
                 tags_txt = "{}m  |  {}  {}".format(dur_m, it["score_lbl"], _fmt_tag_list(it["matched_keys"]))
+                time_lbl = _format_live_time_label(it["start_ts"], it["end_ts"], it["dur_sec"], it["slot"], now)
 
-                if it["slot"] == "live":
-                    rem_m = max(0, int((it["end_ts"] - now) // 60))
-                    t1 = datetime.fromtimestamp(it["start_ts"]).strftime("%H:%M")
-                    t2 = datetime.fromtimestamp(it["end_ts"]).strftime("%H:%M")
+                if it["slot"] == "live" or (it["start_ts"] <= now < it["end_ts"]):
                     pct = int(max(0, min(100, ((now - it["start_ts"]) * 100.0) / max(1.0, it["dur_sec"]))))
                     bar_px = _get_progress_bar_px(pct)
-                    time_live = "LIVE {}-{} ({}m left)".format(t1, t2, rem_m)
                     if it["is_full"]:
-                        rows.append((px, row1, "", time_live, "", bar_px, tags_txt, "", "", "", it))
+                        rows.append((px, row1, "", time_lbl, "", bar_px, tags_txt, "", "", "", it))
                     else:
-                        rows.append((px, "", row1, time_live, "", bar_px, "", tags_txt, "", "", it))
+                        rows.append((px, "", row1, time_lbl, "", bar_px, "", tags_txt, "", "", it))
                 else:
-                    dt_s = datetime.fromtimestamp(it["start_ts"]).strftime("%a %d/%m %H:%M")
-                    tag = "NEXT" if it["slot"] == "next" else "FUT"
-                    time_future = "{} {} ({}m)".format(tag, dt_s, dur_m)
                     if it["is_full"]:
-                        rows.append((px, row1, "", "", time_future, None, "", "", tags_txt, "", it))
+                        rows.append((px, row1, "", "", time_lbl, None, "", "", tags_txt, "", it))
                     else:
-                        rows.append((px, "", row1, "", time_future, None, "", "", "", tags_txt, it))
+                        rows.append((px, "", row1, "", time_lbl, None, "", "", "", tags_txt, it))
         else:
             pool = self._sort_pool(self._pool_vod)
             self["window_badge"].setText("{} MATCHES  |  {}".format(len(pool), s_lbl))
@@ -1815,10 +1898,14 @@ class SmartFinderResultsScreen(Screen):
                 else:
                     rows.append((px, "", row1, "", time_future, None, "", "", "", tags_txt, it))
 
-        self["results_list"].setList(rows)
-        if rows:
-            target_idx = prev_idx if (preserve_index and 0 <= prev_idx < len(rows)) else 0
-            self["results_list"].setIndex(target_idx)
+        cur_list = self["results_list"].list or []
+        if use_update_list and len(rows) == len(cur_list):
+            self["results_list"].updateList(rows)
+        else:
+            self["results_list"].setList(rows)
+            if rows:
+                target_idx = prev_idx if (preserve_index and 0 <= prev_idx < len(rows)) else 0
+                self["results_list"].setIndex(target_idx)
 
     def setTimeWindow(self, win):
         if self.mode != "live":
@@ -1968,9 +2055,37 @@ class SmartFinderResultsScreen(Screen):
         }
         process_enqueued_items(self.session, [entry], self.playlist)
 
+    def _syncNativeOpenViXService(self, sref_str, ch_name="", bq_ref_str=""):
+        """
+        Hand off playback cleanly to OpenViX InfoBar/ChannelSelection so native
+        InfoBar displays both the real channel name (never '1634.ts') and the
+        bouquet channel number (never '---').
+        """
+        if not sref_str:
+            return
+        svc_ref = eServiceReference(str(sref_str))
+        if ch_name:
+            svc_ref.setName(str(ch_name))
+        try:
+            from Screens.InfoBar import InfoBar
+            ib = getattr(InfoBar, "instance", None)
+            if ib is not None and bq_ref_str and hasattr(ib, "selectAndStartService"):
+                bq_ref = eServiceReference(str(bq_ref_str))
+                ib.selectAndStartService(svc_ref, bq_ref)
+                return
+        except Exception as e:
+            print("[XStreamityPVR][SmartFinder] selectAndStartService note:", e)
+        try:
+            self.session.nav.playService(svc_ref)
+        except Exception as e:
+            print("[XStreamityPVR][SmartFinder] playService fallback note:", e)
+
     def _onOpenViXFullscreenClosed(self, res=None):
         if isinstance(res, dict) and res.get("action") == "native_openvix":
             sref_str = res.get("sref", "")
+            ch_name = res.get("ch_name", "")
+            bq_ref = res.get("bouquet_ref", "")
+            self._syncNativeOpenViXService(sref_str, ch_name=ch_name, bq_ref_str=bq_ref)
             self._cleanup()
             self.close({"exit_all": True, "zapped": True, "sref": sref_str})
             return
@@ -2000,7 +2115,10 @@ class SmartFinderResultsScreen(Screen):
                 )
                 return
             try:
-                self.session.nav.playService(eServiceReference(sref_str))
+                sref_obj = eServiceReference(sref_str)
+                if it.get("ch_name"):
+                    sref_obj.setName(str(it["ch_name"]))
+                self.session.nav.playService(sref_obj)
             except Exception as e:
                 print("[XStreamityPVR][SmartFinder] playService error:", e)
             pool = self._active_live_pool()[:350]

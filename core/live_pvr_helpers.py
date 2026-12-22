@@ -12,6 +12,8 @@ from .connection_manager import ConnectionManager, STATE_LIVE_PLAYBACK
 from .live_pvr_session import LivePVRSessionManager
 from .pvr_config import get_setting, is_single_connection_enforced
 
+MAX_EPG_TIMELINE_EVENTS = 150
+
 
 def _extract_stream_id_token(url):
     try:
@@ -315,6 +317,66 @@ def _stop_busy_and_play(answer, on_allowed):
 # Live Extra EPG Info Helpers (XStreamityPVR + OpenViX Experimental Mode)
 # ----------------------------------------------------------------------
 
+def _read_epgcache_timeline(ref_str, ch_name, picon_url="", max_events=MAX_EPG_TIMELINE_EVENTS):
+    """Read all upcoming EPG events for a service ref from Enigma2 eEPGCache (main thread)."""
+    if not ref_str:
+        return []
+    upcoming = []
+    seen = set()
+    try:
+        epg = eEPGCache.getInstance()
+        if epg is None:
+            return []
+        rows = epg.lookupEvent(["IBDTEX", (ref_str, -1, -1, -1)]) or []
+        now_t = time.time()
+        sref_list = [ref_str]
+        for ev in rows:
+            if not ev or len(ev) < 4 or ev[1] is None:
+                continue
+            b = float(ev[1])
+            d = float(ev[2] or 0)
+            e = b + d
+            if e <= now_t:
+                continue
+            t = str(ev[3] or "").strip()
+            if not t:
+                continue
+            dedup_key = (int(round(b / 60.0)), t.lower())
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
+            sd = str(ev[4] or "").strip() if len(ev) > 4 and ev[4] else ""
+            ed = str(ev[5] or "").strip() if len(ev) > 5 and ev[5] else ""
+            if ed and sd and ed.lower().startswith(sd.lower()):
+                full_d = ed
+            elif sd and ed:
+                full_d = sd + "\n" + ed
+            else:
+                full_d = ed or sd
+            upcoming.append({
+                "channel_name": ch_name,
+                "epg_title": t,
+                "epg_desc": full_d,
+                "start_ts": b,
+                "end_ts": e,
+                "picon_url": picon_url,
+                "service_refs": sref_list,
+            })
+        upcoming.sort(key=lambda x: x["start_ts"])
+        if len(upcoming) > max_events:
+            upcoming = upcoming[:max_events]
+        # Attach lightweight next hints for backwards compatibility
+        for i in range(len(upcoming) - 1):
+            nxt = upcoming[i + 1]
+            upcoming[i]["next_title"] = nxt["epg_title"]
+            upcoming[i]["next_desc"] = nxt["epg_desc"]
+            upcoming[i]["next_start_ts"] = nxt["start_ts"]
+            upcoming[i]["next_end_ts"] = nxt["end_ts"]
+    except Exception as ex:
+        print("[XStreamityPVR][Helpers] _read_epgcache_timeline note:", ex)
+    return upcoming
+
+
 def build_xtream_short_epg_fetcher(playlist, stream_id):
     """Return a zero-video-connection callable delegating to the shared fetch_xtream_short_epg."""
     pi = (playlist or {}).get("playlist_info", {}) or {}
@@ -340,6 +402,7 @@ def open_live_extra_info(
     category_name="",
     is_iptv=True,
     dvb_sref=None,
+    events_timeline=None,
     on_done=None,
 ):
     from ..screens.live_extra_info import LiveExtraInfoScreen
@@ -356,6 +419,20 @@ def open_live_extra_info(
         if srefs:
             explicit_sref = str(srefs[0] or "")
 
+    # Auto-populate full EPG timeline from eEPGCache when caller didn't supply one
+    resolved_timeline = list(events_timeline) if events_timeline else None
+    if (
+        not resolved_timeline
+        and explicit_sref
+        and isinstance(now_context, dict)
+        and not now_context.get("hide_next_epg")
+    ):
+        resolved_timeline = _read_epgcache_timeline(
+            explicit_sref,
+            str(now_context.get("channel_name") or "Live TV").strip(),
+            picon_url=str(now_context.get("picon_url") or ""),
+        )
+
     def _on_record(info, is_next):
         ch_name = str(info.get("channel_name", now_context.get("channel_name", "Live TV"))).strip()
         epg_t = str(info.get("display_title") or info.get("epg_title") or "").strip()
@@ -364,9 +441,10 @@ def open_live_extra_info(
         epg_d = str(info.get("enriched_desc") or info.get("epg_desc") or "").strip()
         s_ts = float(info.get("start_ts", 0) or 0)
         e_ts = float(info.get("end_ts", 0) or 0)
+        is_future = bool(is_next) or (s_ts > time.time() + 60.0)
 
         if is_iptv and stream_url and playlist:
-            if is_next and s_ts > time.time():
+            if is_future and s_ts > time.time():
                 session.open(
                     TimerEditorScreen,
                     {
@@ -410,7 +488,7 @@ def open_live_extra_info(
             try:
                 from Screens.InfoBar import InfoBar
                 ib = getattr(InfoBar, "instance", None)
-                if not is_next and ib is not None and hasattr(ib, "instantRecord"):
+                if not is_future and ib is not None and hasattr(ib, "instantRecord"):
                     ib.instantRecord(dvb_sref)
                 else:
                     from RecordTimer import RecordTimerEntry
@@ -431,14 +509,28 @@ def open_live_extra_info(
     rec_cb = _on_record if ((is_iptv and stream_url and playlist) or dvb_sref is not None) else None
 
     if on_done:
-        session.openWithCallback(lambda *a: on_done(), LiveExtraInfoScreen, now_context, next_context=next_context, on_record_callback=rec_cb)
+        session.openWithCallback(
+            lambda *a: on_done(),
+            LiveExtraInfoScreen,
+            now_context,
+            next_context=next_context,
+            on_record_callback=rec_cb,
+            events_timeline=resolved_timeline,
+        )
     else:
-        session.open(LiveExtraInfoScreen, now_context, next_context=next_context, on_record_callback=rec_cb)
+        session.open(
+            LiveExtraInfoScreen,
+            now_context,
+            next_context=next_context,
+            on_record_callback=rec_cb,
+            events_timeline=resolved_timeline,
+        )
 
 
 def open_live_extra_info_from_sref(session, sref, on_done=None):
     """
     Universal launcher for any OpenViX eServiceReference (DVB Satellite/TDT or IPTV Bouquet).
+    Reads the full upcoming EPG timeline from eEPGCache so LEFT/RIGHT can browse all days.
     """
     if sref is None:
         session.open(MessageBox, "No active channel or service found.", MessageBox.TYPE_INFO, timeout=3)
@@ -470,74 +562,27 @@ def open_live_extra_info_from_sref(session, sref, on_done=None):
     except Exception:
         pass
 
-    now_title = ""
-    now_desc = ""
-    now_start = 0.0
-    now_end = 0.0
-    next_title = ""
-    next_desc = ""
-    next_start = 0.0
-    next_end = 0.0
-
-    try:
-        epg = eEPGCache.getInstance()
-        if epg is not None and ref_str:
-            rows = epg.lookupEvent(["IBDTEX", (ref_str, 0, -1, 12)]) or []
-            now_t = time.time()
-            upcoming = []
-            for ev in rows:
-                if not ev or len(ev) < 4 or ev[1] is None:
-                    continue
-                b = float(ev[1])
-                d = float(ev[2] or 0)
-                e = b + d
-                t = str(ev[3] or "").strip()
-                sd = str(ev[4] or "").strip() if len(ev) > 4 and ev[4] else ""
-                ed = str(ev[5] or "").strip() if len(ev) > 5 and ev[5] else ""
-                if ed and sd and ed.lower().startswith(sd.lower()):
-                    full_d = ed
-                elif sd and ed:
-                    full_d = sd + "\n" + ed
-                else:
-                    full_d = ed or sd
-                if e > now_t:
-                    upcoming.append((b, e, t, full_d))
-            upcoming.sort(key=lambda x: x[0])
-            if upcoming:
-                if upcoming[0][0] <= now_t + 120:
-                    now_start, now_end, now_title, now_desc = upcoming[0]
-                    if len(upcoming) > 1:
-                        next_start, next_end, next_title, next_desc = upcoming[1]
-                else:
-                    next_start, next_end, next_title, next_desc = upcoming[0]
-    except Exception:
-        pass
-
+    timeline = _read_epgcache_timeline(ref_str, ch_name, picon_url=picon_path)
     sref_list = [ref_str] if ref_str else []
-    now_ctx = {
-        "channel_name": ch_name,
-        "epg_title": now_title,
-        "epg_desc": now_desc,
-        "start_ts": now_start,
-        "end_ts": now_end,
-        "next_title": next_title,
-        "next_desc": next_desc,
-        "next_start_ts": next_start,
-        "next_end_ts": next_end,
-        "picon_url": picon_path,
-        "service_refs": sref_list,
-    }
-    next_ctx = None
-    if next_title:
-        next_ctx = {
+
+    if timeline:
+        now_ctx = dict(timeline[0])
+        next_ctx = dict(timeline[1]) if len(timeline) > 1 else None
+    else:
+        now_ctx = {
             "channel_name": ch_name,
-            "epg_title": next_title,
-            "epg_desc": next_desc,
-            "start_ts": next_start,
-            "end_ts": next_end,
+            "epg_title": "",
+            "epg_desc": "",
+            "start_ts": 0.0,
+            "end_ts": 0.0,
+            "next_title": "",
+            "next_desc": "",
+            "next_start_ts": 0.0,
+            "next_end_ts": 0.0,
             "picon_url": picon_path,
             "service_refs": sref_list,
         }
+        next_ctx = None
 
     if iptv_info and get_setting("intercept_openvix_iptv_rec", False):
         pl = _build_virtual_bouquet_playlist(iptv_info["url"])
@@ -550,6 +595,7 @@ def open_live_extra_info_from_sref(session, sref, on_done=None):
             category_name="OpenViX Bouquet",
             is_iptv=True,
             dvb_sref=sref,
+            events_timeline=timeline,
             on_done=on_done,
         )
     else:
@@ -562,5 +608,6 @@ def open_live_extra_info_from_sref(session, sref, on_done=None):
             category_name="OpenViX TV",
             is_iptv=False,
             dvb_sref=sref,
+            events_timeline=timeline,
             on_done=on_done,
         )

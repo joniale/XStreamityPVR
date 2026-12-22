@@ -25,12 +25,15 @@ from ..core.pvr_config import (
     RATING_SOURCE_RT_AUDIENCE,
     RATING_SOURCE_RT_CRITIC,
     RATING_SOURCE_TMDB,
+    get_effective_epg_language_code,
     get_setting,
 )
+from ..core.tv_guide_providers import TVGuideRepository
 from ..plugin import common_path, dir_tmp, skin_directory
 
 # Visible lines fit inside the description box area
 VISIBLE_LINES = 9
+MAX_TIMELINE_EVENTS = 150
 
 
 def _wrap_text_to_lines(text, max_chars_per_line=82):
@@ -56,13 +59,137 @@ def _wrap_text_to_lines(text, max_chars_per_line=82):
     return lines
 
 
+def _format_rel_delta(seconds):
+    """Format a positive duration concisely (e.g. '18m', '1h 05m', '2d 6h')."""
+    sec = int(max(0, round(float(seconds or 0))))
+    if sec < 60:
+        return "<1m"
+    mins = sec // 60
+    if mins < 60:
+        return "{}m".format(mins)
+    hrs, rem_m = divmod(mins, 60)
+    if hrs < 24:
+        return "{}h {:02d}m".format(hrs, rem_m) if rem_m else "{}h".format(hrs)
+    days, rem_h = divmod(hrs, 24)
+    return "{}d {}h".format(days, rem_h) if rem_h else "{}d".format(days)
+
+
+def _format_day_prefix(start_ts, now_ts):
+    dt = datetime.fromtimestamp(start_ts)
+    now_dt = datetime.fromtimestamp(now_ts)
+    day_diff = (dt.date() - now_dt.date()).days
+    if day_diff == 0:
+        return ""
+    if day_diff == 1:
+        return "Tom "
+    return dt.strftime("%a %d/%m ")
+
+
+def _event_identity(ctx):
+    return (
+        int(round(float((ctx or {}).get("start_ts", 0) or 0) / 60.0)),
+        str((ctx or {}).get("epg_title", "") or "").strip().lower(),
+    )
+
+
+def _merge_event_timelines(base_events, extra_events, max_events=MAX_TIMELINE_EVENTS):
+    """
+    Merge two chronological event lists, keeping base_events authoritative on
+    matching broadcast slots (same start within ±180s and same end/title prefix)
+    so multi-source guides never duplicate the same airing with slightly different titles.
+    """
+    merged = [dict(e) for e in (base_events or []) if isinstance(e, dict)]
+    for ex in (extra_events or []):
+        if not isinstance(ex, dict):
+            continue
+        es = float(ex.get("start_ts", 0) or 0)
+        ee = float(ex.get("end_ts", 0) or 0)
+        et = str(ex.get("epg_title", "") or "").strip()
+        if not et or es <= 0 or ee <= es:
+            continue
+        et_low = et.lower()
+        et_head = et_low.split(" - ", 1)[0].split(": ", 1)[0].strip()
+        dup = False
+        for m in merged:
+            ms = float(m.get("start_ts", 0) or 0)
+            me = float(m.get("end_ts", 0) or 0)
+            mt = str(m.get("epg_title", "") or "").strip().lower()
+            mt_head = mt.split(" - ", 1)[0].split(": ", 1)[0].strip()
+            same_start = ms > 0 and abs(ms - es) <= 180.0
+            same_end = me > 0 and abs(me - ee) <= 300.0
+            same_title = (
+                not mt
+                or mt == et_low
+                or mt_head == et_head
+                or (len(mt_head) >= 4 and (et_low.startswith(mt_head) or mt.startswith(et_head)))
+            )
+            if same_start and (same_title or same_end):
+                if len(et) > len(mt) and not mt:
+                    m["epg_title"] = et
+                if len(str(ex.get("epg_desc") or "")) > len(str(m.get("epg_desc") or "")) + 20:
+                    m["epg_desc"] = ex["epg_desc"]
+                dup = True
+                break
+        if not dup:
+            merged.append(dict(ex))
+
+    merged.sort(key=lambda x: float(x.get("start_ts", 0) or 0))
+    if len(merged) > max_events:
+        merged = merged[:max_events]
+    return merged
+
+
+def _format_artwork_caption(info, ctx):
+    """Build useful show/rating/genre summary under the poster instead of cache source text."""
+    src = info if isinstance(info, dict) else (ctx if isinstance(ctx, dict) else {})
+    parts = []
+    rmap = src.get("ratings") or {}
+    for rk, rlbl in (
+        (RATING_SOURCE_IMDB, "IMDb"),
+        (RATING_SOURCE_TMDB, "TMDB"),
+        (RATING_SOURCE_FA, "FA"),
+        (RATING_SOURCE_RT_CRITIC, "RT"),
+    ):
+        if rmap.get(rk):
+            parts.append("★ {} {}".format(rlbl, rmap[rk]))
+            break
+
+    kind = str(src.get("kind") or "").lower()
+    kind_lbl = {
+        "movie": "Movie",
+        "series": "Series",
+        "episode": "Series",
+        "show": "Show",
+        "news": "News",
+        "sports": "Sports",
+        "documentary": "Doc",
+    }.get(kind, "")
+    if kind_lbl:
+        parts.append(kind_lbl)
+
+    genres = str(src.get("genres") or "").strip()
+    if genres:
+        first_g = genres.split("/")[0].split(",")[0].strip()
+        if first_g and first_g.lower() != kind_lbl.lower():
+            parts.append(first_g[:18])
+
+    yr = str(src.get("year") or "").strip()[:4]
+    if yr and yr.isdigit() and len(parts) < 3:
+        parts.append(yr)
+
+    txt = " • ".join(parts)
+    if len(txt) > 36:
+        txt = txt[:33].rstrip(" •") + "..."
+    return txt
+
+
 class LiveExtraInfoScreen(Screen):
     """
     Two-phase progressive Live TV / VOD / Series Information Panel:
-    - Uses unified USB MediaCacheManager (posters, heavily compressed 640x360 JPEG backdrops, logos)
-    - Reuses posters already cached by VOD, Series, Ratings or Smart Finder (0 ms, 0 network)
-    - Respects 800 MB USB minimum free space guard (never auto-deletes)
-    - [1 / MENU] prompts confirmation to purge this channel/show entry + artwork and re-fetch
+    - Full EPG timeline browsing with LEFT/RIGHT + [2/INFO/EPG]: Jump to NOW + [3]: First
+    - Deduplicates multi-source events at identical time slots
+    - Discreet receiver clock & live countdown ('in 1h 05m' / '35m left')
+    - Useful show tags/ratings under poster instead of technical cache labels
     """
 
     skin = """
@@ -71,10 +198,11 @@ class LiveExtraInfoScreen(Screen):
         <widget name="backdrop_img" position="60,40" size="1800,1000" zPosition="1" transparent="1" alphatest="blend" />
         <eLabel position="60,40" size="1800,6" backgroundColor="#001f6feb" zPosition="2" />
 
-        <!-- Top Header: Channel, Time Slot, Progress, AI Tag, Status -->
-        <widget name="channel_label" position="100,66" size="1020,48" font="Regular;34" foregroundColor="#58a6ff" backgroundColor="#100d1117" transparent="1" zPosition="3" />
-        <widget name="slot_badge" position="100,118" size="560,36" font="Regular;24" foregroundColor="#3fb950" backgroundColor="#100d1117" transparent="1" zPosition="3" />
-        <widget name="progress" position="680,128" size="420,14" backgroundColor="#0021262d" foregroundColor="#2ea043" zPosition="3" />
+        <!-- Top Header: Channel, Discreet Clock, Time Slot + Countdown, Progress, AI Tag, Status -->
+        <widget name="channel_label" position="100,66" size="860,48" font="Regular;34" foregroundColor="#58a6ff" backgroundColor="#100d1117" transparent="1" zPosition="3" />
+        <widget name="clock_label" position="970,74" size="395,36" font="Regular;22" foregroundColor="#c9d1d9" backgroundColor="#100d1117" halign="right" valign="center" transparent="1" zPosition="3" />
+        <widget name="slot_badge" position="100,118" size="680,36" font="Regular;23" foregroundColor="#3fb950" backgroundColor="#100d1117" transparent="1" zPosition="3" />
+        <widget name="progress" position="795,128" size="310,14" backgroundColor="#0021262d" foregroundColor="#2ea043" zPosition="3" />
         <widget name="ai_badge" position="1115,120" size="250,34" font="Regular;22" foregroundColor="#d2a8ff" backgroundColor="#100d1117" halign="right" transparent="1" zPosition="3" />
         <widget name="status_label" position="100,158" size="820,30" font="Regular;21" foregroundColor="#d29922" backgroundColor="#100d1117" transparent="1" zPosition="3" />
 
@@ -84,10 +212,10 @@ class LiveExtraInfoScreen(Screen):
 
         <eLabel position="100,224" size="1720,2" backgroundColor="#0030363d" zPosition="3" />
 
-        <!-- Bottom-Left Artwork Card (Movie Poster / Episode Still / Show Photo / Picon) -->
+        <!-- Bottom-Left Artwork Card + Useful Show/Rating Tags -->
         <eLabel position="100,252" size="376,556" backgroundColor="#00161b22" zPosition="2" />
         <widget name="cover_img" position="108,260" size="360,540" zPosition="3" transparent="1" alphatest="blend" />
-        <widget name="artwork_caption" position="100,816" size="376,34" font="Regular;20" foregroundColor="#8b949e" backgroundColor="#100d1117" halign="center" transparent="1" zPosition="3" />
+        <widget name="artwork_caption" position="100,816" size="376,34" font="Regular;20" foregroundColor="#79c0ff" backgroundColor="#100d1117" halign="center" transparent="1" zPosition="3" />
 
         <!-- Center Content Area: Title, Episode, Ratings, Facts, Credits, Auto-Scrolling Overview -->
         <widget name="title_label" position="516,246" size="1304,52" font="Regular;40" foregroundColor="#f0f6fc" backgroundColor="#100d1117" transparent="1" zPosition="3" />
@@ -104,8 +232,8 @@ class LiveExtraInfoScreen(Screen):
 
         <!-- Bottom Bar: Next Program + Color Shortcuts -->
         <eLabel position="100,866" size="1720,2" backgroundColor="#0030363d" zPosition="3" />
-        <widget name="next_label" position="100,876" size="1720,36" font="Regular;23" foregroundColor="#8b949e" backgroundColor="#100d1117" transparent="1" zPosition="3" />
-        <widget name="hint_bar" position="100,916" size="1720,30" font="Regular;20" foregroundColor="#8b949e" backgroundColor="#100d1117" transparent="1" zPosition="3" />
+        <widget name="next_label" position="100,876" size="1720,36" font="Regular;22" foregroundColor="#8b949e" backgroundColor="#100d1117" transparent="1" zPosition="3" />
+        <widget name="hint_bar" position="100,916" size="1720,30" font="Regular;19" foregroundColor="#8b949e" backgroundColor="#100d1117" transparent="1" zPosition="3" />
 
         <widget name="key_red" position="100,960" size="300,52" font="Regular;27" foregroundColor="#ff7b72" backgroundColor="#000d1117" valign="center" transparent="1" zPosition="3" />
         <widget name="key_green" position="420,960" size="430,52" font="Regular;27" foregroundColor="#3fb950" backgroundColor="#000d1117" valign="center" transparent="1" zPosition="3" />
@@ -114,14 +242,20 @@ class LiveExtraInfoScreen(Screen):
     </screen>
     """
 
-    def __init__(self, session, now_context, next_context=None, on_record_callback=None):
+    def __init__(self, session, now_context, next_context=None, on_record_callback=None, events_timeline=None):
         Screen.__init__(self, session)
         self.session = session
         self.now_context = dict(now_context or {})
         self.next_context = dict(next_context) if next_context else None
         self.on_record_callback = on_record_callback
 
-        self._showing_next = False
+        self._hide_next_epg = bool(self.now_context.get("hide_next_epg"))
+        self._events, self._event_index = self._build_initial_timeline(
+            self.now_context, self.next_context, events_timeline
+        )
+        self._timeline_bg_loaded = False
+        self._pending_timeline = None
+
         self._view_mode = "enriched"  # "enriched" | "series" | "epg"
         self._manual_query = None
 
@@ -139,6 +273,8 @@ class LiveExtraInfoScreen(Screen):
         self._got_backdrop = False
         self._temp_files = []
         self._mask2_alpha = self._load_mask2_alpha()
+        self._last_clock_sec = -1
+        self._last_badge_min = -1
 
         # Text line-paging state
         self._all_text_lines = []
@@ -156,7 +292,8 @@ class LiveExtraInfoScreen(Screen):
         self["progress"].hide()
 
         self["channel_label"] = Label(self.now_context.get("channel_name", "Live TV"))
-        self["slot_badge"] = Label(self._default_slot_badge(self.now_context))
+        self["clock_label"] = Label("")
+        self["slot_badge"] = Label(self._format_slot_badge(self._active_ctx(), time.time()))
         self["ai_badge"] = Label("")
         self["status_label"] = Label("")
         self["badges_label"] = Label("")
@@ -171,13 +308,10 @@ class LiveExtraInfoScreen(Screen):
         self["scroll_status"] = Label("")
         self["desc_text"] = Label("")
         self["next_label"] = Label("")
-        self["hint_bar"] = Label(
-            "UP/DOWN: Scroll | LEFT/RIGHT: Now/Next | 0: Auto-Rotate | 1/MENU: Purge & Refresh Entry | YELLOW: View | BLUE: Search"
-        )
+        self["hint_bar"] = Label(self._build_hint_text())
 
         self["key_red"] = Label("Close")
-        default_green = str(self.now_context.get("custom_key_green") or ("Record / Timer" if self.on_record_callback else ""))
-        self["key_green"] = Label(default_green)
+        self["key_green"] = Label(self._green_button_label(self._active_ctx()))
         self["key_yellow"] = Label("View: Enriched")
         self["key_blue"] = Label("Manual Search")
 
@@ -193,26 +327,165 @@ class LiveExtraInfoScreen(Screen):
                 "down": self.scrollDown,
                 "channelUp": self.scrollUp,
                 "channelDown": self.scrollDown,
-                "left": self.showNowProgram,
+                "left": self.showPrevProgram,
                 "right": self.showNextProgram,
                 "0": self.toggleAutoScroll,
                 "ok": self.toggleAutoScroll,
                 "1": self.confirmPurgeAndRefresh,
                 "menu": self.confirmPurgeAndRefresh,
+                "2": self.jumpToNow,
+                "info": self.jumpToNow,
+                "epg": self.jumpToNow,
+                "3": self.jumpToFirst,
             },
             -2,
         )
 
         self._poll_timer = eTimer()
         self._poll_timer.callback.append(self._pollTick)
+        self._nav_debounce_timer = eTimer()
+        self._nav_debounce_timer.callback.append(self._onNavDebounceFire)
         self.onLayoutFinish.append(self._onReady)
         self.onClose.append(self._onCloseCleanup)
 
-    def _default_slot_badge(self, ctx):
+    def _build_initial_timeline(self, now_ctx, next_ctx, events_timeline):
+        if self._hide_next_epg:
+            return [dict(now_ctx)], 0
+
+        seed = [dict(now_ctx)]
+        if next_ctx and next_ctx.get("epg_title"):
+            seed.append(dict(next_ctx))
+
+        if events_timeline:
+            merged = _merge_event_timelines(list(events_timeline), seed)
+        else:
+            merged = _merge_event_timelines(seed, [])
+
+        if not merged:
+            return [dict(now_ctx)], 0
+
+        target_s = float(now_ctx.get("start_ts", 0) or 0)
+        target_t = str(now_ctx.get("epg_title", "") or "").strip().lower()
+        chosen_idx = 0
+        if target_s > 0:
+            best_diff = 1e12
+            for i, ev in enumerate(merged):
+                es = float(ev.get("start_ts", 0) or 0)
+                if es <= 0:
+                    continue
+                diff = abs(es - target_s)
+                if diff < best_diff:
+                    best_diff = diff
+                    chosen_idx = i
+                if diff <= 180.0 and (not target_t or str(ev.get("epg_title", "") or "").strip().lower() == target_t):
+                    chosen_idx = i
+                    break
+        return merged, chosen_idx
+
+    def _find_now_index(self, now_ts=None):
+        """Return index of currently airing event, or first non-ended event, or 0."""
+        if not self._events:
+            return 0
+        now_t = float(now_ts if now_ts is not None else time.time())
+        first_upcoming = None
+        for i, ev in enumerate(self._events):
+            s_ts = float(ev.get("start_ts", 0) or 0)
+            e_ts = float(ev.get("end_ts", 0) or 0)
+            if s_ts > 0 and e_ts > s_ts:
+                if s_ts <= now_t < e_ts:
+                    return i
+                if first_upcoming is None and e_ts > now_t:
+                    first_upcoming = i
+        return first_upcoming if first_upcoming is not None else 0
+
+    def _is_future_event(self, ctx, now_ts=None):
+        if self._hide_next_epg:
+            return False
+        now_t = float(now_ts if now_ts is not None else time.time())
+        s_ts = float((ctx or {}).get("start_ts", 0) or 0)
+        return s_ts > (now_t + 60.0)
+
+    def _green_button_label(self, ctx):
+        custom = str(self.now_context.get("custom_key_green") or "").strip()
+        if custom:
+            return custom
+        if not self.on_record_callback:
+            return ""
+        if self._is_future_event(ctx):
+            return "Schedule Timer"
+        return "Record / Timer"
+
+    def _build_hint_text(self):
+        if self._hide_next_epg:
+            return "UP/DOWN: Scroll  |  0: Auto-Rotate  |  1/MENU: Purge & Refresh Entry  |  YELLOW: View  |  BLUE: Search"
+        tot = len(self._events)
+        if tot <= 1:
+            return "UP/DOWN: Scroll | 0: Auto | 1/MENU: Purge & Refresh | YELLOW: View | BLUE: Search"
+        now_idx = self._find_now_index()
+        if self._event_index != now_idx:
+            jump_lbl = "[2/INFO: Back to NOW] | 3: First"
+        else:
+            jump_lbl = "2: NOW | 3: First"
+        return "UP/DN: Scroll | L/R: Prev/Next ({}/{}) | {} | 0: Auto | 1/MENU: Purge".format(
+            self._event_index + 1, tot, jump_lbl
+        )
+
+    def _format_slot_badge(self, ctx, now_ts=None):
         custom = str((ctx or {}).get("custom_slot_badge") or "").strip()
         if custom:
             return custom
-        return "UP NEXT" if self._showing_next else "NOW AIRING"
+
+        now_t = float(now_ts if now_ts is not None else time.time())
+        s_ts = float((ctx or {}).get("start_ts", 0) or 0)
+        e_ts = float((ctx or {}).get("end_ts", 0) or 0)
+        tot = len(self._events)
+
+        if s_ts <= 0 or e_ts <= s_ts:
+            return "NOW AIRING" if self._event_index == 0 else "EVENT {}/{}".format(self._event_index + 1, max(1, tot))
+
+        t1 = datetime.fromtimestamp(s_ts).strftime("%H:%M")
+        t2 = datetime.fromtimestamp(e_ts).strftime("%H:%M")
+        day_pref = _format_day_prefix(s_ts, now_t)
+
+        if s_ts <= now_t < e_ts:
+            rem_txt = _format_rel_delta(e_ts - now_t)
+            return "NOW AIRING  |  {} - {}  •  {} left".format(t1, t2, rem_txt)
+        if now_t >= e_ts:
+            return "FINISHED  |  {}{} - {}".format(day_pref, t1, t2)
+
+        in_txt = _format_rel_delta(s_ts - now_t)
+        now_idx = self._find_now_index(now_t)
+        if self._event_index == now_idx + 1 and float(self._events[now_idx].get("start_ts", 0) or 0) <= now_t:
+            tag = "UP NEXT"
+        elif tot > 1:
+            tag = "EVENT {}/{}".format(self._event_index + 1, tot)
+        else:
+            tag = "UPCOMING"
+        return "{}  |  {}{} - {}  •  in {}".format(tag, day_pref, t1, t2, in_txt)
+
+    def _update_clock_and_timing(self, force_badge=False):
+        now_t = time.time()
+        sec_int = int(now_t)
+        min_int = sec_int // 60
+        if sec_int != self._last_clock_sec:
+            self._last_clock_sec = sec_int
+            self["clock_label"].setText(datetime.fromtimestamp(now_t).strftime("%a %d/%m  %H:%M:%S"))
+
+        if force_badge or min_int != self._last_badge_min:
+            self._last_badge_min = min_int
+            ctx = self._current_info if self._current_info else self._active_ctx()
+            self["slot_badge"].setText(self._format_slot_badge(ctx, now_t))
+            self["key_green"].setText(self._green_button_label(ctx))
+            self["hint_bar"].setText(self._build_hint_text())
+            s_ts = float((ctx or {}).get("start_ts", 0) or 0)
+            e_ts = float((ctx or {}).get("end_ts", 0) or 0)
+            if not self._hide_next_epg and s_ts > 0 and e_ts > s_ts and s_ts <= now_t < e_ts:
+                pct = int(max(0, min(100, ((now_t - s_ts) * 100.0) / max(1.0, e_ts - s_ts))))
+                self["progress"].setValue(pct)
+                self["progress"].show()
+            else:
+                self["progress"].hide()
+            self._updateNextFooter(ctx, now_t)
 
     def _load_mask2_alpha(self):
         try:
@@ -234,13 +507,70 @@ class LiveExtraInfoScreen(Screen):
         custom_badge = str(self.now_context.get("custom_slot_badge") or "").strip()
         self.setTitle("Extra Info ({})".format(custom_badge) if custom_badge else "Live TV Extra EPG Info")
         self._loadDefaultArt()
+        self._update_clock_and_timing(force_badge=True)
         self._startLookup()
+        self._start_bg_timeline_expand()
         self._poll_timer.start(200, False)
+
+    def _start_bg_timeline_expand(self):
+        """
+        Extend the EPG timeline in the background using TVGuideRepository
+        (Koala 15d / TDTChannels / EPGShare DE/AT/ES / EPG.pw / Rytec — 0 IPTV conn)
+        so LEFT/RIGHT can keep browsing all available days seamlessly.
+        """
+        if self._hide_next_epg or self._timeline_bg_loaded:
+            return
+        self._timeline_bg_loaded = True
+        ch_name = str(self.now_context.get("channel_name", "") or "").strip()
+        if not ch_name:
+            return
+        picon_url = str(self.now_context.get("picon_url", "") or "")
+        srefs = list(self.now_context.get("service_refs") or [])
+
+        def _worker():
+            try:
+                lang = get_effective_epg_language_code()
+                raw_evs = TVGuideRepository.get_instance().get_channel_events(ch_name, fallback_lang=lang)
+                if not raw_evs:
+                    return
+                now_t = time.time()
+                extra = []
+                for ev in raw_evs:
+                    try:
+                        s_ts = float(ev.get("s", 0) or 0)
+                        e_ts = float(ev.get("e", 0) or 0)
+                        t = str(ev.get("t", "") or "").strip()
+                        if not t or e_ts <= now_t or e_ts <= s_ts:
+                            continue
+                        sub = str(ev.get("st", "") or "").strip()
+                        title = "{} - {}".format(t, sub) if (sub and sub.lower() not in t.lower()) else t
+                        extra.append({
+                            "channel_name": ch_name,
+                            "epg_title": title,
+                            "epg_desc": str(ev.get("d", "") or "").strip(),
+                            "start_ts": s_ts,
+                            "end_ts": e_ts,
+                            "picon_url": str(ev.get("c", "") or picon_url),
+                            "service_refs": srefs,
+                        })
+                    except Exception:
+                        continue
+                if extra and not self._cancel_event.is_set():
+                    with self._lock:
+                        self._pending_timeline = extra
+            except Exception as ex:
+                print("[XStreamityPVR][LiveExtraInfo] bg timeline expand note:", ex)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _onCloseCleanup(self):
         self._cancel_event.set()
         try:
             self._poll_timer.stop()
+        except Exception:
+            pass
+        try:
+            self._nav_debounce_timer.stop()
         except Exception:
             pass
         try:
@@ -287,76 +617,105 @@ class LiveExtraInfoScreen(Screen):
             pass
 
     def _active_ctx(self):
-        if self._showing_next and self.next_context:
-            return self.next_context
+        if self._events and 0 <= self._event_index < len(self._events):
+            return self._events[self._event_index]
         return self.now_context
 
     def _renderImmediateBase(self, ctx):
         ch = str(ctx.get("channel_name", "Live TV")).strip()
         epg_t = str(ctx.get("epg_title", "") or "").strip()
         epg_d = str(ctx.get("epg_desc", "") or "").strip()
-        s_ts = float(ctx.get("start_ts", 0) or 0)
-        e_ts = float(ctx.get("end_ts", 0) or 0)
 
         self["channel_label"].setText(ch)
         self["ai_badge"].setText("")
-        tag = self._default_slot_badge(ctx)
-        if s_ts > 0 and e_ts > s_ts:
-            t1 = datetime.fromtimestamp(s_ts).strftime("%H:%M")
-            t2 = datetime.fromtimestamp(e_ts).strftime("%H:%M")
-            self["slot_badge"].setText("{}  |  {} - {}".format(tag, t1, t2))
-            if not self._showing_next:
-                now = time.time()
-                pct = int(max(0, min(100, ((now - s_ts) * 100.0) / max(1.0, e_ts - s_ts))))
-                self["progress"].setValue(pct)
-                self["progress"].show()
-            else:
-                self["progress"].hide()
-        else:
-            self["slot_badge"].setText(tag)
-            self["progress"].hide()
-
         self["title_label"].setText(epg_t or ch)
         self["subtitle_label"].setText("")
         self["ratings_label"].setText("")
         self["facts_label"].setText("")
         self["credits_label"].setText("")
         self["badges_label"].setText("Loading...")
+        self["artwork_caption"].setText(_format_artwork_caption(None, ctx))
         self["status_label"].setText("Checking USB cache, TMDB, Cinemeta, TVMaze & FilmAffinity...")
         self._setTextLines(epg_d or "Searching program information...")
-        self._updateNextFooter(ctx)
+        self._update_clock_and_timing(force_badge=True)
 
-    def _updateNextFooter(self, info):
-        if self._active_ctx().get("hide_next_epg"):
+    def _updateNextFooter(self, info, now_ts=None):
+        if self._hide_next_epg:
             green_lbl = str(self.now_context.get("custom_key_green") or "Queue")
             self["next_label"].setText(
                 "Catalog Extra Info  •  GREEN: {}  •  YELLOW: Switch View  •  BLUE: Manual Search".format(green_lbl)
             )
             return
-        nt = str(info.get("next_title", "") or "").strip()
-        ns = float(info.get("next_start_ts", 0) or 0)
-        ne = float(info.get("next_end_ts", 0) or 0)
-        if self._showing_next:
-            self["next_label"].setText("Press LEFT to return to NOW AIRING")
-        elif nt:
+
+        now_t = float(now_ts if now_ts is not None else time.time())
+        tot = len(self._events)
+        if self._event_index + 1 < tot:
+            nxt = self._events[self._event_index + 1]
+            nt = str(nxt.get("epg_title", "") or "").strip()
+            ns = float(nxt.get("start_ts", 0) or 0)
+            ne = float(nxt.get("end_ts", 0) or 0)
             t_str = ""
             if ns > 0 and ne > ns:
-                t_str = "{} - {}  ".format(
+                dp = _format_day_prefix(ns, now_t)
+                in_part = " • in {}".format(_format_rel_delta(ns - now_t)) if ns > now_t else ""
+                t_str = "{}{} - {}{}  ".format(
+                    dp,
                     datetime.fromtimestamp(ns).strftime("%H:%M"),
                     datetime.fromtimestamp(ne).strftime("%H:%M"),
+                    in_part,
                 )
-            self["next_label"].setText("Up Next: {}{}  (Press RIGHT to inspect)".format(t_str, nt))
+            nav_hints = []
+            if self._event_index > 0:
+                nav_hints.append("LEFT: Prev")
+            nav_hints.append("RIGHT: Next")
+            if self._event_index != self._find_now_index(now_t):
+                nav_hints.append("2: NOW")
+            self["next_label"].setText(
+                "Next [{}/{}]: {}{}  ({})".format(self._event_index + 2, tot, t_str, nt[:62], " | ".join(nav_hints))
+            )
+            return
+
+        nt = str((info or {}).get("next_title", "") or "").strip()
+        ns = float((info or {}).get("next_start_ts", 0) or 0)
+        ne = float((info or {}).get("next_end_ts", 0) or 0)
+        if nt:
+            t_str = ""
+            if ns > 0 and ne > ns:
+                dp = _format_day_prefix(ns, now_t)
+                in_part = " • in {}".format(_format_rel_delta(ns - now_t)) if ns > now_t else ""
+                t_str = "{}{} - {}{}  ".format(
+                    dp,
+                    datetime.fromtimestamp(ns).strftime("%H:%M"),
+                    datetime.fromtimestamp(ne).strftime("%H:%M"),
+                    in_part,
+                )
+            self["next_label"].setText("Next: {}{}  (RIGHT: Next)".format(t_str, nt[:72]))
+        elif tot > 1:
+            self["next_label"].setText(
+                "End of available EPG schedule ({}/{})  (LEFT: Prev | 2: NOW)".format(self._event_index + 1, tot)
+            )
         else:
             self["next_label"].setText("No upcoming EPG event cached")
 
+    def _onNavDebounceFire(self):
+        try:
+            self._nav_debounce_timer.stop()
+        except Exception:
+            pass
+        self._startLookup()
+
     def _startLookup(self, force_refresh=False):
+        try:
+            self._nav_debounce_timer.stop()
+        except Exception:
+            pass
         self._cancel_event.set()
         self._cancel_event = threading.Event()
         self._req_id += 1
         req_id = self._req_id
         cancel_ev = self._cancel_event
 
-        ctx = self._active_ctx()
+        ctx = dict(self._active_ctx())
         with self._lock:
             self._pending_result = None
             self._pending_status = None
@@ -404,7 +763,7 @@ class LiveExtraInfoScreen(Screen):
                 with self._lock:
                     if req_id == self._req_id:
                         self._pending_result = info
-                        self._pending_status = "" if is_complete else "Loading artwork & FilmAffinity ratings..."
+                        self._pending_status = "" if is_complete else "Loading artwork & extra ratings..."
 
                 threading.Thread(
                     target=self._prepareImagesAsync,
@@ -634,6 +993,7 @@ class LiveExtraInfoScreen(Screen):
         res = None
         status_msg = None
         imgs = {}
+        extra_tl = None
         with self._lock:
             if self._pending_result is not None:
                 res = self._pending_result
@@ -644,6 +1004,20 @@ class LiveExtraInfoScreen(Screen):
             if self._pending_images:
                 imgs = dict(self._pending_images)
                 self._pending_images.clear()
+            if self._pending_timeline is not None:
+                extra_tl = self._pending_timeline
+                self._pending_timeline = None
+
+        if extra_tl is not None and not self._hide_next_epg:
+            cur_id = _event_identity(self._active_ctx())
+            merged = _merge_event_timelines(self._events, extra_tl)
+            if len(merged) > len(self._events):
+                self._events = merged
+                for i, ev in enumerate(self._events):
+                    if _event_identity(ev) == cur_id:
+                        self._event_index = i
+                        break
+                self._update_clock_and_timing(force_badge=True)
 
         if res is not None:
             self._current_info = res
@@ -656,30 +1030,10 @@ class LiveExtraInfoScreen(Screen):
 
         for slot, val in imgs.items():
             if slot == "cover":
-                path, src_used = val
+                path, _src_used = val
                 if path and os.path.isfile(path):
                     try:
                         self["cover_img"].instance.setPixmapFromFile(path)
-                        if src_used == "usb_cache":
-                            self["artwork_caption"].setText("USB Cached Poster")
-                        elif "ratingposterdb" in src_used:
-                            self["artwork_caption"].setText("IMDb / RPDB Poster")
-                        elif "pics.filmaffinity" in src_used:
-                            self["artwork_caption"].setText("FilmAffinity Poster")
-                        elif "media-amazon" in src_used:
-                            self["artwork_caption"].setText("IMDb Poster")
-                        elif "image.tmdb.org" in src_used:
-                            self["artwork_caption"].setText("TMDB Poster")
-                        elif "tvmaze" in src_used:
-                            self["artwork_caption"].setText("TVMaze Poster")
-                        elif "metahub" in src_used:
-                            self["artwork_caption"].setText("Cinemeta Poster")
-                        elif "wikimedia" in src_used or "wikipedia" in src_used:
-                            self["artwork_caption"].setText("Wikipedia Photo")
-                        elif "sincroguia" in src_used or "movistar" in src_used:
-                            self["artwork_caption"].setText("TV Guide / Magazine Photo")
-                        else:
-                            self["artwork_caption"].setText("Channel / Program Artwork")
                     except Exception:
                         pass
             elif slot == "backdrop" and val and os.path.isfile(val):
@@ -693,6 +1047,7 @@ class LiveExtraInfoScreen(Screen):
                 except Exception:
                     pass
 
+        self._update_clock_and_timing(force_badge=False)
         self._tickAutoScroll()
 
     def _renderInfoView(self):
@@ -701,15 +1056,23 @@ class LiveExtraInfoScreen(Screen):
             return
 
         ctx = self._active_ctx()
-        if not ctx.get("hide_next_epg") and not self._showing_next and not self.next_context and info.get("next_title"):
-            self.next_context = {
+        if (
+            not self._hide_next_epg
+            and len(self._events) == 1
+            and self._event_index == 0
+            and info.get("next_title")
+            and float(info.get("next_start_ts", 0) or 0) > 0
+        ):
+            nxt_item = {
                 "channel_name": info.get("channel_name", ""),
                 "epg_title": info.get("next_title", ""),
                 "epg_desc": info.get("next_desc", ""),
-                "start_ts": info.get("next_start_ts", 0),
-                "end_ts": info.get("next_end_ts", 0),
+                "start_ts": float(info.get("next_start_ts", 0) or 0),
+                "end_ts": float(info.get("next_end_ts", 0) or 0),
                 "picon_url": info.get("picon_url", ""),
+                "service_refs": list(ctx.get("service_refs") or []),
             }
+            self._events = _merge_event_timelines(self._events, [nxt_item])
 
         badges_list = list(info.get("source_badges") or [])
         ai_prov = str(info.get("ai_provider") or "").strip()
@@ -723,26 +1086,8 @@ class LiveExtraInfoScreen(Screen):
         self["ai_badge"].setText(ai_tag)
 
         self["badges_label"].setText(" | ".join(badges_list))
-
-        s_ts = float(info.get("start_ts", 0) or 0)
-        e_ts = float(info.get("end_ts", 0) or 0)
-        tag = self._default_slot_badge(ctx)
-        if s_ts > 0 and e_ts > s_ts:
-            t1 = datetime.fromtimestamp(s_ts).strftime("%H:%M")
-            t2 = datetime.fromtimestamp(e_ts).strftime("%H:%M")
-            self["slot_badge"].setText("{}  |  {} - {}".format(tag, t1, t2))
-            if not self._showing_next:
-                now = time.time()
-                pct = int(max(0, min(100, ((now - s_ts) * 100.0) / max(1.0, e_ts - s_ts))))
-                self["progress"].setValue(pct)
-                self["progress"].show()
-            else:
-                self["progress"].hide()
-        else:
-            self["slot_badge"].setText(tag)
-            self["progress"].hide()
-
-        self._updateNextFooter(info)
+        self["artwork_caption"].setText(_format_artwork_caption(info, ctx))
+        self._update_clock_and_timing(force_badge=True)
 
         r_map = info.get("ratings") or {}
         r_parts = []
@@ -781,9 +1126,9 @@ class LiveExtraInfoScreen(Screen):
         ai_txt_suffix = "  {}".format(ai_tag) if (info.get("ai_text_used") and ai_tag) else ""
 
         if self._view_mode == "epg":
-            self["key_yellow"].setText("View: Original Info" if ctx.get("hide_next_epg") else "View: Original EPG")
+            self["key_yellow"].setText("View: Original Info" if self._hide_next_epg else "View: Original EPG")
             self["title_label"].setText(info.get("orig_epg_title") or info.get("epg_title") or info.get("channel_name", ""))
-            self["subtitle_label"].setText("Raw Catalog Metadata" if ctx.get("hide_next_epg") else "Raw Broadcast / EPG Data")
+            self["subtitle_label"].setText("Raw Catalog Metadata" if self._hide_next_epg else "Raw Broadcast / EPG Data")
             self["desc_header"].setText("Original Description")
             body = info.get("orig_epg_desc") or info.get("epg_desc") or "No description available."
         elif self._view_mode == "series" and info.get("series_overview"):
@@ -937,26 +1282,64 @@ class LiveExtraInfoScreen(Screen):
         self._view_mode = modes[(idx + 1) % len(modes)]
         self._renderInfoView()
 
-    def showNowProgram(self):
-        if not self._showing_next:
-            return
-        self._showing_next = False
+    def _navigate_to_index(self, new_idx):
+        self._event_index = new_idx
         self._manual_query = None
+        self._cancel_event.set()
+        self._req_id += 1
+        with self._lock:
+            self._pending_result = None
+            self._pending_status = None
+            self._pending_images.clear()
+            self._started_art_sigs = {}
+        self._current_info = None
+        self._got_cover = False
+        self._got_backdrop = False
+        self._view_mode = "enriched"
         self._loadDefaultArt()
-        self._startLookup()
+        self._renderImmediateBase(self._active_ctx())
+        try:
+            self._nav_debounce_timer.stop()
+        except Exception:
+            pass
+        self._nav_debounce_timer.start(250, True)
+
+    def jumpToNow(self):
+        if self._hide_next_epg or len(self._events) <= 1:
+            return
+        now_idx = self._find_now_index()
+        if self._event_index == now_idx:
+            self["status_label"].setText("Already on current NOW event ({}/{}).".format(now_idx + 1, len(self._events)))
+            return
+        self._navigate_to_index(now_idx)
+
+    def jumpToFirst(self):
+        if self._hide_next_epg or len(self._events) <= 1:
+            return
+        if self._event_index == 0:
+            self["status_label"].setText("Already on first event (1/{}).".format(len(self._events)))
+            return
+        self._navigate_to_index(0)
+
+    def showPrevProgram(self):
+        if self._hide_next_epg:
+            return
+        if self._event_index <= 0:
+            return
+        self._navigate_to_index(self._event_index - 1)
 
     def showNextProgram(self):
-        if self._active_ctx().get("hide_next_epg"):
+        if self._hide_next_epg:
             return
-        if self._showing_next:
+        if self._event_index + 1 >= len(self._events):
+            self.session.open(
+                MessageBox,
+                "End of available EPG schedule for this channel ({}/{}).".format(self._event_index + 1, len(self._events)),
+                MessageBox.TYPE_INFO,
+                timeout=2,
+            )
             return
-        if not self.next_context or not self.next_context.get("epg_title"):
-            self.session.open(MessageBox, "No upcoming program EPG is available for this channel.", MessageBox.TYPE_INFO, timeout=3)
-            return
-        self._showing_next = True
-        self._manual_query = None
-        self._loadDefaultArt()
-        self._startLookup()
+        self._navigate_to_index(self._event_index + 1)
 
     def openManualSearch(self):
         cur_t = ""
@@ -984,7 +1367,7 @@ class LiveExtraInfoScreen(Screen):
     def triggerRecord(self):
         if callable(self.on_record_callback):
             info = self._current_info or self._active_ctx()
-            self.on_record_callback(info, self._showing_next)
+            self.on_record_callback(info, self._is_future_event(info))
 
     def closeScreen(self):
         self.close()

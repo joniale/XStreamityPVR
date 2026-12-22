@@ -174,7 +174,7 @@ class FullscreenTVScreen(Screen):
         try:
             sref = self.session.nav.getCurrentlyPlayingServiceReference()
             if sref is not None:
-                name = ServiceReference(sref).getServiceName()
+                name = ServiceReference(sref).getServiceName() or sref.getName()
                 if name:
                     ch_name = str(name).strip()
                 epg_cache = eEPGCache.getInstance()
@@ -273,7 +273,10 @@ class FullscreenTVScreen(Screen):
             return
         self._current_index = new_idx
         try:
-            self.session.nav.playService(eServiceReference(sref_str))
+            sref_obj = eServiceReference(sref_str)
+            if it.get("ch_name"):
+                sref_obj.setName(str(it["ch_name"]))
+            self.session.nav.playService(sref_obj)
         except Exception as e:
             print("[XStreamityPVR][FullscreenTV] zap error:", e)
         self._refreshInfo()
@@ -311,8 +314,16 @@ class FullscreenTVScreen(Screen):
     def switchToNativeOpenViX(self):
         it = self._current_pool_item()
         sref_str = str(it.get("sref") or "") if it else ""
+        ch_name = str(it.get("ch_name") or "") if it else ""
+        bq_ref = str(it.get("bouquet_ref") or "") if it else ""
         self._cleanup()
-        self.close({"action": "native_openvix", "sref": sref_str, "index": self._current_index})
+        self.close({
+            "action": "native_openvix",
+            "sref": sref_str,
+            "ch_name": ch_name,
+            "bouquet_ref": bq_ref,
+            "index": self._current_index,
+        })
 
     def returnToMenu(self):
         self._cleanup()

@@ -1,17 +1,24 @@
 # -*- coding: utf-8 -*-
+import re
 import time
 from urllib.parse import unquote
 
 from Components.ActionMap import ActionMap
-from enigma import eEPGCache, eServiceReference, eTimer
+from Components.config import config
+from enigma import eEPGCache, eServiceCenter, eServiceReference, eTimer
 from Screens.MessageBox import MessageBox
 from ServiceReference import ServiceReference
 import Tools.Notifications as Notifications
 
 from .connection_manager import ConnectionManager
-from .live_pvr_helpers import handle_live_record_menu, open_live_extra_info_from_sref, start_buffer_record_play
+from .live_pvr_helpers import (
+    handle_live_record_menu,
+    open_live_extra_info_from_sref,
+    prompt_active_recording_guard,
+    start_buffer_record_play,
+)
 from .live_pvr_session import LivePVRSessionManager
-from .pvr_config import EPG_GAPFILL_AUTO, SAFE_MODE_ALWAYS, get_setting
+from .pvr_config import EPG_GAPFILL_AUTO, SAFE_MODE_ALWAYS, get_setting, is_single_connection_enforced
 
 _INSTALLED = False
 _EPGIMPORT_HOOKED = False
@@ -30,7 +37,6 @@ _LIVE_INFO_KEY_TO_ACTION = {
     "yellow_infobar": "yellow",
 }
 
-# Hotkeys safe to bind inside OpenViX ChannelSelection (Yellow is reserved for Providers / channel_providers mode)
 _CSEL_ALLOWED_KEY_MODES = (
     "stop_live",
     "info_long",
@@ -39,6 +45,39 @@ _CSEL_ALLOWED_KEY_MODES = (
     "help_long",
     "text_btn",
 )
+
+_DECORATIVE_NAME_RE = re.compile(r"^[\s\-_=*#<>[\]|~─▬━═•·░▓█■▪▫□◆◇●○┃│►◄▶◀❖✦✧★☆:/\\.]+$")
+_SINGLE_CHAR_DIVIDER_PREFIXES = (
+    "▬", "─", "━", "═", "▌", "▐", "■", "▪", "▫", "□", "◆", "◇", "●", "○",
+    "░", "▓", "█", "┃", "│", "►", "◄", "▶", "◀", "❖", "✦", "✧",
+)
+_MULTI_CHAR_DIVIDER_PREFIXES = (
+    "--", "**", "==", "##", "<<", ">>", "••", "··", "||", "::", "~~",
+)
+_WRAP_DIVIDER_CHARS = frozenset("-_=*#~•·|▬─━═■▪◆●○┃│░▓█")
+_DUMMY_URL_SUBSTRINGS = (
+    "example.com",
+    "example.m3u8",
+    "://0.0.0.0",
+    "://127.0.0.1:0",
+    "://localhost:0",
+    "/dummy",
+    "/placeholder",
+)
+
+
+def _is_decorative_label(text):
+    """Return True if a service name is a visual divider/label (e.g. '▬ Germany [DE] ▬')."""
+    s = str(text or "").strip()
+    if not s:
+        return True
+    if _DECORATIVE_NAME_RE.match(s):
+        return True
+    if s.startswith(_SINGLE_CHAR_DIVIDER_PREFIXES) or s.startswith(_MULTI_CHAR_DIVIDER_PREFIXES):
+        return True
+    if len(s) >= 3 and s[0] in _WRAP_DIVIDER_CHARS and s[-1] in _WRAP_DIVIDER_CHARS:
+        return True
+    return False
 
 
 def extract_iptv_info_from_sref(sref):
@@ -152,7 +191,7 @@ def _rebind_actionmap_key(target_screen, map_keys, action_name, wrapper_fn):
             print("[XStreamityPVR][OpenViXHook] Rebind note ({}/{}): {}".format(key, action_name, e))
 
 
-def _patch_live_instances(rec_wrapper, epgsearch_wrapper, imdb_wrapper, providers_wrapper):
+def _patch_live_instances(rec_wrapper, epgsearch_wrapper, imdb_wrapper, providers_wrapper, num_wrapper=None):
     seen_csels = set()
     try:
         from Screens.InfoBar import InfoBar
@@ -161,6 +200,8 @@ def _patch_live_instances(rec_wrapper, epgsearch_wrapper, imdb_wrapper, provider
             _rebind_actionmap_key(ib, ("InstantRecordActions", "instantRecordActions"), "instantRecord", rec_wrapper)
             _rebind_actionmap_key(ib, ("InstantExtensionsActions", "InfobarExtensions"), "openEPGSearch", epgsearch_wrapper)
             _rebind_actionmap_key(ib, ("InstantExtensionsActions", "InfobarExtensions"), "openIMDB", imdb_wrapper)
+            if num_wrapper is not None:
+                _rebind_actionmap_key(ib, ("NumberActions",), "0", num_wrapper)
             _attach_infobar_hotkey_map(ib)
 
             csel = getattr(ib, "servicelist", None)
@@ -231,7 +272,6 @@ def _on_csel_live_info_hotkey(csel, act_name):
         if sref is None:
             return 0
         flags = getattr(sref, "flags", 0)
-        # Skip bouquets, directories, and channel separator markers without zapping
         skip_mask = getattr(eServiceReference, "flagDirectory", 7) | 7 | getattr(eServiceReference, "isMarker", 64)
         if flags & skip_mask:
             return 0
@@ -329,6 +369,221 @@ def refresh_openvix_infobar_hotkeys():
         print("[XStreamityPVR][OpenViXHook] refresh_openvix_infobar_hotkeys ChannelSelection note:", e)
 
 
+# ----------------------------------------------------------------------
+# Smart First-Playable Channel Finder for OpenViX Panic Button (Key 0)
+# ----------------------------------------------------------------------
+
+def is_real_playable_channel(service):
+    """
+    Determine if an eServiceReference is a real playable TV channel
+    (skipping markers, numbered markers, directories, invisible entries,
+    decorative section dividers such as '▬ Germany [DE] ▬', and dummy rows).
+    Uses exact OpenViX eServiceReference attributes confirmed via bytecode.
+    """
+    if not service or not service.valid():
+        return False
+
+    flags = getattr(service, "flags", 0)
+    is_dir = getattr(eServiceReference, "isDirectory", 1)
+    flag_dir = getattr(eServiceReference, "flagDirectory", 7)
+    is_marker = getattr(eServiceReference, "isMarker", 64)
+    is_num_marker = getattr(eServiceReference, "isNumberedMarker", 0)
+    is_invis = getattr(eServiceReference, "isInvisible", 0)
+
+    if flags & (is_dir | flag_dir | is_marker | is_num_marker | is_invis):
+        return False
+
+    if getattr(service, "type", 0) in (64, 320, 832):
+        return False
+
+    ref_str = service.toString()
+    if not ref_str:
+        return False
+
+    low = ref_str.lower()
+    if low.startswith(("1:64:", "1:320:", "1:832:")):
+        return False
+
+    parts = ref_str.split(":")
+    if len(parts) >= 2 and parts[1] in ("64", "320", "832"):
+        return False
+
+    names_to_check = []
+    try:
+        sn = str(ServiceReference(service).getServiceName() or "").strip()
+        if sn:
+            names_to_check.append(sn)
+    except Exception:
+        pass
+    if len(parts) > 11:
+        tn = ":".join(parts[11:]).strip()
+        if tn and tn not in names_to_check:
+            names_to_check.append(tn)
+
+    if not names_to_check:
+        return False
+    if any(_is_decorative_label(n) for n in names_to_check):
+        return False
+
+    is_stream = any(proto in low for proto in ("http%3a", "https%3a", "http://", "https://", "rtsp%3a", "rtsp://", "rtmp%3a", "rtmp://"))
+    if is_stream:
+        url_raw = ""
+        if len(parts) >= 11:
+            for idx in range(10, len(parts)):
+                seg_low = parts[idx].lower()
+                if seg_low.startswith(("http%3a", "https%3a", "http://", "https://", "rtsp", "rtmp")):
+                    url_raw = parts[idx]
+                    break
+            if not url_raw:
+                url_raw = parts[10]
+        url_dec = unquote(url_raw).strip().lower()
+        if not url_dec or not url_dec.startswith(("http://", "https://", "rtsp://", "rtmp://")):
+            return False
+        if "127.0.0.1" in url_dec and "/stream.ts" in url_dec:
+            return False
+        if any(bad in url_dec for bad in _DUMMY_URL_SUBSTRINGS):
+            return False
+        # Require a non-empty host after scheme (allow IPTVLineShare 127.0.0.1:8888)
+        after_scheme = url_dec.split("://", 1)[1].strip("/")
+        if not after_scheme:
+            return False
+        return True
+
+    # DVB / satellite / cable / terrestrial channels must have non-zero transport identity
+    if len(parts) >= 7:
+        sid, tsid, onid, ns = parts[3], parts[4], parts[5], parts[6]
+        if sid == "0" and tsid == "0" and onid == "0" and ns == "0":
+            return False
+    return True
+
+
+def _find_first_playable_in_bouquet(serviceHandler, bouquet_ref, skipped_counter):
+    servicelist = serviceHandler.list(bouquet_ref)
+    if not servicelist:
+        return None
+    svc = servicelist.getNext()
+    while svc.valid():
+        if is_real_playable_channel(svc):
+            return eServiceReference(svc.toString())
+        skipped_counter[0] += 1
+        if skipped_counter[0] <= 5:
+            print("[XStreamityPVR][OpenViXHook] Key 0 Panic skipped non-playable entry: {}".format(svc.toString()[:120]))
+        svc = servicelist.getNext()
+    return None
+
+
+def find_first_real_playable_service(infobar):
+    """
+    Search bouquets sequentially starting from the top (skipping empty bouquets,
+    markers, numbered markers, invisible entries, and decorative label entries)
+    until a real playable channel is found.
+    """
+    serviceHandler = eServiceCenter.getInstance()
+    if serviceHandler is None:
+        return None, None, None
+
+    skipped = [0]
+    if config.usage.multibouquet.value:
+        bqrootstr = '1:7:1:0:0:0:0:0:0:0:FROM BOUQUET "bouquets.tv" ORDER BY bouquet'
+        rootbouquet = eServiceReference(bqrootstr)
+        bouquetlist = serviceHandler.list(rootbouquet)
+        if not bouquetlist:
+            return None, None, None
+
+        is_dir = getattr(eServiceReference, "isDirectory", 1)
+        is_invis = getattr(eServiceReference, "isInvisible", 0)
+
+        bouquet = bouquetlist.getNext()
+        while bouquet.valid():
+            if (bouquet.flags & is_dir) and not (bouquet.flags & is_invis):
+                found = _find_first_playable_in_bouquet(serviceHandler, bouquet, skipped)
+                if found is not None:
+                    return found, eServiceReference(bouquet.toString()), rootbouquet
+            bouquet = bouquetlist.getNext()
+        return None, None, None
+
+    try:
+        from Screens.ChannelSelection import service_types_tv
+        bqrootstr = '%s FROM BOUQUET "userbouquet.favourites.tv" ORDER BY bouquet' % service_types_tv
+    except Exception:
+        bqrootstr = '1:7:1:0:0:0:0:0:0:0:FROM BOUQUET "userbouquet.favourites.tv" ORDER BY bouquet'
+    rootbouquet = eServiceReference(bqrootstr)
+    found = _find_first_playable_in_bouquet(serviceHandler, rootbouquet, skipped)
+    if found is not None:
+        return found, rootbouquet, rootbouquet
+    return None, None, None
+
+
+def _execute_panic_to_service(infobar, service, bouquet, rootbouquet):
+    """
+    Cleanly execute the panic zap to the chosen real channel:
+    closes PiP, clears zap history (matching OpenViX servicelist2 aliasing),
+    updates bouquet paths, and starts playback.
+    """
+    session = getattr(infobar, "session", None) or _ROOT_SESSION
+
+    # 1. Close PiP if running
+    if session and getattr(session, "pipshown", False):
+        try:
+            del session.pip
+            session.pipshown = False
+        except Exception:
+            pass
+
+    # 2. Clear history (match OpenViX InfoBarNumberZap.recallPrevService lines 1163-1170)
+    csel = getattr(infobar, "servicelist", None)
+    if csel is not None:
+        try:
+            csel.history_tv = []
+            csel.history_radio = []
+            csel.history = csel.history_tv
+            csel.history_pos = 0
+        except Exception:
+            pass
+
+    csel2 = getattr(infobar, "servicelist2", None)
+    if csel2 is not None:
+        try:
+            csel2.history_tv = []
+            csel2.history_radio = []
+            csel2.history = csel.history_tv if csel is not None else csel2.history_tv
+            csel2.history_pos = 0
+        except Exception:
+            pass
+
+    # 3. Enter bouquet path so bouquet position & navigation match the channel
+    if csel is not None:
+        try:
+            csel.clearPath()
+            if rootbouquet and rootbouquet != bouquet:
+                csel.enterPath(rootbouquet)
+            if bouquet:
+                csel.enterPath(bouquet)
+            csel.saveRoot()
+        except Exception:
+            pass
+
+    if csel2 is not None:
+        try:
+            csel2.clearPath()
+            if rootbouquet and rootbouquet != bouquet:
+                csel2.enterPath(rootbouquet)
+            if bouquet:
+                csel2.enterPath(bouquet)
+            csel2.saveRoot()
+        except Exception:
+            pass
+
+    # 4. Start service cleanly through OpenViX
+    if hasattr(infobar, "selectAndStartService"):
+        infobar.selectAndStartService(service, bouquet)
+    elif csel is not None:
+        csel.setCurrentSelection(service)
+        if session:
+            session.nav.playService(service)
+        csel.saveChannel(service)
+
+
 def _install_epgimport_post_hook():
     """
     Hook OpenViX EPGImport's doneImport() completion callback in RAM so that
@@ -401,7 +656,7 @@ def install_openvix_hooks(session):
 
     try:
         from Screens.InfoBar import InfoBar
-        from Screens.InfoBarGenerics import InfoBarExtensions, InfoBarInstantRecord
+        from Screens.InfoBarGenerics import InfoBarExtensions, InfoBarInstantRecord, InfoBarNumberZap
         from Screens.ChannelSelection import ChannelSelection, ChannelSelectionBase
         from Components.Timeshift import InfoBarTimeshift
         import RecordTimer as RTModule
@@ -415,6 +670,8 @@ def install_openvix_hooks(session):
         orig_show_epg_search = InfoBarExtensions.showEPGSearch
         orig_show_imdb = InfoBarExtensions.showIMDB
         orig_show_providers = ChannelSelectionBase.showProviders
+        orig_recall_prev_service = InfoBarNumberZap.recallPrevService
+        orig_key_number_global = InfoBarNumberZap.keyNumberGlobal
 
         def _hooked_infobar_init(self, *args, **kwargs):
             orig_infobar_init(self, *args, **kwargs)
@@ -436,6 +693,58 @@ def install_openvix_hooks(session):
             except Exception:
                 pass
             return orig_stop_timeshift(self, *args, **kwargs)
+
+        def _hooked_key_number_global(self, number=0):
+            if number == 0:
+                # 1. Respect Permanent Timeshift pointer seek if active
+                pvr_dlg = getattr(self, "pvrStateDialog", None)
+                if pvr_dlg is not None and "PTSSeekPointer" in pvr_dlg and hasattr(self, "timeshiftEnabled") and self.timeshiftEnabled() and hasattr(self, "isSeekable") and self.isSeekable():
+                    return orig_key_number_global(self, number)
+                # 2. Respect OpenViX zap-block timer
+                pts_timer = getattr(self, "pts_blockZap_timer", None)
+                if pts_timer is not None and pts_timer.isActive():
+                    return None
+                # 3. Respect Picture in Picture if active
+                if hasattr(self, "pipHandles0Action") and self.pipHandles0Action():
+                    return orig_key_number_global(self, number)
+                # 4. Smart Panic Button: trigger recallPrevService even if history <= 1
+                if getattr(config.usage, "panicbutton", None) and config.usage.panicbutton.value:
+                    if hasattr(self, "checkTimeshiftRunning"):
+                        self.checkTimeshiftRunning(self.recallPrevService)
+                        return None
+            return orig_key_number_global(self, number)
+
+        def _hooked_recall_prev_service(self, reply):
+            if reply and getattr(config.usage, "panicbutton", None) and config.usage.panicbutton.value:
+                # 1-Connection recording safety guard
+                pvr_mgr = LivePVRSessionManager.get_instance()
+                if pvr_mgr.is_recording() and is_single_connection_enforced(pvr_mgr.playlist):
+                    sess = getattr(self, "session", None) or _ROOT_SESSION
+                    ch = pvr_mgr.channel_info.get("channel_name", "Live Channel")
+                    if sess is not None:
+                        prompt_active_recording_guard(
+                            sess,
+                            ch,
+                            on_watch_existing=None,
+                            on_stop_and_continue=lambda: self.recallPrevService(True),
+                        )
+                        return
+
+                try:
+                    real_svc, real_bq, root_bq = find_first_real_playable_service(self)
+                    if real_svc and real_bq:
+                        print(
+                            "[XStreamityPVR][OpenViXHook] Key 0 Panic: zapping to first real channel '{}' in '{}'".format(
+                                real_svc.toString(), real_bq.toString()
+                            )
+                        )
+                        _execute_panic_to_service(self, real_svc, real_bq, root_bq)
+                        return
+                    print("[XStreamityPVR][OpenViXHook] Key 0 Panic: no real channel found in bouquets, using OpenViX default.")
+                except Exception as e:
+                    print("[XStreamityPVR][OpenViXHook] Smart Panic error:", e)
+
+            return orig_recall_prev_service(self, reply)
 
         def _hooked_instant_record(self, serviceRef=None):
             if not get_setting("intercept_openvix_iptv_rec", False):
@@ -475,7 +784,7 @@ def install_openvix_hooks(session):
                 return
 
             msg = (
-                "[XStreamityPVR Experimental Interceptor]\n"
+                "[XStreamityPVR Interceptor]\n"
                 "(Disable anytime in XStreamityPVR -> PVR Settings)\n\n"
                 "IPTV Bouquet detected: {}\n"
                 "To protect your single IPTV connection, OpenViX native recording is replaced by "
@@ -705,17 +1014,20 @@ def install_openvix_hooks(session):
         InfoBarExtensions.showEPGSearch = _hooked_show_epg_search
         InfoBarExtensions.showIMDB = _hooked_show_imdb
         ChannelSelectionBase.showProviders = _hooked_show_providers
+        InfoBarNumberZap.recallPrevService = _hooked_recall_prev_service
+        InfoBarNumberZap.keyNumberGlobal = _hooked_key_number_global
 
         _patch_live_instances(
             _hooked_instant_record,
             _hooked_show_epg_search,
             _hooked_show_imdb,
             _hooked_show_providers,
+            num_wrapper=_hooked_key_number_global,
         )
 
         RTModule.RecordTimer.doActivate = _hooked_do_activate
         RTModule.RecordTimerEntry.activate = _hooked_entry_activate
         _INSTALLED = True
-        print("[XStreamityPVR][OpenViXHook] OpenViX 6.9 hooks installed cleanly.")
+        print("[XStreamityPVR][OpenViXHook] OpenViX 6.9 hooks installed cleanly (including Smart Panic Button 0).")
     except Exception as e:
         print("[XStreamityPVR][OpenViXHook] Failed to install hooks:", e)

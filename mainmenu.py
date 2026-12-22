@@ -489,7 +489,9 @@ class XStreamity_MainMenu(Screen):
         if glob.currentPlayingServiceRefString:
             if glob.currentPlayingServiceRefString != glob.newPlayingServiceRefString:
                 try:
-                    self.session.nav.playService(eServiceReference(glob.currentPlayingServiceRefString))
+                    # Prefer original eServiceReference object to preserve channel name (avoid filename fallback like 1634.ts)
+                    ref_to_play = glob.currentPlayingServiceRef or eServiceReference(glob.currentPlayingServiceRefString)
+                    self.session.nav.playService(ref_to_play)
                 except Exception:
                     pass
             try:

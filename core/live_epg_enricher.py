@@ -96,6 +96,18 @@ _STOPWORDS = {
     "einem", "einen", "einer", "seine", "seiner", "ihrem", "ihren", "ihrer", "werden", "wurde",
 }
 
+_GENERIC_TITLE_WORDS = {
+    "the", "and", "for", "with", "from", "into", "that", "this", "die", "der", "das", "ein", "eine",
+    "und", "von", "mit", "fur", "für", "bei", "aus", "las", "los", "una", "uno", "del", "con", "por",
+    "para", "king", "kings", "queen", "queens", "deal", "deals", "bros", "brothers", "house", "home",
+    "world", "life", "time", "love", "night", "nights", "day", "days", "show", "shows", "team",
+    "club", "city", "live", "news", "sport", "sports", "family", "money", "gold", "star", "stars",
+    "mega", "super", "best", "real", "true", "lost", "dark", "dead", "wild", "fast", "big", "new",
+    "neue", "neuen", "lager", "drama", "dramen", "chaos", "dicke", "zeit", "menschen", "welt",
+    "leben", "liebe", "nacht", "story", "stories", "tales", "special", "extra", "series", "serie",
+    "film", "movie", "movies", "episode", "folge", "part", "teil", "staffel", "season", "chapter",
+}
+
 _RE_LEADING_ARTICLE = re.compile(
     r"^(?:the|a|an|der|die|das|el|la|los|las|un|una|le|les|il|lo|gli|ein|eine)\s+",
     re.IGNORECASE,
@@ -187,6 +199,32 @@ def _title_sim(a, b):
     )
 
 
+def _is_direct_title_match(query_title, candidate_title):
+    """
+    Return True only when candidate_title genuinely matches query_title.
+    Rejects unrelated shows that merely share a generic word (e.g.
+    'Die Restposten-Kings' vs 'Pool Kings').
+    """
+    if not query_title or not candidate_title:
+        return False
+    sa = _norm_no_article(query_title)
+    sb = _norm_no_article(candidate_title)
+    if not sa or not sb:
+        return False
+    if sa == sb:
+        return True
+    sim = _title_sim(query_title, candidate_title)
+    if sim >= 0.78:
+        return True
+    short, long_s = (sa, sb) if len(sa) <= len(sb) else (sb, sa)
+    if len(short) >= 6 and short in long_s and sim >= 0.60:
+        short_toks = [t for t in short.split() if len(t) >= 3]
+        distinctive = [t for t in short_toks if t not in _GENERIC_TITLE_WORDS]
+        if distinctive:
+            return True
+    return False
+
+
 def _year_matches_release_info(query_year, rel_str, media_type="movie"):
     """
     Evaluate how well query_year matches a movie release year or a TV series air range.
@@ -257,10 +295,6 @@ def _parse_runtime_minutes(raw):
 
 
 def _runtime_compat_score(runtime_min, broadcast_dur_min):
-    """
-    Score how compatible a candidate movie runtime is with the EPG time slot.
-    Pay-TV channels typically match within 0..+20 min; commercial channels up to +35 min.
-    """
     rt = int(runtime_min or 0)
     bd = int(broadcast_dur_min or 0)
     if rt <= 0 or bd <= 0:
@@ -312,19 +346,37 @@ def _description_overlap_score(ref_desc, cand_desc):
 
 
 def _extract_proper_nouns(text):
-    """Extract capitalized words (character names, cities) that survive translation."""
+    """Extract capitalized non-generic words (character names, cities) that survive translation."""
     out = set()
-    for m in re.finditer(r"\b([A-Z][a-zäöüßáéíóúñ]{3,})\b", str(text or "")):
+    for m in re.finditer(r"\b([A-ZÄÖÜÁÉÍÓÚÑ][a-zäöüßáéíóúñ]{3,})\b", str(text or "")):
         w = normalize_compare(m.group(1))
-        if w and len(w) >= 4 and w not in _STOPWORDS:
+        if w and len(w) >= 4 and w not in _STOPWORDS and w not in _GENERIC_TITLE_WORDS:
             out.add(w)
     return out
 
 
+def _extract_person_bigrams(text):
+    """
+    Detect probable real person names inside EPG text (e.g. 'Martin Kusz', 'Steffen Petrovits')
+    so we can reject unrelated DB hits with completely different casts.
+    """
+    names = []
+    for m in re.finditer(r"\b([A-ZÄÖÜÁÉÍÓÚÑ][a-zäöüßáéíóúñ]{2,})\s+([A-ZÄÖÜÁÉÍÓÚÑ][a-zäöüßáéíóúñ]{2,})\b", str(text or "")):
+        w1 = normalize_compare(m.group(1))
+        w2 = normalize_compare(m.group(2))
+        if w1 in _GENERIC_TITLE_WORDS or w2 in _GENERIC_TITLE_WORDS:
+            continue
+        if w1 in _STOPWORDS or w2 in _STOPWORDS:
+            continue
+        names.append("{} {}".format(w1, w2))
+    return names
+
+
 def _verify_translated_hit(result, parsed_orig, orig_epg_desc, broadcast_dur_min=0):
     """
-    Verify a DB result fetched via an AI-translated localized->original title
-    (e.g. 'Mord ist ihr Hobby' -> 'Murder, She Wrote') against EPG ground truth.
+    Verify a DB result fetched via an AI-translated or rewritten title
+    against EPG ground truth. Blocks generic-word collisions like
+    'Die Restposten-Kings' -> 'Pool Kings'.
     """
     if not result:
         return False, "empty"
@@ -346,34 +398,45 @@ def _verify_translated_hit(result, parsed_orig, orig_epg_desc, broadcast_dur_min
     )
     db_tokens = set(normalize_compare(db_blob).split())
     noun_hits = len(ref_nouns & db_tokens)
+
+    orig_cast = str(parsed_orig.get("cast", "") or "").strip()
+    orig_dir = str(parsed_orig.get("director", "") or "").strip()
+    res_cast = str(result.get("cast", "") or "").strip()
+    if orig_cast and res_cast and _people_overlap(orig_cast, res_cast) == 0:
+        return False, "cast_conflict"
+    if r_kind == "movie" and orig_dir and result.get("director") and _people_overlap(orig_dir, result.get("director", "")) == 0:
+        return False, "director_conflict"
+
+    epg_persons = _extract_person_bigrams(orig_epg_desc)
+    if epg_persons and res_cast:
+        cast_norm = normalize_compare(res_cast)
+        db_norm = normalize_compare(db_blob)
+        person_hit = any(p in cast_norm or p in db_norm for p in epg_persons)
+        if not person_hit and noun_hits < 2:
+            return False, "epg_person_mismatch"
+
     if noun_hits >= 2:
         return True, "proper_noun_overlap({})".format(noun_hits)
 
+    orig_year = str(parsed_orig.get("year") or "").strip()[:4]
+    has_explicit_year = bool(len(orig_year) == 4 and orig_year.isdigit())
     m_type = "tv" if r_kind in ("series", "episode") else "movie"
-    _yb, yr_ok = _year_matches_release_info(parsed_orig.get("year", ""), result.get("year", ""), media_type=m_type)
-    if not yr_ok and parsed_orig.get("year"):
+    _yb, yr_ok = _year_matches_release_info(orig_year, result.get("year", ""), media_type=m_type)
+    if has_explicit_year and not yr_ok:
         return False, "year_mismatch"
 
-    if m_type == "movie" and parsed_orig.get("year") and yr_ok:
+    if m_type == "movie" and has_explicit_year and yr_ok:
         r_rt = int(result.get("_runtime_min") or _parse_runtime_minutes(result.get("duration_text")))
         if _runtime_compat_score(r_rt, broadcast_dur_min) >= 0.08:
             return True, "year_and_runtime"
 
-    if noun_hits >= 1 and yr_ok:
-        return True, "noun_and_year"
-
-    if r_kind == "episode" and parsed_orig.get("season") and parsed_orig.get("episode") and result.get("episode_overview"):
-        if yr_ok:
-            return True, "episode_and_year"
+    if r_kind == "episode" and has_explicit_year and yr_ok and parsed_orig.get("season") and parsed_orig.get("episode") and result.get("episode_overview"):
+        return True, "episode_and_year"
 
     return False, "insufficient_ground_truth"
 
 
 def _extract_confident_release_year(raw_title, raw_desc):
-    """
-    Extract ONLY confident release years (from title brackets or explicit metadata
-    labels). Never extracts in-story narrative years like 'Das Amerika von 2017'.
-    """
     mt = _RE_TITLE_RELEASE_YEAR.search(str(raw_title or ""))
     if mt:
         return mt.group(1) or mt.group(2) or ""
@@ -596,11 +659,6 @@ def _safe_fut_result(fut, default=None):
 
 
 def _check_det_matches_ai(result, ai_res, parsed, raw_epg_text, broadcast_dur_min=0):
-    """
-    Verify whether a deterministic TMDB/Cinemeta hit agrees with AI & EPG ground truth.
-    Catches homonym collisions like Korean 'Running Man' (2018, 67m) vs
-    Arnold Schwarzenegger's 'The Running Man' (1987, 101m).
-    """
     reasons = []
     res_kind = str(result.get("kind") or "")
     if res_kind not in ("movie", "series", "episode"):
@@ -1038,7 +1096,6 @@ class LiveEPGEnricher:
                 for ek in [k for k, v in self._episodes.items() if v.get("show_key") == sk]:
                     self._episodes.pop(ek, None)
                     removed_eps += 1
-            # Remove any remaining alias pointing to a purged show_key
             for ak in [k for k, v in self._epg_aliases.items() if v.get("show_key") in candidate_show_keys]:
                 self._epg_aliases.pop(ak, None)
 
@@ -1136,19 +1193,20 @@ class LiveEPGEnricher:
         target_lang = _LANG_FULL_NAMES.get(str(lang_code or "en").lower(), "English")
         type_rule = ""
         if expected_type_hint == "series":
-            type_rule = "6. STRICT EXPECTED TYPE: This item is a TV SERIES (NOT a movie or short film). Match only a TV series.\n"
+            type_rule = "7. STRICT EXPECTED TYPE: This item is a TV SERIES (NOT a movie or short film). Match only a TV series.\n"
         elif expected_type_hint == "movie":
-            type_rule = "6. STRICT EXPECTED TYPE: This item is a MOVIE / DOCUMENTARY FILM (NOT a TV series). Match only a movie.\n"
+            type_rule = "7. STRICT EXPECTED TYPE: This item is a MOVIE / DOCUMENTARY FILM (NOT a TV series). Match only a movie.\n"
 
         sys_prompt = (
             "You are a strict TV/Catalog metadata expert.\n"
             "CRITICAL RULES:\n"
             "1. The broadcast/catalog Title, Desc, Channel and Duration are the ABSOLUTE GROUND TRUTH anchor. Never confuse homonyms (e.g. distinguish 1987 sci-fi vs 2018 animation vs 2025 remake using plot, channel, and duration).\n"
             "2. Distinguish RELEASE YEAR ('year') from fictional story setting years inside the plot.\n"
-            "3. If Title is localized (e.g. German/Spanish), always provide its true English/original 'original_title' (e.g. 'Mord ist ihr Hobby' -> 'Murder, She Wrote').\n"
-            "4. If Title is a series episode, identify Season and Episode numbers from text/description.\n"
-            "5. Do NOT guess 'imdb_id' — leave \"\" unless 100% certain of the exact verified ID.\n"
-            "6. Write 'synopsis' strictly in " + target_lang + ".\n"
+            "3. If Title is a localized international show with a well-known original title (e.g. 'Mord ist ihr Hobby' -> 'Murder, She Wrote'), provide 'original_title'.\n"
+            "4. If Title is a local German/Spanish regional reality/docu/show (e.g. Kabel Eins, ZDF, Antena 3 productions), DO NOT map it to an unrelated US/UK show that merely shares a generic word like 'Kings', 'Deals', 'House', 'Bros', or 'Show' — keep 'original_title' equal to 'show_title' and leave 'imdb_id' empty.\n"
+            "5. If Title is a series episode, identify Season and Episode numbers from text/description.\n"
+            "6. Do NOT guess 'imdb_id' — leave \"\" unless 100% certain of the exact verified ID.\n"
+            "   Write 'synopsis' strictly in " + target_lang + ".\n"
             + type_rule +
             "Return ONLY a strict valid JSON object:\n"
             '{"type":"movie|series|episode|show|sports|news","show_title":"canonical title",'
@@ -1369,7 +1427,7 @@ class LiveEPGEnricher:
             sim = _title_sim(query_title, row.get("l", ""))
             cy = str(row.get("yr") or row.get("y") or "")
             yb, _ok = _year_matches_release_info(year, cy, media_type=media_type)
-            if sim >= 0.62 and (sim + yb) > best_sc:
+            if sim >= 0.72 and (sim + yb) > best_sc:
                 best_sc = sim + yb
                 best_url = str(img).strip()
         return best_url
@@ -1382,24 +1440,36 @@ class LiveEPGEnricher:
             _title_sim(query_title, cand_name),
             _title_sim(orig_title or query_title, cand_name),
         )
-        if sim < 0.55:
-            return -999.0
 
         rel = str(meta_cand.get("releaseInfo") or meta_cand.get("year") or "")
-        yb, _yr_ok = _year_matches_release_info(year, rel, media_type=media_type)
+        yb, yr_ok = _year_matches_release_info(year, rel, media_type=media_type)
 
         rt_min = _parse_runtime_minutes(meta_cand.get("runtime"))
         rt_b = _runtime_compat_score(rt_min, broadcast_dur_min) if media_type == "movie" else 0.0
 
         cand_dir = ", ".join(meta_cand.get("director") or []) if isinstance(meta_cand.get("director"), list) else str(meta_cand.get("director") or "")
         cand_cast = ", ".join(meta_cand.get("cast") or []) if isinstance(meta_cand.get("cast"), list) else str(meta_cand.get("cast") or "")
+        dir_ov = _people_overlap(ref_dir, cand_dir)
+        cast_ov = _people_overlap(ref_cast, cand_cast)
+        ov_cnt = _description_overlap_score(ref_desc, meta_cand.get("description", ""))
+
+        # Allow localized/translated Cinemeta entries (e.g. 'The Black Forest Hospital' -> 'Die Schwarzwaldklinik')
+        # ONLY when verified by cast/director or strong description overlap + compatible year
+        if sim < 0.65:
+            strong_ground_truth = (
+                cast_ov >= 1
+                or (dir_ov >= 1 and media_type == "movie")
+                or ov_cnt >= 2
+            )
+            if not (strong_ground_truth and yr_ok):
+                return -999.0
+
         if media_type == "movie":
-            dir_b = 0.45 if _people_overlap(ref_dir, cand_dir) > 0 else (-0.15 if (ref_dir and cand_dir) else 0.0)
+            dir_b = 0.45 if dir_ov > 0 else (-0.15 if (ref_dir and cand_dir) else 0.0)
         else:
             dir_b = 0.0
-        cast_ov = _people_overlap(ref_cast, cand_cast)
-        cast_b = min(0.60, 0.30 * cast_ov) if cast_ov > 0 else (-0.15 if (ref_cast and cand_cast) else 0.0)
-        ov_b = min(0.35, 0.12 * _description_overlap_score(ref_desc, meta_cand.get("description", "")))
+        cast_b = min(0.75, 0.30 * cast_ov) if cast_ov > 0 else (-0.25 if (ref_cast and cand_cast) else 0.0)
+        ov_b = min(0.45, 0.14 * ov_cnt)
 
         return sim + yb + rt_b + dir_b + cast_b + ov_b
 
@@ -1458,7 +1528,7 @@ class LiveEPGEnricher:
                 ov = _description_overlap_score(ref_desc, meta_cand.get("description", ""))
                 rel = str(meta_cand.get("releaseInfo") or meta_cand.get("year") or "")
                 _yb, year_ok = _year_matches_release_info(year, rel, media_type=media_type)
-                if (sim >= 0.55 and year_ok) or ov >= 2:
+                if (sim >= 0.72 and year_ok) or ov >= 2:
                     return meta_cand
                 print(
                     "[XStreamityPVR][LiveEnricher] Rejected unverified AI IMDb {} ('{}', {}) for '{}' (year_hint={}, sim={:.2f})".format(
@@ -1469,9 +1539,11 @@ class LiveEPGEnricher:
         candidate_ids = []
         seen_ids = set()
         search_q = orig_title or query_title
+        has_ground_truth = bool(ref_cast or ref_dir or year or len(ref_desc or "") >= 30)
 
         def _collect_candidates_from_list(rows, is_imdb_sugg=False):
             scored = []
+            fallback_ids = []
             for item in (rows or [])[:12]:
                 cid = str((item.get("imdb_id") or item.get("id")) if not is_imdb_sugg else (item.get("id") or "")).strip()
                 if not cid.startswith("tt") or cid in seen_ids:
@@ -1494,16 +1566,25 @@ class LiveEPGEnricher:
                     _title_sim(query_title, cname),
                     _title_sim(search_q, cname),
                 )
-                if sim < 0.58:
-                    continue
-                yb, _yr_ok = _year_matches_release_info(year, cy, media_type=media_type)
+                yb, yr_ok = _year_matches_release_info(year, cy, media_type=media_type)
                 ov_b = min(0.35, 0.12 * _description_overlap_score(ref_desc, cdesc))
-                scored.append((sim + yb + ov_b, cid))
+                if sim >= 0.65:
+                    scored.append((sim + yb + ov_b, cid))
+                elif (not is_imdb_sugg) and has_ground_truth and yr_ok and len(fallback_ids) < 2:
+                    # Keep top server-matched Cinemeta hits whose catalog title is in English
+                    # so /meta/{id}.json can check localized title + cast/director
+                    fallback_ids.append(cid)
+
             scored.sort(key=lambda x: x[0], reverse=True)
             for _sc, cid in scored[:4]:
                 if cid not in seen_ids:
                     seen_ids.add(cid)
                     candidate_ids.append(cid)
+            if not scored and fallback_ids:
+                for cid in fallback_ids:
+                    if cid not in seen_ids:
+                        seen_ids.add(cid)
+                        candidate_ids.append(cid)
 
         if search_q:
             try:
@@ -1711,7 +1792,7 @@ class LiveEPGEnricher:
                     )
                     ov = _description_overlap_score(ref_desc, hit.get("overview", ""))
                     _yb, year_ok = _year_matches_release_info(year, hit.get("year", ""), media_type="movie")
-                    if (sim >= 0.55 and year_ok) or ov >= 2:
+                    if (sim >= 0.72 and year_ok) or ov >= 2:
                         return hit
 
         lang_param = self._lang_param(lang_code)
@@ -1752,7 +1833,7 @@ class LiveEPGEnricher:
                 _title_sim(title, t2),
                 _title_sim(orig_title or title, t2),
             )
-            if sim < 0.58:
+            if sim < 0.65:
                 continue
             rel = str(item.get("release_date") or "")
             yb, _yr_ok = _year_matches_release_info(year, rel, media_type="movie")
@@ -1934,7 +2015,7 @@ class LiveEPGEnricher:
                         _title_sim(show_title, hit.get("original_title", "")),
                     )
                     ov = _description_overlap_score(ref_desc, hit.get("overview", ""))
-                    if sim >= 0.55 or ov >= 2:
+                    if sim >= 0.72 or ov >= 2:
                         return hit
 
         lang_param = self._lang_param(lang_code)
@@ -1971,7 +2052,7 @@ class LiveEPGEnricher:
             rel = str(item.get("first_air_date") or "")
             yb, _ok = _year_matches_release_info(year, rel, media_type="tv")
             ov_bonus = min(0.45, 0.15 * _description_overlap_score(ref_desc, item.get("overview", "")))
-            if sim >= 0.58 and (sim + yb + ov_bonus) > best_sc:
+            if sim >= 0.65 and (sim + yb + ov_bonus) > best_sc:
                 best_sc = sim + yb + ov_bonus
                 best = item
         if not best:
@@ -2055,7 +2136,7 @@ class LiveEPGEnricher:
                 y_bonus, _ok = _year_matches_release_info(year, cand_year, media_type="tv" if is_tv_card else "movie")
 
                 sc = sim + y_bonus
-                if sim >= 0.58 and sc > best_sc:
+                if sim >= 0.65 and sc > best_sc:
                     best_sc = sc
                     film_url = cand_url
                     mpic = re.findall(r'https://pics\.filmaffinity\.com/[^"\'\s<>]+-(?:large|mmed|msmall)\.jpg', block)
@@ -2156,7 +2237,7 @@ class LiveEPGEnricher:
                 _title_sim(alt_title or query_title, cand_title),
             )
             yb, _ok = _year_matches_release_info(year, cand_year, media_type=media_type)
-            if sim >= 0.58 and (sim + yb) > best_score:
+            if sim >= 0.65 and (sim + yb) > best_score:
                 best_score = sim + yb
                 best_url = href
 
@@ -2556,7 +2637,6 @@ class LiveEPGEnricher:
             result["kind"] = "movie"
             src = tmdb_movie or {}
             cm = cm_movie or {}
-            # Never trust an unverified AI IMDb ID for RPDB/Metahub artwork
             imdb_id = str(src.get("imdb_id") or cm.get("id") or "").strip()
             result["tmdb_id"] = str(src.get("tmdb_id") or "")
             result["imdb_id"] = imdb_id
@@ -2612,7 +2692,6 @@ class LiveEPGEnricher:
             src = tmdb_tv or {}
             cm = cm_tv or {}
             tvm = tvmaze or {}
-            # Never trust an unverified AI IMDb ID for RPDB/Metahub artwork
             imdb_id = str(src.get("imdb_id") or cm.get("id") or "").strip()
             result["tmdb_id"] = str(src.get("tmdb_id") or "")
             result["imdb_id"] = imdb_id
@@ -2809,7 +2888,7 @@ class LiveEPGEnricher:
         if not disable_tv_guide and not manual_query and region_hint != "disabled":
             guide_hit = self._guide_repo.lookup_schedule(
                 channel_name,
-                at_ts=time.time(),
+                at_ts=start_ts if start_ts > 0 else time.time(),
                 region_hint=region_hint,
                 fallback_lang=lang_code,
                 allow_initial_sync=False,
@@ -3080,17 +3159,15 @@ class LiveEPGEnricher:
                 ai_orig_t = str(ai_res.get("original_title") or "").strip()
                 query_title_for_sim = parsed.get("clean_title") or query_for_parse
 
-                sim1 = _title_sim(query_title_for_sim, ai_show_t) if ai_show_t else 0.0
-                sim2 = _title_sim(query_title_for_sim, ai_orig_t) if ai_orig_t else 0.0
-                contained = bool(ai_show_t) and (
-                    _norm_no_article(query_title_for_sim) in _norm_no_article(ai_show_t)
-                    or _norm_no_article(ai_show_t) in _norm_no_article(query_title_for_sim)
+                is_direct_match = bool(
+                    _is_direct_title_match(query_title_for_sim, ai_show_t)
+                    or _is_direct_title_match(query_title_for_sim, ai_orig_t)
                 )
-                is_direct_match = bool(sim1 >= 0.50 or sim2 >= 0.50 or contained)
-                needs_ground_truth_verify = bool((not is_direct_match) and (ai_orig_t or ai_show_t))
+                orig_differs = bool(ai_orig_t and not _is_direct_title_match(query_title_for_sim, ai_orig_t))
+                needs_ground_truth_verify = bool(((not is_direct_match) and (ai_orig_t or ai_show_t)) or orig_differs)
 
                 ai_imdb_hint = ""
-                if is_direct_match:
+                if is_direct_match and not orig_differs:
                     if ai_show_t:
                         refined_parsed["clean_title"] = ai_show_t
                     if ai_orig_t:
@@ -3099,7 +3176,7 @@ class LiveEPGEnricher:
                         refined_parsed["year"] = str(ai_res["year"]).strip()[:4]
                     ai_imdb_hint = str(ai_res.get("imdb_id") or "").strip()
                 elif needs_ground_truth_verify:
-                    chosen_t = ai_orig_t or ai_show_t
+                    chosen_t = ai_orig_t if orig_differs else (ai_orig_t or ai_show_t)
                     refined_parsed["clean_title"] = chosen_t
                     refined_parsed["original_title"] = ai_orig_t or chosen_t
                     if ai_res.get("year") and not refined_parsed.get("year"):
@@ -3174,8 +3251,8 @@ class LiveEPGEnricher:
                                 parsed = refined_parsed
                             else:
                                 print(
-                                    "[XStreamityPVR][LiveEnricher] Rejected translated hit '{}' ({}): {}".format(
-                                        re_result.get("display_title", ""), re_result.get("year", ""), gt_reason
+                                    "[XStreamityPVR][LiveEnricher] Rejected translated hit '{}' ({}) for '{}': {}".format(
+                                        re_result.get("display_title", ""), re_result.get("year", ""), query_title_for_sim, gt_reason
                                     )
                                 )
                         else:
