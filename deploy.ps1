@@ -29,7 +29,7 @@ if ($IncludeAssets) {
     $AllowedExts += @(".xml", ".txt", ".po", ".json", ".sh", ".cfg", ".in")
 }
 
-$ExcludeDirs = @(".git", ".vs", "__pycache__", "tmp")
+$ExcludeDirs = @(".git", ".vs", "__pycache__", "tmp", "tests")
 $ExcludeRootFiles = @(
     "build_ipk.py",
     "deploy.ps1",
