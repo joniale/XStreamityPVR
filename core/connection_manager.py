@@ -48,6 +48,57 @@ class ConnectionToken:
         }
 
 
+class ConnectionRequest:
+    """Handle for an accepted-but-not-yet-granted connection request.
+
+    When a request is deferred by the courtesy cooldown it stays cancellable,
+    so a cancelled/abandoned request can never grab the line afterwards.
+    """
+
+    def __init__(self, request_id, owner_type, playlist_key, description, manager=None):
+        self.request_id = request_id
+        self.owner_type = owner_type
+        self.playlist_key = playlist_key
+        self.description = description
+        self.requested_at = time.time()
+        self._manager = manager
+        self._cancelled = False
+        self._granted_token = None
+
+    def __bool__(self):
+        # Truthy so existing callers doing `if not acquire(...)` keep working.
+        return True
+
+    __nonzero__ = __bool__
+
+    @property
+    def cancelled(self):
+        return self._cancelled
+
+    @property
+    def is_pending(self):
+        return self._granted_token is None and not self._cancelled
+
+    @property
+    def token(self):
+        return self._granted_token
+
+    def cancel(self):
+        if self._manager is None:
+            self._cancelled = True
+            return True
+        return self._manager.cancel_request(self)
+
+    def to_dict(self):
+        return {
+            "request_id": self.request_id,
+            "owner_type": self.owner_type,
+            "playlist_key": self.playlist_key,
+            "description": self.description,
+            "requested_at": self.requested_at,
+        }
+
+
 class ConnectionManager:
     _instance = None
     _singleton_lock = threading.RLock()
@@ -62,6 +113,7 @@ class ConnectionManager:
     def __init__(self):
         self._lock = threading.RLock()
         self._active_tokens = {}  # token_id -> ConnectionToken
+        self._pending_requests = {}  # request_id -> ConnectionRequest (deferred by cooldown)
         self._cooldown_until = 0.0
         self._dummy_mode = False
         self._pending_timers = []
@@ -207,6 +259,12 @@ class ConnectionManager:
         stop_hook=None,
         allow_in_dummy=False,
     ):
+        """Request the line. Returns a truthy ConnectionRequest, or False if busy.
+
+        The returned handle stays cancellable while the grant is deferred by the
+        courtesy cooldown; call request.cancel() to drop it (e.g. user pressed stop
+        or zapped away before the 1.5s delay elapsed).
+        """
         with self._lock:
             ok, reason, details = self.check_availability(
                 playlist, owner_type, allow_in_dummy=allow_in_dummy
@@ -219,9 +277,23 @@ class ConnectionManager:
             single = is_single_connection_enforced(playlist)
             cooldown = self.get_cooldown_remaining() if single else 0.0
             pkey = get_playlist_key(playlist)
+            request = ConnectionRequest(
+                request_id=str(uuid.uuid4())[:8],
+                owner_type=owner_type,
+                playlist_key=pkey,
+                description=description,
+                manager=self,
+            )
 
-            def _grant():
+            def _grant(request_id=None):
+                to_notify = False
                 with self._lock:
+                    if request_id is not None:
+                        pending = self._pending_requests.pop(request_id, None)
+                        if pending is None or pending.cancelled or pending is not request:
+                            return  # cancelled while waiting: never take the line
+                    if request.cancelled:
+                        return
                     ok2, reason2, details2 = self.check_availability(
                         playlist, owner_type, allow_in_dummy=allow_in_dummy
                     )
@@ -237,19 +309,66 @@ class ConnectionManager:
                         stop_hook=stop_hook,
                     )
                     self._active_tokens[token.token_id] = token
+                    request._granted_token = token
+                    to_notify = True
+                if to_notify:
                     self._notify_listeners()
                 callback_ok(token)
 
             if cooldown > 0.0:
+                with self._lock:
+                    self._pending_requests[request.request_id] = request
                 print(
                     "[XStreamityPVR][ConnMgr] Waiting courtesy delay: {:.2f}s for {}".format(
                         cooldown, owner_type
                     )
                 )
-                self._schedule_delayed(cooldown, _grant)
+                self._schedule_delayed(cooldown, lambda: _grant(request.request_id))
             else:
                 _grant()
-            return True
+            return request
+
+    def cancel_request(self, request_or_id):
+        """Drop a deferred (cooldown-pending) request so it can never be granted."""
+        rid = request_or_id.request_id if isinstance(request_or_id, ConnectionRequest) else request_or_id
+        with self._lock:
+            req = self._pending_requests.pop(rid, None)
+            if req is None:
+                if isinstance(request_or_id, ConnectionRequest) and not request_or_id.cancelled:
+                    # Already granted (or never deferred): mark so a late grant cannot slip through.
+                    request_or_id._cancelled = not request_or_id.token
+                return False
+            req._cancelled = True
+        print("[XStreamityPVR][ConnMgr] Cancelled pending request {} ({})".format(rid, req.owner_type))
+        self._notify_listeners()
+        return True
+
+    def cancel_pending_requests(self, keep_owner_types=()):
+        """Cancel every deferred request (optionally keeping some owner types)."""
+        keep = tuple(keep_owner_types or ())
+        with self._lock:
+            cancelled = [
+                self._pending_requests.pop(rid, None)
+                for rid, r in list(self._pending_requests.items())
+                if r.owner_type not in keep
+            ]
+            cancelled = [r for r in cancelled if r is not None]
+            for r in cancelled:
+                r._cancelled = True
+        if cancelled:
+            print(
+                "[XStreamityPVR][ConnMgr] Cancelled {} pending request(s): {}".format(
+                    len(cancelled), ", ".join(r.owner_type for r in cancelled)
+                )
+            )
+            self._notify_listeners()
+        return len(cancelled)
+
+    def has_pending_requests(self, owner_types=None):
+        with self._lock:
+            if not owner_types:
+                return len(self._pending_requests) > 0
+            return any(r.owner_type in tuple(owner_types) for r in self._pending_requests.values())
 
     def release(self, token_or_id, apply_cooldown=True):
         with self._lock:
@@ -259,10 +378,14 @@ class ConnectionManager:
                 delay = float(get_setting("release_delay_sec", 1.5) or 1.5)
                 if delay > 0:
                     self._cooldown_until = max(self._cooldown_until, time.monotonic() + delay)
-            self._notify_listeners()
-            return removed is not None
+        self._notify_listeners()
+        return removed is not None
 
     def force_release_all(self, stop_external=True, apply_cooldown=True, keep_recordings=False):
+        # Kill any deferred grant so it cannot fire after the user switched channel / entered Dummy Mode
+        self.cancel_pending_requests(
+            keep_owner_types=(STATE_TIMER_RECORDING, STATE_PVR_RECORDING) if keep_recordings else ()
+        )
         with self._lock:
             all_tokens = list(self._active_tokens.values())
             if keep_recordings:
@@ -328,11 +451,16 @@ class ConnectionManager:
                 state = tokens[0]["owner_type"]
             else:
                 state = STATE_IDLE
+            pending = [r.to_dict() for r in self._pending_requests.values()]
+            if state == STATE_IDLE and pending:
+                state = pending[0]["owner_type"]
             return {
                 "state": state,
                 "dummy_mode": self._dummy_mode,
                 "active_count": len(tokens),
                 "tokens": tokens,
+                "pending_count": len(pending),
+                "pending": pending,
                 "cooldown_remaining": round(self.get_cooldown_remaining(), 2),
                 "external_iptv": self.check_external_iptv_service(),
             }

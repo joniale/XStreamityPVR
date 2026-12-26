@@ -687,8 +687,13 @@ class DownloadQueueManager:
         cm = ConnectionManager.get_instance()
         ev = threading.Event()
         result = {"token": None, "reason": None}
+        state = {"cancelled": False}
 
         def _ok(tok):
+            if state["cancelled"]:
+                # Request was abandoned while waiting for the courtesy cooldown: give the slot back
+                cm.release(tok, apply_cooldown=True)
+                return
             result["token"] = tok
             ev.set()
 
@@ -707,7 +712,18 @@ class DownloadQueueManager:
         if not started and not ev.is_set():
             return None, "BUSY"
         ev.wait(10.0)
-        return result["token"], result["reason"]
+        if not ev.is_set():
+            state["cancelled"] = True
+            try:
+                started.cancel()
+            except Exception:
+                pass
+            return None, "TIMEOUT"
+        tok = result["token"]
+        if tok is not None and self._paused:
+            cm.release(tok, apply_cooldown=True)
+            return None, "PAUSED"
+        return tok, result["reason"]
 
     def _queue_loop(self):
         cm = ConnectionManager.get_instance()

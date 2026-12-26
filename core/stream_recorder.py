@@ -162,6 +162,8 @@ class StreamRecorder:
 
         self.conn_mgr = ConnectionManager.get_instance()
         self._token = None
+        self._request = None
+        self._cancelled = False
         self._thread = None
         self._stop_event = threading.Event()
         self._lock = threading.RLock()
@@ -191,7 +193,10 @@ class StreamRecorder:
         owner_type = STATE_TIMER_RECORDING if self.is_timer else STATE_PVR_RECORDING
         desc = "REC: {} - {}".format(self.channel_name, self.epg_title or "Live")
 
-        return self.conn_mgr.acquire(
+        with self._lock:
+            self._cancelled = False
+
+        result = self.conn_mgr.acquire(
             owner_type=owner_type,
             playlist=self.playlist,
             description=desc,
@@ -200,6 +205,29 @@ class StreamRecorder:
             stop_hook=self.stop,
             allow_in_dummy=self.is_timer,
         )
+        if result:
+            with self._lock:
+                self._request = result
+        return result
+
+    def is_pending_start(self):
+        """True while the start is accepted but still waiting for the courtesy cooldown."""
+        with self._lock:
+            return (
+                self._token is None
+                and self._request is not None
+                and not self._cancelled
+                and self._request.is_pending
+            )
+
+    def is_active(self):
+        with self._lock:
+            return bool(self.is_recording) or (
+                self._token is None
+                and self._request is not None
+                and not self._cancelled
+                and self._request.is_pending
+            )
 
     def _meta_fields(self):
         meta_title = format_live_meta_title(self.start_time, self.category_name, self.channel_name, self.epg_title)
@@ -214,6 +242,13 @@ class StreamRecorder:
 
     def _on_token_acquired(self, token):
         with self._lock:
+            self._request = None
+            if self._cancelled:
+                # Stop/cancel arrived while the courtesy cooldown was running: give the line back
+                # instead of opening a stream nobody asked for anymore.
+                self.conn_mgr.release(token, apply_cooldown=True)
+                print("[XStreamityPVR][Recorder] Late grant dropped (start was cancelled)")
+                return
             self._token = token
             self._stop_event.clear()
             self._first_byte_event.clear()
@@ -304,12 +339,25 @@ class StreamRecorder:
                     pass
 
     def stop(self, reason="USER_STOP"):
+        pending_req = None
         with self._lock:
             if not self.is_recording and self._token is None:
-                return
-            if self.stop_reason is None:
+                # Start still deferred by the courtesy cooldown: cancel it so it never grabs the line
+                self._cancelled = True
                 self.stop_reason = reason
-            self._stop_event.set()
+                pending_req = self._request
+                self._request = None
+                if pending_req is None:
+                    return
+            else:
+                if self.stop_reason is None:
+                    self.stop_reason = reason
+                self._stop_event.set()
+
+        if pending_req is not None:
+            pending_req.cancel()
+            print("[XStreamityPVR][Recorder] Cancelled pending start ({})".format(reason))
+            return
 
         self._force_close_io()
 
@@ -324,6 +372,7 @@ class StreamRecorder:
             self.is_recording = False
             tok = self._token
             self._token = None
+            self._request = None
             fpath = self.filepath
             elapsed = self.get_elapsed_seconds()
             reason = self.stop_reason or "FINISHED"

@@ -210,7 +210,13 @@ class LivePVRSessionManager:
 
     def is_recording(self):
         with self._lock:
-            return self._recorder is not None and self._recorder.is_recording
+            rec = self._recorder
+        if rec is None:
+            return False
+        try:
+            return bool(rec.is_active())
+        except AttributeError:
+            return bool(rec.is_recording)
 
     def get_active_recorder(self):
         with self._lock:
@@ -347,6 +353,13 @@ class LivePVRSessionManager:
                 if callback_busy:
                     callback_busy("ALREADY_RECORDING", {"channel": self.channel_info.get("channel_name", "")})
                 return False
+            if self._recorder is not None and self._recorder.is_pending_start():
+                # Drop a stale start that never got the line (still waiting for the cooldown)
+                try:
+                    self._recorder.stop(reason="SUPERSEDED")
+                except Exception:
+                    pass
+                self._recorder = None
 
             self.cancel_pending_resume()
             self._shutting_down = False

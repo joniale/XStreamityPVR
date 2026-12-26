@@ -14,6 +14,7 @@ An advanced **Enigma2 / OpenViX PVR, Buffer-Record-Play, EPG Scheduler & Sequent
 * **Strict connection arbitration:** Prevents provider bans and stream freezes by ensuring two simultaneous HTTP IPTV streams are never opened in single-connection mode.
 * **Smart detection & per-playlist overrides:** Reads `user_info.max_connections` / `active_cons` from `player_api.php`, with per-playlist mode in *Playlist Settings* (`Auto` / `Always Single` / `Disabled`).
 * **Courtesy socket release delay:** Enforces a configurable delay (default `1.5 s`) between closing one socket and opening the next.
+* **Cancellable Pending Grants (v1.1.8):** A start that is accepted but still waiting for the courtesy delay is tracked and can be cancelled. Stopping a recording, zapping away, entering Dummy Mode or pausing the download queue during the wait drops the request, so a cancelled start can never grab the line afterwards (no phantom tokens, no orphan streams, no double connections on a 1-connection panel).
 
 ### Buffer-Record-Play for Live TV (Watch + Record on 1 Connection)
 * **12s+ Countdown Buffer:** Closes active streams cleanly, starts a single resilient HTTP MPEG-TS recording to `/media/hdd/movie/pvrstreamity/`, verifies stream health and `0x47` TS sync headers, then launches local playback from the **growing `.ts` file** (`PVRPlayerScreen` via loopback tailing server — zero premature EOF at 12s).
